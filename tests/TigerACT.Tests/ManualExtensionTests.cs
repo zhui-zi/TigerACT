@@ -135,7 +135,7 @@ internal static class ManualExtensionTests
             {
                 var assets = new CompatibilityHostAssets(paths.HostDirectory, logger);
                 await HostRecoveryTests.RunAsync(supervisor, speech.Reader,
-                    Path.Combine(assets.TargetDirectory, "TigerACT.Host.exe"), timeout.Token);
+                    Path.Combine(assets.TargetDirectory, CompatibilityHostAssets.ExecutableName), timeout.Token);
             }
         }
 

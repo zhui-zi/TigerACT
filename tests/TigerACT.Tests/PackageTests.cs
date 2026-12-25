@@ -42,7 +42,7 @@ internal static class PackageTests
             parser.DirectoryPath);
         assets.EnsureExtracted();
         assets.EnsureExtracted();
-        foreach (var assembly in CompatibilityHostAssets.SharedPluginAssemblies.Append("TigerACT.Host.exe"))
+        foreach (var assembly in CompatibilityHostAssets.SharedPluginAssemblies.Append(CompatibilityHostAssets.ExecutableName))
             Check(File.Exists(Path.Combine(assets.TargetDirectory, assembly)), "Missing Host asset " + assembly);
 
         var config = new PluginConfiguration();
@@ -173,7 +173,7 @@ internal static class PackageTests
         Check(!stopped && !single.BundledPluginDisclosureKeys.ContainsKey("postnamazu"), "Failed download modified the active host");
         Console.WriteLine("PASS  Failed downloads leave other extensions intact");
 
-        return [Path.Combine(assets.TargetDirectory, "TigerACT.Host.exe"),
+        return [Path.Combine(assets.TargetDirectory, CompatibilityHostAssets.ExecutableName),
             paths.ActPluginDirectory, Path.Combine(root, "host-test")];
     }
 

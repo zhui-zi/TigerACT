@@ -222,7 +222,7 @@ public sealed partial class Plugin : IDalamudPlugin
             () => ResolveGameRegionSelection().EffectiveRegion == HostGameRegion.Chinese));
         uploads = new(() => new FflogsUploadService(
             logger,
-            () => Path.Combine(packagedHostDirectory, "TigerACT.Host.exe"),
+            () => Path.Combine(packagedHostDirectory, CompatibilityHostAssets.ExecutableName),
             paths.FflogsUploadCredentialFile,
             paths.FflogsParserCacheDirectory,
             (cancellationToken, reportPercent) =>

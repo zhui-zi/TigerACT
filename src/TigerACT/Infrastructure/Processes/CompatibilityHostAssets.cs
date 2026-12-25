@@ -8,6 +8,7 @@ namespace TigerACT.Infrastructure.Processes;
 
 public sealed class CompatibilityHostAssets
 {
+    internal const string ExecutableName = "AdvancedCombatTracker.exe";
     private static readonly object ExtractionLock = new();
     internal static readonly string[] SharedPluginAssemblies =
     [

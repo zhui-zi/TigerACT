@@ -10,6 +10,7 @@ using Dalamud.Plugin.Services;
 using TigerACT.ActRuntime;
 using TigerACT.Fflogs.Upload;
 using TigerACT.Infrastructure.Logging;
+using TigerACT.Infrastructure.Processes;
 using TigerACT.Infrastructure.Resources;
 using TigerACT.Protocol;
 
@@ -29,7 +30,7 @@ internal static class FflogsUploadSmokeTests
     {
         var root = Path.Combine(testRoot, "fflogs-upload");
         Directory.CreateDirectory(root);
-        var executable = Path.Combine(PackagedHostDirectory(), "TigerACT.Host.exe");
+        var executable = Path.Combine(PackagedHostDirectory(), CompatibilityHostAssets.ExecutableName);
         Assert(File.Exists(executable), $"Packaged Host executable is missing: {executable}");
         var engine = await ResolvePinnedEngineAsync(root);
         await using var site = FakeSite.Start();

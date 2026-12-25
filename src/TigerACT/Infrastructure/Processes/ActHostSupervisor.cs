@@ -79,7 +79,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
         // older Host process still has the previous executable mapped by Windows.
         hostExecutable = Path.Combine(
             assets.TargetDirectory,
-            "TigerACT.Host.exe");
+            CompatibilityHostAssets.ExecutableName);
         this.pluginDirectory = pluginDirectoryProvider ?? (() => pluginDirectory);
         this.configDirectory = configDirectory;
         ipc.Faulted += OnIpcFaulted;
