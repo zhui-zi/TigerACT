@@ -141,20 +141,25 @@ public sealed partial class ResourcePackManager : IDisposable
         string partialPath,
         long expectedLength,
         CancellationToken cancellationToken,
-        IProgress<ResourcePackDownloadProgress>? progress)
+        IProgress<ResourcePackDownloadProgress>? progress,
+        bool fastFailover = false, Action<HttpRequestMessage>? configureRequest = null)
     {
         var existingLength = File.Exists(partialPath) ? new FileInfo(partialPath).Length : 0;
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        configureRequest?.Invoke(request);
         if (existingLength > 0)
         {
             request.Headers.Range = new RangeHeaderValue(existingLength, null);
         }
 
+        using var headers = fastFailover ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        headers?.CancelAfter(TimeSpan.FromSeconds(12));
         using var response = await httpClient.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken)
+                headers?.Token ?? cancellationToken)
             .ConfigureAwait(false);
+        headers?.CancelAfter(Timeout.InfiniteTimeSpan);
         response.EnsureSuccessStatusCode();
         var append = existingLength > 0 && response.StatusCode == HttpStatusCode.PartialContent;
         if (response.StatusCode == HttpStatusCode.PartialContent &&

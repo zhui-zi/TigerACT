@@ -5,8 +5,9 @@ using System.Text;
 
 namespace TigerACT.Infrastructure.Resources;
 
-internal sealed class ParserResources(ResourcePackManager downloads)
+internal sealed class ParserResources(ResourcePackManager downloads, string? nugetPackages = null)
 {
+    private const string NuGetBase = "https://api.nuget.org/v3-flatcontainer/";
     internal sealed record FilePin(string Name, string DownloadUrl, string Sha256, long Size,
         string? Entry = null, string? EntrySha256 = null)
     {
@@ -45,7 +46,7 @@ internal sealed class ParserResources(ResourcePackManager downloads)
         ready = true;
     }
 
-    private async ValueTask PrepareFileAsync(FilePin pin, CancellationToken token)
+    internal async ValueTask PrepareFileAsync(FilePin pin, CancellationToken token)
     {
         var target = Path.Combine(DirectoryPath, pin.AssemblyFile);
         if (pin.Entry is null)
@@ -55,12 +56,12 @@ internal sealed class ParserResources(ResourcePackManager downloads)
         }
 
         if (ResourcePackManager.FileMatches(target, pin.Digest)) return;
-        var archive = Path.Combine(DirectoryPath, pin.Name);
-        await downloads.EnsureFileAsync(archive, pin.DownloadUrl, pin.Sha256, pin.Size, token).ConfigureAwait(false);
+        using var archive = await OpenArchiveAsync(pin, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
         var staging = target + ".tmp";
         try
         {
-            using var zip = ZipFile.OpenRead(archive);
+            using var zip = new ZipArchive(archive, ZipArchiveMode.Read);
             var entry = zip.GetEntry(pin.Entry) ?? throw new InvalidDataException($"Missing {pin.Entry}.");
             entry.ExtractToFile(staging, overwrite: true);
             if (!ResourcePackManager.FileMatches(staging, pin.Digest))
@@ -69,6 +70,42 @@ internal sealed class ParserResources(ResourcePackManager downloads)
             File.Move(staging, target, overwrite: true);
         }
         finally { File.Delete(staging); }
+    }
+
+    private async Task<FileStream> OpenArchiveAsync(FilePin pin, CancellationToken token)
+    {
+        var path = Path.Combine(DirectoryPath, pin.Name);
+        string? fallback = null;
+        if (pin.DownloadUrl.StartsWith(NuGetBase, StringComparison.OrdinalIgnoreCase))
+        {
+            var root = nugetPackages ?? Environment.GetEnvironmentVariable("NUGET_PACKAGES");
+            if (string.IsNullOrWhiteSpace(root))
+                root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+            var cached = Path.Combine(root, pin.DownloadUrl[NuGetBase.Length..]);
+            if (TryOpenPackage(cached, pin) is { } package) return package;
+            fallback = $"https://globalcdn.nuget.org/packages/{pin.Name}";
+        }
+        await downloads.EnsureFileAsync(path, pin.DownloadUrl, pin.Sha256, pin.Size, token, fallbackUrl: fallback)
+            .ConfigureAwait(false);
+        return File.OpenRead(path);
+    }
+
+    private static FileStream? TryOpenPackage(string path, FilePin pin)
+    {
+        FileStream? stream = null;
+        try
+        {
+            stream = File.OpenRead(path);
+            if (stream.Length == pin.Size &&
+                Convert.ToHexString(SHA256.HashData(stream)).Equals(pin.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                stream.Position = 0;
+                return stream;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        stream?.Dispose();
+        return null;
     }
 
     internal static void VerifyHostFile(string source)

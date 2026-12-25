@@ -14,7 +14,7 @@ using TigerACT.Protocol;
 
 internal static class PackageTests
 {
-    internal static async Task Run(string root, bool testHost)
+    internal static async Task<string[]> Run(string root, string sources)
     {
         var paths = new PluginPaths(Path.Combine(root, "profile"));
         paths.EnsureCreated();
@@ -35,7 +35,6 @@ internal static class PackageTests
               !Directory.Exists(Path.Combine(package, "BundledCactbot")), "Runtime-only payload");
         using var downloads = new ResourcePackManager(package, TestPaths.Cache, logger);
         var parser = new ParserResources(downloads);
-        await RuntimeDownloadTests.RunAsync(root, logger);
         await parser.EnsureAsync(default);
         await PackagedLoadTests.RunAsync(Path.Combine(root, "dynamic"), parser.DirectoryPath);
         Console.WriteLine("PASS  Parser cache and managed load");
@@ -52,12 +51,12 @@ internal static class PackageTests
         var bundles = new BundledActPluginManager(installer, config, downloads);
         bundles.LoadBundle();
         ExtensionPlan Resolve() => ExtensionPolicy.Resolve(config, installer, bundles);
-        Check(bundles.Plugins.Count == 3, "Extension catalog size");
+        Check(bundles.Plugins.Count == ExtensionPolicy.Order.Length, "Extension catalog size");
         Check(Resolve().Installed.Count == 0 && !config.EnableCactbot, "Fresh startup");
         Check(!config.IsActCapabilityAllowed("postnamazu", ActCapability.GameCommand), "Command defaults");
-        var sources = Environment.GetEnvironmentVariable("TIGERACT_TEST_EXTENSIONS") ?? Path.Combine(root, "extensions");
         await Parallel.ForEachAsync(bundles.Plugins, async (plugin, token) =>
         {
+            if (plugin.Id == "silverdasher") return;
             var path = await bundles.DownloadAsync(plugin, token);
             var directory = Path.Combine(sources, plugin.Id);
             Directory.CreateDirectory(directory);
@@ -71,10 +70,40 @@ internal static class PackageTests
         foreach (var id in ExtensionPolicy.Order)
             await ExtensionPolicy.SetEnabledAsync(config, bundles, id, true, default);
         var plan = Resolve();
-        Check(plan.Installed.Count == 3 && plan.Enabled("simulant"),
+        Check(plan.Installed.Count == ExtensionPolicy.Order.Length && plan.Enabled("simulant"),
             "Installed: " + string.Join(",", plan.Installed.Keys) + " blocked: " + string.Join(",", plan.Blocked));
-        Check(plan.Shared.AllowedPluginIds.SequenceEqual(["postnamazu", "triggernometry", "simulant"]),
+        Check(plan.Shared.AllowedPluginIds.SequenceEqual(ExtensionPolicy.Order),
             "Shared load order: " + string.Join(",", plan.Shared.AllowedPluginIds));
+        if (ResourcePackManager.HasSilverDasherChannel)
+        {
+            var silver = plan.Installed["silverdasher"];
+            var descriptor = bundles.Plugins.Single(p => p.Id == "silverdasher");
+            try
+            {
+                ResourcePackManager.VerifySilverRelease(descriptor, "{}"u8.ToArray(), new byte[64]);
+                throw new Exception("Unsigned SilverDasher release accepted.");
+            }
+            catch (InvalidDataException) { }
+            Check(!silver.Manifest.UserInstalled && plan.Enabled("silverdasher") &&
+                config.IsActCapabilityAllowed("silverdasher", ActCapability.NativeGameMemory) &&
+                File.Exists(Path.Combine(silver.InstallDirectory, "data", "opcodes.json")) &&
+                silver.DisplayVersion == FileVersionInfo.GetVersionInfo(
+                    Path.Combine(silver.InstallDirectory, "libs", "SilverDasher.Core.dll")).FileVersion,
+                "SilverDasher installation and Core version");
+            await ExtensionPolicy.SetEnabledAsync(config, bundles, "silverdasher", false, default);
+            Check(!Resolve().Enabled("silverdasher"), "Disable SilverDasher");
+            await ExtensionPolicy.SetEnabledAsync(config, bundles, "silverdasher", true, default);
+            Check(Resolve().Enabled("silverdasher"), "Reactivate SilverDasher");
+            var dependency = Path.Combine(silver.InstallDirectory, "libs", "MQTTnet.dll");
+            var original = File.ReadAllBytes(dependency);
+            try
+            {
+                File.WriteAllBytes(dependency, [0]);
+                Check(!Resolve().Enabled("silverdasher"), "Reject modified SilverDasher dependency");
+            }
+            finally { File.WriteAllBytes(dependency, original); }
+            Console.WriteLine("PASS  SilverDasher " + silver.DisplayVersion + " installation, integrity and reactivation");
+        }
         Check(config.ActPluginPermissions.Count == 0 &&
             config.IsActCapabilityAllowed("triggernometry", ActCapability.TextToSpeech) &&
             !config.IsActCapabilityAllowed("triggernometry", ActCapability.HighRiskScript) &&
@@ -87,7 +116,7 @@ internal static class PackageTests
         config.DisabledActPluginIds.Add("simulant");
         Check(!Resolve().Enabled("simulant") && Resolve().Enabled("triggernometry"), "Independent disable");
         config.DisabledActPluginIds.Remove("simulant");
-        Console.WriteLine("PASS  Packaged Host, three extensions, and capability presets");
+        Console.WriteLine("PASS  Packaged Host, managed extensions, and capability presets");
 
         var cactbot = new CactbotPackageInstaller(paths, logger);
         var resources = new BundledCactbotManager(downloads, cactbot);
@@ -115,7 +144,16 @@ internal static class PackageTests
         await ExtensionPolicy.SetEnabledAsync(single, standalone, sim.Id, false, default);
         Check(!ExtensionPolicy.Resolve(single, isolated, standalone).Enabled("simulant"), "Explicit disable");
         await new ParserResources(cache).EnsureAsync(default);
-        foreach (var plugin in standalone.Plugins) await standalone.DownloadAsync(plugin, default);
+        foreach (var plugin in standalone.Plugins.Where(p => p.Id != "silverdasher"))
+            await standalone.DownloadAsync(plugin, default);
+        if (ResourcePackManager.HasSilverDasherChannel)
+        {
+            var offlineBundles = new BundledActPluginManager(installer, config, cache);
+            offlineBundles.LoadBundle();
+            await offlineBundles.InstallAsync(offlineBundles.Plugins.Single(p => p.Id == "silverdasher"),
+                default, operation: new(), automatic: true);
+            Check(Resolve().Enabled("silverdasher"), "SilverDasher must remain usable offline");
+        }
         Console.WriteLine("PASS  Offline parser and extension reuse, standalone Simulant " + sim.Version);
 
         using var empty = new ResourcePackManager(package, Path.Combine(root, "empty"), logger, offline);
@@ -135,35 +173,8 @@ internal static class PackageTests
         Check(!stopped && !single.BundledPluginDisclosureKeys.ContainsKey("postnamazu"), "Failed download modified the active host");
         Console.WriteLine("PASS  Failed downloads leave other extensions intact");
 
-        if (!testHost) return;
-        var tests = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
-        var runner = Path.Combine(tests, "TigerACT.HostSmokeTests", "bin", "Release",
-            "net10.0-windows", "TigerACT.HostSmokeTests.exe");
-        var info = new ProcessStartInfo(runner)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true
-        };
-        info.Environment["TIGERACT_TEST_EXTENSIONS"] = sources;
-        info.ArgumentList.Add(Path.Combine(assets.TargetDirectory, "TigerACT.Host.exe"));
-        info.ArgumentList.Add(paths.ActPluginDirectory);
-        info.ArgumentList.Add(Path.Combine(root, "host-test"));
-        using var process = Process.Start(info)!;
-        var output = process.StandardOutput.ReadToEndAsync();
-        var errors = process.StandardError.ReadToEndAsync();
-        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5)); }
-        catch (TimeoutException)
-        {
-            process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync();
-            throw;
-        }
-        await Task.WhenAll(output, errors);
-        if (process.ExitCode != 0)
-            throw new InvalidOperationException($"Packaged Host tests failed ({process.ExitCode}).\n{await output}\n{await errors}");
-        Console.WriteLine("PASS  Extracted Host and installed ACT extensions");
+        return [Path.Combine(assets.TargetDirectory, "TigerACT.Host.exe"),
+            paths.ActPluginDirectory, Path.Combine(root, "host-test")];
     }
 
     private sealed class Offline : HttpMessageHandler

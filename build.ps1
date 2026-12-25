@@ -4,6 +4,7 @@ param(
     [string]$DalamudPath = $env:DALAMUD_HOME,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist'),
     [switch]$Test,
+    [ValidateNotNullOrEmpty()][string[]]$TestGroup,
     [switch]$Source
 )
 
@@ -79,6 +80,7 @@ function New-SourceArchive([string]$Destination) {
     finally { $zip.Dispose() }
 }
 
+if ($TestGroup -and ($Test -or $Source)) { throw '-TestGroup runs selected checks only. Use -Test for a release build.' }
 if (-not $IsWindows) { throw 'Windows x64 is required.' }
 if (-not $DalamudPath) {
     foreach ($launcher in 'XIVLauncherCN','XIVLauncher') {
@@ -98,12 +100,10 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $env:DALAMUD_HOME = (Resolve-Path -LiteralPath $DalamudPath).Path.TrimEnd('\')
     Restore-ParserReferences
-    $project = if ($Test) { 'TigerACT.slnx' } else { 'src\TigerACT\TigerACT.csproj' }
+    $project = if ($Test -or $TestGroup) { 'TigerACT.slnx' } else { 'src\TigerACT\TigerACT.csproj' }
     $buildArgs = @('build', $project, '-c', 'Release', '--nologo', "-p:DalamudLibPath=$env:DALAMUD_HOME\", '-clp:ErrorsOnly;Summary')
     Invoke-CheckedProgram 'dotnet' $buildArgs
 
-    $dist = [IO.Directory]::CreateDirectory($OutputDirectory)
-    if ($dist.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Expected a local dist directory.' }
     $stage = [IO.Directory]::CreateTempSubdirectory('TigerACT-build-')
     try {
         $package = Join-Path $stage.FullName 'TigerACT'
@@ -113,31 +113,22 @@ try {
         $version = [version]$manifest.AssemblyVersion
         if ($manifest.InternalName -ne 'TigerACT' -or $manifest.DalamudApiLevel -ne 15) { throw 'Unexpected plugin manifest.' }
         $extensions = Join-Path $stage.FullName 'extensions'
-        $simulant = Join-Path $extensions 'simulant\Simulant.dll'
         foreach ($file in 'TigerACT.dll','host\TigerACT.Host.exe','TigerACT.ActRuntime.dll') {
             if (-not (Test-Path -LiteralPath (Join-Path $package $file))) { throw "Missing package file $file" }
         }
         if (Get-ChildItem -LiteralPath $package -File -Recurse | Where-Object { $_.Name -like 'FFXIV_ACT_Plugin*.dll' -or $_.Name -eq 'Unscrambler.dll' -or $_.Extension -eq '.zip' }) {
             throw 'Unexpected runtime dependency in package.'
         }
-        if ($Test) {
+        if ($Test -or $TestGroup) {
             $env:TIGERACT_PACKAGE = $package
             $env:TIGERACT_TEST_EXTENSIONS = $extensions
-            Invoke-CheckedProgram (Get-TestProgram 'TigerACT.Tests') @('load','audio','stats','replay','ui','upload','host')
-            Invoke-CheckedProgram (Get-TestProgram 'TigerACT.Tests') @('runtime','raidboss')
-            $hostTests = Get-TestProgram 'TigerACT.HostSmokeTests'
-            $previousTestRoot = $env:TIGERACT_TEST_ROOT
-            try {
-                $env:TIGERACT_TEST_ROOT = $stage.FullName
-                Invoke-CheckedProgram $hostTests @('--simulant-only',$simulant,$extensions)
-                Invoke-CheckedProgram $hostTests @('--simulant',$simulant,$extensions)
-            }
-            finally { $env:TIGERACT_TEST_ROOT = $previousTestRoot }
-            Invoke-CheckedProgram (Get-TestProgram 'TigerACT.RuntimeSmokeTests') @(
-                (Join-Path $extensions 'triggernometry\Triggernometry.dll'), (Join-Path $extensions 'postnamazu\PostNamazu.dll'))
-            Invoke-CheckedProgram (Get-TestProgram 'TigerACT.ScannerSmokeTests') @()
+            $groups = if ($Test) { 'release' } else { $TestGroup }
+            Invoke-CheckedProgram (Get-TestProgram 'TigerACT.Tests') $groups
+            if ($TestGroup) { return }
         }
 
+        $dist = [IO.Directory]::CreateDirectory($OutputDirectory)
+        if ($dist.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Expected a local dist directory.' }
         $archive = Join-Path $stage.FullName "TigerACT-$version.zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($package, $archive, 'Optimal', $false)
         $output = Join-Path $dist.FullName "TigerACT-$version"

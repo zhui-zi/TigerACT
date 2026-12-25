@@ -105,11 +105,13 @@ public sealed partial class ResourcePackManager
     }
 
     internal async Task<ExtensionRelease?> FindReleaseAsync(BundledActPluginDescriptor baseline,
-        Version floor, ExtensionOperation operation, CancellationToken token)
+        Version floor, ExtensionOperation operation, CancellationToken token, bool needsInstall = false)
     {
         operation.Set("检查更新");
         switch (baseline.Id)
         {
+            case "silverdasher":
+                return await SilverDasherReleaseAsync(baseline, floor, operation, token, needsInstall).ConfigureAwait(false);
             case "postnamazu":
                 return await PostNamazuAsync(baseline, floor, operation, token).ConfigureAwait(false);
             case "triggernometry":

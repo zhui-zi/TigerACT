@@ -242,6 +242,10 @@ public static partial class LegacyAssemblyRewriter
                 }
 
                 HostPluginBridge.DemandSilverDasherCapability("NativeGameMemory");
+                using var original = File.OpenRead(weaverPath);
+                if (Convert.ToHexStringLower(SHA256.HashData(original)) ==
+                    "188bcbb020966a37ba0c6f101d774c16377bf3fd5e242715046c1e40ac8bd62d")
+                    return NativeLibrary.Load(weaverPath);
                 var compatiblePath = PrepareSilverDasherWeaverCompatibilityCopy(weaverPath);
                 var handle = NativeLibrary.Load(compatiblePath);
                 Console.WriteLine(
@@ -351,6 +355,16 @@ public static partial class LegacyAssemblyRewriter
     public static byte[] RewriteSilverDasherManagedZodiark(string assemblyPath)
     {
         using var input = File.OpenRead(assemblyPath);
+        // The author's read-only build works unmodified.
+        if (Convert.ToHexStringLower(SHA256.HashData(input)) ==
+            "a7320b1ee1a868d9b7349b15fd003869189b90c107e970d48463debe721694cd")
+        {
+            input.Position = 0;
+            var image = new byte[input.Length];
+            input.ReadExactly(image);
+            return image;
+        }
+        input.Position = 0;
         using var definition = AssemblyDefinition.ReadAssembly(input);
         if (!string.Equals(
                 definition.Name.Name,

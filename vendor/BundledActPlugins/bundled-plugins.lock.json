@@ -35,6 +35,26 @@
       "size": 1133056
     },
     {
+      "id": "silverdasher",
+      "name": "银山雀儿 / SilverDasher",
+      "version": "0.7.0.2",
+      "author": "The Players / SilverDasher",
+      "projectUrl": "https://silver.ff14.cafe/",
+      "license": "Proprietary. Direct author authorization for this TigerACT distribution only. No redistribution or third-party cache use.",
+      "relativeAssembly": "SilverDasher.dll",
+      "relativePackage": "silverdasher/SilverDasher.zip",
+      "size": 3298532,
+      "packageSha256": "9fc5ef39e993a444e98e47c624484ec95c867a0a7736557480c78db2c8ea6987",
+      "sha256": "a186db274df54a7882f396edbd25f57d84faff364e6a5718ff3e4fbfb76b111a",
+      "companions": {
+        "libs/MQTTnet.dll": "ff34c768adb99521935a107e9e3dc8bba28db0a0e61869c8eeb7c46c00b09714",
+        "libs/Newtonsoft.Json.dll": "e1e27af7b07eeedf5ce71a9255f0422816a6fc5849a483c6714e1b472044fa9d",
+        "libs/SilverDasher.Core.dll": "5004a78802b3d1a6398793b081352b806c8b8bdaf2bc079a8ccfa2abe384a7df",
+        "libs/SilverDasher.ManagedZodiark.dll": "a7320b1ee1a868d9b7349b15fd003869189b90c107e970d48463debe721694cd",
+        "libs/SilverDasher.Weaver.dll": "188bcbb020966a37ba0c6f101d774c16377bf3fd5e242715046c1e40ac8bd62d"
+      }
+    },
+    {
       "id": "simulant",
       "name": "仿生石 / Simulant",
       "version": "0.5.0.0",

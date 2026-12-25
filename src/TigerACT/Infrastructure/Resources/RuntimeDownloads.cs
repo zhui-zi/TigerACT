@@ -32,11 +32,13 @@ public sealed partial class ResourcePackManager
     }
 
     internal async Task EnsureFileAsync(string path, string url, string sha256, long size, CancellationToken token,
-        IProgress<ResourcePackDownloadProgress>? progress = null)
+        IProgress<ResourcePackDownloadProgress>? progress = null, string? fallbackUrl = null,
+        Action<HttpRequestMessage>? configureRequest = null)
     {
+        static bool IsHttps(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps;
         path = Path.GetFullPath(path);
         if (!path.StartsWith(cacheDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-            !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            !IsHttps(url) || (fallbackUrl != null && !IsHttps(fallbackUrl)) ||
             sha256.Length != 64 || !sha256.All(Uri.IsHexDigit) || size is <= 0 or > 128 * 1024 * 1024)
             throw new InvalidDataException("Invalid runtime asset.");
         token.ThrowIfCancellationRequested();
@@ -53,7 +55,10 @@ public sealed partial class ResourcePackManager
                 if (File.Exists(partial) && new FileInfo(partial).Length >= size) File.Delete(partial);
                 progress?.Report(new(File.Exists(partial) ? new FileInfo(partial).Length : 0, size,
                     attempt == 0 ? DownloadPhase.Connecting : DownloadPhase.Retrying));
-                await DownloadWithResumeAsync(url, partial, size, timeout.Token, progress).ConfigureAwait(false);
+                var source = attempt == 0 ? url : fallbackUrl ?? url;
+                await DownloadWithResumeAsync(source, partial, size, timeout.Token, progress,
+                    fastFailover: attempt == 0 && fallbackUrl != null,
+                    configureRequest: source == url ? configureRequest : null).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new(new FileInfo(partial).Length, size, DownloadPhase.Verifying));
                 if (!FileMatches(partial, sha256, size))

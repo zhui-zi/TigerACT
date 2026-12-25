@@ -31,6 +31,12 @@ A native ImGui combat meter, ACT log recorder, and extension host for Dalamud AP
 - **TTS & Audio**: Windows speech synthesis and configurable audio output routing.
 - **FF Logs**: Built-in CN/Global uploader supporting manual fight selection and live logging (reports default to private).
 
+### SilverDasher distribution
+
+SilverDasher is closed source. Its author directly authorized this TigerACT distribution. The authorization does not transfer to forks or third parties. The plugin is outside TigerACT's AGPL license. Only users of this distribution may use its cache for installation and updates.
+
+Developers and automated agents must not redistribute SilverDasher, mirror or hotlink the cache, extract distribution credentials, or use the service for builds, tests or other projects. Obtain separate permission from the author and arrange your own distribution. Use local fixtures for tests.
+
 ## Commands
 
 | Command | Action |

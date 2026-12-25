@@ -21,8 +21,9 @@ internal sealed record ExtensionPlan(
 
 internal static class ExtensionPolicy
 {
-    public static readonly string[] Order =
-        ["postnamazu", "triggernometry", "simulant"];
+    public static readonly string[] Order = Infrastructure.Resources.ResourcePackManager.HasSilverDasherChannel
+        ? ["postnamazu", "triggernometry", "simulant", "silverdasher"]
+        : ["postnamazu", "triggernometry", "simulant"];
 
     public static readonly ActCapability[] ManualOptionalCapabilities =
     [
@@ -60,7 +61,7 @@ internal static class ExtensionPolicy
     {
         "postnamazu" => "鲶鱼精邮差",
         "triggernometry" => "Triggernometry",
-        "silverdasher" => "SilverDasher",
+        "silverdasher" => "银山雀儿",
         "simulant" => "仿生石 · Simulant",
         "cactbot" => "Cactbot",
         _ => id,
@@ -93,7 +94,7 @@ internal static class ExtensionPolicy
             var bundle = bundles.Plugins.SingleOrDefault(p => p.Id == id)
                 ?? throw new InvalidDataException("找不到扩展版本信息。");
             backup = await bundles.InstallAsync(bundle, token, beforeChange, operation).ConfigureAwait(false);
-            if (id is "simulant")
+            if (id is "simulant" or "silverdasher")
                 config.SetActCapability(id, ActCapability.NativeGameMemory, true);
         }
         else if (beforeChange is not null) await beforeChange().ConfigureAwait(false);
@@ -209,11 +210,13 @@ internal static class ExtensionPolicy
             if (!installed.TryGetValue(id, out var item) || !item.Enabled) continue;
             if (!bundles.IsAllowedToLoad(item))
             {
-                blocked[id] = "扩展文件已变化，请重新启用。";
+                blocked[id] = id == "silverdasher" && item.Manifest.UserInstalled
+                    ? "点击修复，安装作者授权的银山雀儿版本。"
+                    : "扩展文件已变化，请重新启用。";
                 continue;
             }
 
-            if (id is "simulant" &&
+            if (id is "simulant" or "silverdasher" &&
                 !config.IsActCapabilityAllowed(id, ActCapability.NativeGameMemory))
             {
                 blocked[id] = "请重新启用以连接游戏。";

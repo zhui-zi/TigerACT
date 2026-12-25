@@ -4,7 +4,7 @@
     <AssemblyName>TigerACT</AssemblyName>
     <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/_/TigerACT</PathMap>
     <RootNamespace>TigerACT</RootNamespace>
-    <Version>0.2.4.0</Version>
+    <Version>0.2.4.1</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <InformationalVersion>$(Version)</InformationalVersion>
@@ -30,6 +30,8 @@
     <ProjectReference Include="../TigerACT.ActRuntime/TigerACT.ActRuntime.csproj" />
     <EmbeddedResource Include="../../vendor/parser.lock.json" LogicalName="parser.lock.json" />
     <EmbeddedResource Include="../../vendor/BundledActPlugins/bundled-plugins.lock.json" LogicalName="bundled-plugins.lock.json" />
+    <EmbeddedResource Include="$(LocalAppData)\TigerACT\Publisher\SilverDasher.channel" LogicalName="SilverDasher.channel"
+                      Condition="'$(Configuration)' == 'Release' and Exists('$(LocalAppData)\TigerACT\Publisher\SilverDasher.channel') and Exists('../../TigerACT.publisher.user')" />
     <EmbeddedResource Include="../../vendor/BundledCactbot/bundled-cactbot.lock.json" LogicalName="bundled-cactbot.lock.json" />
     <Content Include="../../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />

@@ -175,6 +175,9 @@ public sealed partial class Plugin
                     finally { ImGui.EndTable(); }
                 }
 
+                if (ExtensionPolicy.IsBundled("silverdasher"))
+                    Note("银山雀儿为闭源插件，本发布已获作者直接授权。仅供 TigerACT 用户安装和更新，禁止擅自再发布、盗链或滥用缓存。");
+
                 var hasProgress = false;
                 foreach (var id in ExtensionPolicy.Order)
                 {

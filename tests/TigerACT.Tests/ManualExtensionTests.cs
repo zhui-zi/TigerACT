@@ -16,9 +16,9 @@ using Mono.Cecil.Cil;
 
 internal static class ManualExtensionTests
 {
-    internal static async Task RunAsync(string root, bool testHost)
+    internal static async Task RunAsync(string root, bool testHost, bool recovery = false)
     {
-        var scope = Path.Combine(root, "manual-extensions");
+        var scope = Path.Combine(root, recovery ? "recovery" : testHost ? "manual-extensions" : "manual-policy");
         var paths = new PluginPaths(Path.Combine(scope, "profile"));
         paths.EnsureCreated();
         var logger = new PluginLogger(DispatchProxy.Create<IPluginLog, NoOpPluginLogProxy>());
@@ -91,8 +91,7 @@ internal static class ManualExtensionTests
             using var parserCache = new ResourcePackManager(package, TestPaths.Cache, logger);
             var parser = new ParserResources(parserCache);
             await parser.EnsureAsync(CancellationToken.None);
-            var ttsReceived = new TaskCompletionSource<HostTtsRequest>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
+            var speech = System.Threading.Channels.Channel.CreateUnbounded<HostTtsRequest>();
             var ipc = new HostIpcClient(
                 logger,
                 () => plan.Shared,
@@ -107,8 +106,8 @@ internal static class ManualExtensionTests
                 packagedHostDirectory: Path.Combine(package, "host"),
                 sharedAssemblyDirectory: package,
                 parserAssemblyDirectory: parser.DirectoryPath);
-            supervisor.GenericTtsRequested += (_, request) => ttsReceived.TrySetResult(request);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            supervisor.GenericTtsRequested += (_, request) => speech.Writer.TryWrite(request);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(recovery ? 100 : 45));
             await supervisor.StartAsync(timeout.Token);
             await supervisor.WaitForPluginStartupAsync(timeout.Token);
 
@@ -131,11 +130,13 @@ internal static class ManualExtensionTests
             Check(supervisor.OpenPluginUi(imported.Manifest.Id),
                 "Host rejected OpenPluginUi for running manual plugin.");
 
-            const string triggerLine = "[00:00:01.000] 00:0038::TIGERACT_MANUAL_TRIGGER";
-            supervisor.PublishLog(DateTimeOffset.Now, triggerLine, triggerLine, isImport: false);
-            var tts = await ttsReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Check(tts.Text == "manual-companion-ok",
-                $"Expected manual plugin TTS 'manual-companion-ok', got '{tts.Text}'.");
+            await HostRecoveryTests.CheckSpeechAsync(supervisor, speech.Reader, timeout.Token);
+            if (recovery)
+            {
+                var assets = new CompatibilityHostAssets(paths.HostDirectory, logger);
+                await HostRecoveryTests.RunAsync(supervisor, speech.Reader,
+                    Path.Combine(assets.TargetDirectory, "TigerACT.Host.exe"), timeout.Token);
+            }
         }
 
         // 6. Uninstall removes plugin from discovery and cleans config state.

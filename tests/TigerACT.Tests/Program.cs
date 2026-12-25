@@ -1,53 +1,25 @@
 using System.Reflection;
 
+if (args is ["--list"])
+{
+    TestPlan.List();
+    return 0;
+}
+
 var root = Directory.CreateTempSubdirectory("TigerACT.Tests-").FullName;
 try
 {
+    TestPlan plan;
+    try { plan = TestPlan.Create(args, root); }
+    catch (ArgumentException error)
+    {
+        Console.Error.WriteLine(error.Message);
+        Console.Error.WriteLine("Use --list for valid test groups.");
+        return 2;
+    }
+
     Console.WriteLine("Package: " + TestPaths.Package);
-    if (args.Contains("load"))
-    {
-        ProfileTests.Run(root);
-        await PackagedLoadTests.RunAsync(root);
-    }
-    if (args.Contains("stats"))
-    {
-        IncrementalSnapshotTests.Run();
-        MeterPresentationTests.Run();
-    }
-    if (args.Length == 0 || args.Contains("audio")) NativeAudioSmokeTests.Run();
-    if (args.Length == 0 || args.Contains("stats")) CombatDrilldownSmokeTests.Run();
-    if (args.Length == 0 || args.Contains("replay")) await LogReplayAndExportSmokeTests.RunAsync(root);
-    foreach (var file in args.Where(arg => Path.GetExtension(arg).ToLowerInvariant() is ".log" or ".zip"))
-        await LocalLogTest.RunAsync(file, root);
-    if (args.Contains("runtime"))
-    {
-        NotActStatisticsSmokeTests.Run();
-        CactbotSubscriptionTests.Run();
-        AllianceRosterSmokeTests.Run();
-        CombatFrameWorkerTests.Run();
-        CrowdedEncounterSmokeTests.Run();
-        EncounterTargetReentrySmokeTests.Run();
-        FallbackCombatEventSmokeTests.Run();
-        MissingStatusManagerSmokeTests.Run();
-        EncounterResetSmokeTests.Run();
-        await EncounterResetSmokeTests.AdapterAsync(root);
-        await EncounterHistorySmokeTests.RunAsync(root);
-        await ProgressionPhaseSmokeTests.RunAsync(root);
-        var failures = await TriggerEventOrderingSmokeTests.RunAsync(root);
-        if (failures.Count != 0) throw new Exception(string.Join(Environment.NewLine, failures));
-    }
-    if (args.Contains("raidboss")) await RaidbossTests.Run(root);
-    if (args.Contains("ui")) NativeUiTests.Run(root);
-    if (args.Length == 0 || args.Contains("package") || args.Contains("host"))
-    {
-        await PackageTests.Run(root, args.Contains("host"));
-        await ManualExtensionTests.RunAsync(root, args.Contains("host"));
-    }
-    else if (args.Contains("manual"))
-    {
-        await ManualExtensionTests.RunAsync(root, testHost: true);
-    }
-    if (args.Length == 0 || args.Contains("upload")) await FflogsUploadSmokeTests.RunAsync(root);
+    return await plan.RunAsync();
 }
 finally
 {

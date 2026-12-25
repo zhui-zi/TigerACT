@@ -17,6 +17,8 @@ public sealed class BundledActPluginManager(
     public void LoadBundle()
     {
         var manifest = ResourcePackManager.ReadLock("bundled-plugins.lock.json", RuntimeManifestContext.Default.BundledActPluginLock);
+        if (!ResourcePackManager.HasSilverDasherChannel)
+            manifest.Plugins.RemoveAll(p => p.Id == "silverdasher");
         if (manifest.SchemaVersion != 1 ||
             !manifest.Plugins.Select(p => p.Id).Order().SequenceEqual(ExtensionPolicy.Order.Order()))
             throw new InvalidDataException("Invalid extension manifest.");
@@ -84,6 +86,8 @@ public sealed class BundledActPluginManager(
     private async Task<string> DownloadReleaseAsync(BundledActPluginDescriptor plugin,
         CancellationToken token, ExtensionOperation? operation)
     {
+        if (plugin.Id == "silverdasher")
+            return await downloads.DownloadSilverDasherAsync(plugin, token, operation).ConfigureAwait(false);
         var component = "act-" + plugin.Id;
         var packaged = !string.IsNullOrWhiteSpace(plugin.RelativePackage);
         var hash = packaged ? plugin.PackageSha256 : plugin.Sha256;
@@ -137,11 +141,13 @@ public sealed class BundledActPluginManager(
         var keep = authorized && localVersion >= minimum;
         var reference = keep ? InstalledRelease(plugin, installed!) : plugin;
         ExtensionRelease? latest = null;
+        if (plugin.Id == "silverdasher" && !keep) operation ??= new ExtensionOperation();
         if (operation != null)
         {
             try
             {
-                latest = await downloads.FindReleaseAsync(reference, keep ? localVersion : minimum, operation, token)
+                latest = await downloads.FindReleaseAsync(reference, keep ? localVersion : minimum, operation, token,
+                        needsInstall: !keep)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (!token.IsCancellationRequested)

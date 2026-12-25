@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -91,5 +92,74 @@ internal static class RuntimeDownloadTests
         if (transport.Requests.Count > 0 || !File.ReadAllBytes(path).SequenceEqual(data))
             throw new Exception("Full response after resume failed");
         Console.WriteLine("PASS  Download resume, range recovery, size and digest rejection, cancellation and atomic repair");
+        await ParserPackageAsync(folder, logger);
+    }
+
+    private sealed class NuGetTransport : HttpMessageHandler
+    {
+        internal readonly List<string> Requests = [];
+        internal byte[] Response = [];
+        internal CancellationTokenSource? Cancel;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Requests.Add(request.RequestUri!.AbsoluteUri);
+            Cancel?.Cancel();
+            token.ThrowIfCancellationRequested();
+            if (request.RequestUri.Host == "api.nuget.org") throw new TaskCanceledException("Request timed out");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Response) });
+        }
+    }
+
+    private static async Task ParserPackageAsync(string root, PluginLogger logger)
+    {
+        const string name = "sample.1.2.3.nupkg";
+        const string relative = "sample/1.2.3/" + name;
+        const string primary = "https://api.nuget.org/v3-flatcontainer/" + relative;
+        const string cdn = "https://globalcdn.nuget.org/packages/" + name;
+        const string entry = "lib/net10.0/sample.dll";
+        var data = "Parser assembly"u8.ToArray();
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        using (var stream = zip.CreateEntry(entry).Open()) stream.Write(data);
+        var bytes = buffer.ToArray();
+        static string Hash(byte[] value) => Convert.ToHexString(SHA256.HashData(value));
+        var pin = new ParserResources.FilePin(name, primary, Hash(bytes), bytes.Length, entry, Hash(data));
+        var transport = new NuGetTransport { Response = bytes };
+        using var client = new HttpClient(transport);
+        using var downloads = new ResourcePackManager(TestPaths.Package, root, logger, client);
+        var packages = Path.Combine(root, "packages");
+        var parser = new ParserResources(downloads, packages);
+        Directory.CreateDirectory(parser.DirectoryPath);
+        var target = Path.Combine(parser.DirectoryPath, pin.AssemblyFile);
+        var archive = Path.Combine(parser.DirectoryPath, name);
+
+        await parser.PrepareFileAsync(pin, default);
+        if (!transport.Requests.SequenceEqual([primary, cdn]) || !ResourcePackManager.FileMatches(target, pin.Digest))
+            throw new Exception("Parser did not recover from a NuGet timeout");
+        File.Delete(target);
+        File.Delete(archive);
+        transport.Requests.Clear();
+        var cached = Path.Combine(packages, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(cached)!);
+        File.WriteAllBytes(cached, bytes);
+        await parser.PrepareFileAsync(pin, default);
+        if (transport.Requests.Count != 0 || !ResourcePackManager.FileMatches(target, pin.Digest))
+            throw new Exception("Verified NuGet package was not reused offline");
+
+        File.WriteAllText(target, "old");
+        transport.Response = new byte[bytes.Length];
+        File.WriteAllBytes(cached, transport.Response);
+        try { await parser.PrepareFileAsync(pin, default); throw new Exception("Corrupt parser accepted"); }
+        catch (IOException ex) when (ex.InnerException is InvalidDataException) { }
+        if (!transport.Requests.SequenceEqual([primary, cdn]) || File.Exists(archive) || File.ReadAllText(target) != "old")
+            throw new Exception("Corrupt cache or CDN response changed the parser");
+        transport.Requests.Clear();
+        using var cancel = new CancellationTokenSource();
+        transport.Cancel = cancel;
+        try { await parser.PrepareFileAsync(pin, cancel.Token); throw new Exception("Cancellation ignored"); }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        if (!transport.Requests.SequenceEqual([primary])) throw new Exception("Cancelled request reached the CDN");
+        Console.WriteLine("PASS  Parser NuGet timeout recovery, offline cache, digest checks and cancellation");
     }
 }
