@@ -1,0 +1,61 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>TigerACT</AssemblyName>
+    <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/_/TigerACT</PathMap>
+    <RootNamespace>TigerACT</RootNamespace>
+    <Version>0.2.4.0</Version>
+    <AssemblyVersion>$(Version)</AssemblyVersion>
+    <FileVersion>$(Version)</FileVersion>
+    <InformationalVersion>$(Version)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Name>TigerACT</Name>
+    <Author>zhui-zi</Author>
+    <RepoUrl>https://github.com/zhui-zi/TigerACT</RepoUrl>
+    <RepositoryUrl>$(RepoUrl)</RepositoryUrl>
+    <IconUrl>https://raw.githubusercontent.com/zhui-zi/DalamudPlugins/main/plugins/TigerACT/icon.png</IconUrl>
+    <Punchline>简单优雅的dalamud act</Punchline>
+    <Tags>ACT;FFLogs;Cactbot;Triggernometry</Tags>
+    <Description>简单优雅的dalamud act</Description>
+    <MinimumDalamudVersion>15.0.0</MinimumDalamudVersion>
+    <CanUnloadAsync>true</CanUnloadAsync>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <CompatibilityHostTargetFramework>net10.0-windows</CompatibilityHostTargetFramework>
+    <SystemSpeechRuntimeImplementation>..\TigerACT.Host\bin\$(Configuration)\$(CompatibilityHostTargetFramework)\runtimes\win\lib\net10.0\System.Speech.dll</SystemSpeechRuntimeImplementation>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../TigerACT.Host/TigerACT.Host.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+    <ProjectReference Include="../TigerACT.Protocol/TigerACT.Protocol.csproj" />
+    <ProjectReference Include="../TigerACT.ActRuntime/TigerACT.ActRuntime.csproj" />
+    <EmbeddedResource Include="../../vendor/parser.lock.json" LogicalName="parser.lock.json" />
+    <EmbeddedResource Include="../../vendor/BundledActPlugins/bundled-plugins.lock.json" LogicalName="bundled-plugins.lock.json" />
+    <EmbeddedResource Include="../../vendor/BundledCactbot/bundled-cactbot.lock.json" LogicalName="bundled-cactbot.lock.json" />
+    <Content Include="../../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="CopyCompatibilityHost" BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">
+    <ItemGroup>
+      <CompatibilityHostFiles Include="../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/*.dll"
+                              Exclude="../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/System.Speech.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Mono.Cecil.Pdb.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Mono.Cecil.Mdb.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Mono.Cecil.Rocks.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Advanced Combat Tracker.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/FFXIV_ACT_Plugin*.dll" />
+      <CompatibilityHostFiles Include="../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/*.exe" />
+      <CompatibilityHostFiles Include="../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/*.json" />
+      <CompatibilityHostFiles Include="$(SystemSpeechRuntimeImplementation)" />
+    </ItemGroup>
+    <ItemGroup>
+      <DownloadedParserFiles Include="$(OutputPath)FFXIV_ACT_Plugin*.dll;$(OutputPath)Unscrambler.dll" />
+    </ItemGroup>
+    <Delete Files="@(DownloadedParserFiles)" />
+    <RemoveDir Directories="$(OutputPath)host;$(OutputPath)BundledActPlugins;$(OutputPath)BundledCactbot" />
+    <MakeDir Directories="$(OutputPath)host" />
+    <Copy SourceFiles="@(CompatibilityHostFiles)" DestinationFolder="$(OutputPath)host" SkipUnchangedFiles="true" />
+    <Delete Files="$(OutputPath)TigerACT.Host.exe;$(OutputPath)TigerACT.Host.deps.json;$(OutputPath)TigerACT.Host.runtimeconfig.json" />
+    <ItemGroup Condition="'$(Configuration)' == 'Release'">
+      <ReleaseDebugSymbols Include="$(OutputPath)**/*.pdb" />
+      <ReleaseXmlDocs Include="$(OutputPath)Microsoft.Web.WebView2.*.xml" />
+    </ItemGroup>
+    <Delete Files="@(ReleaseDebugSymbols);@(ReleaseXmlDocs)" Condition="'$(Configuration)' == 'Release'" />
+  </Target>
+
+</Project>

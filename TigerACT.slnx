@@ -1,0 +1,19 @@
+<Solution>
+  <Project Path="src/TigerACT/TigerACT.csproj" />
+  <Project Path="src/TigerACT.ActRuntime/TigerACT.ActRuntime.csproj" />
+  <Project Path="src/TigerACT.Host/TigerACT.Host.csproj" />
+  <Project Path="src/TigerACT.Protocol/TigerACT.Protocol.csproj" />
+  <Project Path="tests/TigerACT.HostSmokeTests/TigerACT.HostSmokeTests.csproj" />
+  <Project Path="tests/TigerACT.RuntimeSmokeTests/TigerACT.RuntimeSmokeTests.csproj" />
+  <Project Path="tests/TigerACT.ScannerSmokeTests/TigerACT.ScannerSmokeTests.csproj" />
+  <Project Path="tests/TigerACT.Tests/TigerACT.Tests.csproj" />
+  <Folder Name="/IINACT/">
+    <Project Path="vendor/IINACT/FetchDependencies/FetchDependencies.csproj" />
+    <Project Path="vendor/IINACT/IINACT/IINACT.csproj" />
+    <Project Path="vendor/IINACT/machina/Machina/Machina.csproj" />
+    <Project Path="vendor/IINACT/machina/Machina.FFXIV/Machina.FFXIV.csproj" />
+    <Project Path="vendor/IINACT/NotACT/NotACT.csproj" />
+    <Project Path="vendor/IINACT/OverlayPlugin.Common/OverlayPlugin.Common.csproj" />
+    <Project Path="vendor/IINACT/OverlayPlugin.Core/OverlayPlugin.Core.csproj" />
+  </Folder>
+</Solution>

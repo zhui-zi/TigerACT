@@ -1,0 +1,494 @@
+using Dalamud.Game.Command;
+using TigerACT.Audio;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
+using TigerACT.Core.Interfaces;
+using TigerACT.ActRuntime;
+using TigerACT.Compatibility.PluginHost;
+using TigerACT.Compatibility.Cactbot;
+using TigerACT.Core.Models;
+using TigerACT.Core.State;
+using TigerACT.Encounters;
+using TigerACT.Fflogs;
+using TigerACT.Fflogs.Upload;
+using TigerACT.Infrastructure.Ipc;
+using TigerACT.Infrastructure.Logging;
+using TigerACT.Infrastructure.Processes;
+using TigerACT.Meter;
+using TigerACT.Overlay;
+using TigerACT.Parser;
+using TigerACT.Protocol;
+using TigerACT.UI;
+using System.Threading.Channels;
+using System.Numerics;
+using NativeGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using NativeFramework = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework;
+
+namespace TigerACT.Plugin;
+
+public sealed partial class Plugin
+{
+    private void OnReplayLogLineForHost(
+        DateTimeOffset timestamp,
+        string rawLine,
+        string actLine)
+    {
+        if (!IsSessionActive())
+        {
+            return;
+        }
+
+        // Triggers fire on these lines with their delays, so the broker keeps refusing actions
+        // others can see for a while after the last replayed line (see HandleHostCommandAsync).
+        Volatile.Write(ref replayHostGuardUntil, Environment.TickCount64 + 30_000);
+        hostSupervisor?.PublishLog(timestamp, rawLine, actLine, isImport: false);
+    }
+
+    // Host commands that reach other players or press keys in the game. While a replay feeds
+    // the Hosts, triggers reacting to an old fight must not run them in the real one; local
+    // speech and drawings stay allowed so the replay can still be checked.
+    private static bool IsReplayBlockedHostCommand(string command)
+        => command is "postnamazu.chat" or "postnamazu.mark" or "postnamazu.place" or
+            "postnamazu.preset" or "postnamazu.sendkey";
+
+    private void SendEncounterSummaryToChat(
+        Encounter encounter,
+        GameChatChannel channel,
+        EncounterExportPreset preset)
+    {
+        var commands = EncounterTextExporter.BuildChatCommands(
+            encounter,
+            configuration.Meter,
+            text,
+            channel,
+            zoneNameLocalizer.Localize,
+            preset,
+            configuration.Meter.ExportCustomTemplate,
+            configuration.Meter.ExportCustomRowTemplate);
+        if (commands.Count > 0)
+        {
+            _ = chatExportSender.SendCommandsAsync(commands);
+        }
+    }
+    private void OnRawLogLineForHost(
+        DateTimeOffset timestamp,
+        string rawLine,
+        string actLine,
+        bool isImport)
+    {
+        if (!IsSessionActive())
+        {
+            return;
+        }
+        hostSupervisor?.PublishLog(timestamp, rawLine, actLine, isImport);
+    }
+
+    private void OnPhaseAction(uint action)
+    {
+        if (IsSessionActive() && configuration.Fflogs.Enabled) estimates.Value.ObserveAction(action);
+    }
+
+    private void OnZoneChangedForHost(uint territoryId, string zoneName)
+    {
+        if (!IsSessionActive())
+        {
+            return;
+        }
+        // Trigger repositories are territory-scoped; delayed or indefinite PictoACT VFX from
+        // the old territory can never be valid after a zone transition.
+        triggernometryNativeBridge?.Clear();
+        pictoActOverlay?.Clear();
+        if (hostSupervisor is null && !configuration.Fflogs.Enabled) return;
+        var localizedZoneName = zoneNameLocalizer.Localize(territoryId, zoneName);
+        if (configuration.Fflogs.Enabled) estimates.Value.NotifyTerritoryChanged(
+            territoryId,
+            localizedZoneName);
+        // ACT exposes the client-language zone name. Trigger packs commonly compare _zone
+        // with that localized value, even when the network parser reports an English name.
+        hostSupervisor?.PublishZone(territoryId, localizedZoneName);
+    }
+
+    private void OnNetworkReceivedForHost(string connection, long epoch, byte[] message)
+    {
+        if (!IsSessionActive())
+        {
+            return;
+        }
+        _ = hostSupervisor?.PublishSilverDasherNetwork(connection, epoch, message);
+    }
+
+    private void OnEncounterChangedForHost(bool finished)
+    {
+        if (finished)
+        {
+            if (audioOutput.IsValueCreated) AudioOutput.StopTts();
+        }
+        else
+        {
+            logReplayController.NotifyLiveCombatStarted();
+        }
+        if (!IsSessionActive())
+        {
+            return;
+        }
+        hostSupervisor?.PublishEncounter(finished);
+    }
+
+    private long nextUploadStatusPoll;
+
+    private void OnFrameworkUpdateForHost(IFramework _)
+    {
+        if (Volatile.Read(ref pluginInitialized) == 0)
+        {
+            // The subscription order is intentional, but a construction-time frame must
+            // not touch windows that have not yet been assigned.
+            return;
+        }
+
+        CheckActiveParsers();
+        if (uploads.IsValueCreated && Environment.TickCount64 >= nextUploadStatusPoll)
+        {
+            nextUploadStatusPoll = Environment.TickCount64 + 750;
+            Uploads.Tick();
+        }
+        if (!IsSessionActive())
+        {
+            return;
+        }
+        var hostsActive = hostSupervisor?.IsRunning == true;
+        if (!actRuntime.IsParserRunning && !hostsActive)
+        {
+            if (nextHostEntitySnapshotAt != default || localPlayerPoseSnapshot != null)
+            {
+                hostEntitySnapshotBaseline = null;
+                hostEntityBaselineById = null;
+                nextHostEntitySnapshotAt = default;
+                Volatile.Write(ref localPlayerPoseSnapshot, null);
+                Volatile.Write(ref playerIdentitySnapshot, []);
+                Volatile.Write(ref observedPlayerIdentitySnapshot, []);
+            }
+            return;
+        }
+        encounterModeStateProvider.Update();
+        var now = DateTimeOffset.UtcNow;
+        if (actRuntime.IsOverlayRunning) UpdateHtmlOverlaySuppression(now);
+        if (hostsActive)
+        {
+            ApplyPendingPostNamazuHeading(now);
+            hostSupervisor?.SetMemoryProtectionCombatState(encounterModeStateProvider.Read().InCombat);
+        }
+        if (actRuntime.IsOverlayRunning)
+            UpdatePlayerPose(now);
+        else if (localPlayerPoseSnapshot != null)
+            Volatile.Write(ref localPlayerPoseSnapshot, null);
+
+        var fullSnapshotDue = now >= nextHostEntitySnapshotAt || (hostsActive && hostEntitySnapshotBaseline is null);
+        if (!hostsActive)
+        {
+            if (!fullSnapshotDue) return;
+            nextHostEntitySnapshotAt = now.AddMilliseconds(500);
+            hostEntitySnapshotBaseline = null;
+            hostEntityBaselineById = null;
+            try
+            {
+                RefreshRoster();
+                PublishRoster(ref observedPlayerIdentitySnapshot,
+                    ShouldScanNearby() ? BuildObservedPlayerIdentities(objectTable) : []);
+            }
+            catch (Exception ex)
+            {
+                if (now >= nextHostEntitySnapshotFailureLogAt)
+                {
+                    nextHostEntitySnapshotFailureLogAt = now.AddSeconds(10);
+                    logger.Error(ex, "Player snapshot failed.");
+                }
+            }
+            return;
+        }
+        if (!fullSnapshotDue && now < nextHostEntityDeltaAt)
+        {
+            return;
+        }
+        nextHostEntityDeltaAt = now.AddMilliseconds(30);
+        if (fullSnapshotDue)
+        {
+            nextHostEntitySnapshotAt = now.AddMilliseconds(500);
+        }
+
+        try
+        {
+            // Reserved before the object table is read; see HostEntityEpochClock.
+            var epoch = hostEntityEpochClock.BeginCapture();
+            var baseline = hostEntitySnapshotBaseline;
+            var baselineById = hostEntityBaselineById;
+            if (!fullSnapshotDue && baseline is not null && baselineById is not null)
+            {
+                var directDelta = FfxivEntitySnapshotBuilder.TryBuildDeltaDirect(
+                    objectTable,
+                    partyList,
+                    services.ClientState,
+                    playerState,
+                    now,
+                    baseline,
+                    baselineById,
+                    epoch,
+                    hostEntityPartyTypesBuffer,
+                    hostEntitySeenIdsBuffer);
+                if (directDelta is not null)
+                {
+                    // An unchanged table is normally not worth a message, but a forwarded log line may
+                    // be waiting in the Host for exactly this capture.
+                    if (directDelta.Upserts.Count == 0 && directDelta.RemovedIds.Count == 0 &&
+                        !hostEntityEpochClock.IsCaptureAwaited)
+                    {
+                        return;
+                    }
+
+                    hostEntityEpochClock.MarkPublished(epoch);
+                    hostSupervisor?.PublishFfxivEntityDelta(() => System.Text.Json.JsonSerializer.SerializeToElement(directDelta));
+                    return;
+                }
+
+                // Territory or local player changed; promote to a full snapshot immediately.
+                fullSnapshotDue = true;
+                nextHostEntitySnapshotAt = now.AddMilliseconds(500);
+            }
+
+            RefreshRoster();
+            List<ActPlayerIdentity>? nearby = ShouldScanNearby() ? new() : null;
+            var snapshot = FfxivEntitySnapshotBuilder.Build(
+                objectTable,
+                partyList,
+                services.ClientState,
+                playerState,
+                now,
+                out var nextBaselineById, nearby) with { Epoch = epoch };
+            PublishRoster(ref observedPlayerIdentitySnapshot, nearby?.ToArray() ?? []);
+            hostEntitySnapshotBaseline = snapshot;
+            hostEntityBaselineById = nextBaselineById;
+            hostSupervisor?.PublishFfxivEntities(() => System.Text.Json.JsonSerializer.SerializeToElement(snapshot));
+
+            hostEntityEpochClock.MarkPublished(epoch);
+        }
+        catch (Exception ex)
+        {
+            if (now >= nextHostEntitySnapshotFailureLogAt)
+            {
+                nextHostEntitySnapshotFailureLogAt = now.AddSeconds(10);
+                logger.Error(ex, "Game-side FFXIV entity snapshot failed.");
+            }
+        }
+    }
+
+    private void UpdatePlayerPose(DateTimeOffset now)
+    {
+        try
+        {
+            var localPlayer = objectTable.LocalPlayer;
+            if (localPlayer is null || localPlayer.EntityId == 0)
+            {
+                if (Volatile.Read(ref localPlayerPoseSnapshot) is not null)
+                {
+                    Volatile.Write(ref localPlayerPoseSnapshot, null);
+                }
+            }
+            else
+            {
+                var pos = localPlayer.Position;
+                var rot = localPlayer.Rotation;
+                var prev = Volatile.Read(ref localPlayerPoseSnapshot);
+                if (prev is null ||
+                    prev.EntityId != localPlayer.EntityId ||
+                    prev.PositionX != pos.X ||
+                    prev.PositionY != pos.Z ||
+                    prev.PositionZ != pos.Y ||
+                    prev.Rotation != rot)
+                {
+                    Volatile.Write(
+                        ref localPlayerPoseSnapshot,
+                        ActPlayerPose.FromDalamud(localPlayer.EntityId, pos.X, pos.Y, pos.Z, rot));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Volatile.Write(ref localPlayerPoseSnapshot, null);
+            if (now >= nextHostEntitySnapshotFailureLogAt)
+            {
+                nextHostEntitySnapshotFailureLogAt = now.AddSeconds(10);
+                logger.Error(ex, "Game-side local player pose snapshot failed.");
+            }
+        }
+    }
+
+    private void RefreshRoster()
+        => PublishRoster(ref playerIdentitySnapshot, BuildPlayerIdentities(playerState, partyList, objectTable,
+            services.Condition[Dalamud.Game.ClientState.Conditions.ConditionFlag.Unconscious]));
+
+    private bool ShouldScanNearby()
+        => actRuntime.IsParserRunning && playerState.IsLoaded &&
+           ParserScopePolicy.ResolveEffectiveScope(configuration.ParserScope, playerIdentitySnapshot) == ParserScope.All;
+
+    private static void PublishRoster(ref IReadOnlyList<ActPlayerIdentity> target, IReadOnlyList<ActPlayerIdentity> next)
+    {
+        var previous = Volatile.Read(ref target);
+        if (previous.Count == next.Count)
+        {
+            var i = 0;
+            while (i < previous.Count && previous[i] == next[i]) i++;
+            if (i == previous.Count) return;
+        }
+        Volatile.Write(ref target, next);
+    }
+
+    private static IReadOnlyList<ActPlayerIdentity> BuildPlayerIdentities(
+        IPlayerState playerState,
+        IPartyList partyList,
+        IObjectTable objectTable,
+        bool localPlayerDead)
+    {
+        var identities = new Dictionary<string, ActPlayerIdentity>(StringComparer.OrdinalIgnoreCase);
+        var localGameObject = objectTable.LocalPlayer;
+        if (playerState.IsLoaded && !string.IsNullOrWhiteSpace(playerState.CharacterName))
+        {
+            var localPosition = ActCoordinateMapper.FromDalamud(
+                localGameObject?.Position.X ?? 0,
+                localGameObject?.Position.Y ?? 0,
+                localGameObject?.Position.Z ?? 0);
+            var identity = new ActPlayerIdentity(
+                playerState.CharacterName,
+                playerState.HomeWorld.ValueNullable?.Name.ToString() ?? string.Empty,
+                playerState.ClassJob.ValueNullable?.Abbreviation.ToString() ?? string.Empty,
+                true,
+                localPlayerDead)
+            {
+                EntityId = playerState.EntityId,
+                ContentId = playerState.ContentId,
+                WorldId = playerState.HomeWorld.RowId,
+                JobId = unchecked((byte)playerState.ClassJob.RowId),
+                Level = unchecked((byte)playerState.EffectiveLevel),
+                CurrentHp = localPlayerDead ? 0u : 1u,
+                MaxHp = 1,
+                PositionX = localPosition.X,
+                PositionY = localPosition.Y,
+                PositionZ = localPosition.Z,
+                Rotation = localGameObject?.Rotation ?? 0,
+            };
+            identities[identity.DisplayName] = identity;
+        }
+
+        foreach (var (member, partyGroup) in PartyRosterReader.Read(partyList))
+        {
+            var name = member.Name.TextValue;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            var position = ActCoordinateMapper.FromDalamud(
+                member.Position.X,
+                member.Position.Y,
+                member.Position.Z);
+            var identity = new ActPlayerIdentity(
+                name,
+                member.World.ValueNullable?.Name.ToString() ?? string.Empty,
+                member.ClassJob.ValueNullable?.Abbreviation.ToString() ?? string.Empty,
+                (member.ContentId != 0 && member.ContentId == playerState.ContentId) ||
+                (member.EntityId != 0 && member.EntityId == playerState.EntityId),
+                member.MaxHP > 0 && member.CurrentHP == 0)
+            {
+                EntityId = member.EntityId,
+                ContentId = member.ContentId,
+                WorldId = member.World.RowId,
+                JobId = unchecked((byte)member.ClassJob.RowId),
+                Level = member.Level,
+                CurrentHp = member.CurrentHP,
+                MaxHp = member.MaxHP,
+                CurrentMp = member.CurrentMP,
+                MaxMp = member.MaxMP,
+                TerritoryId = unchecked((ushort)member.Territory.RowId),
+                PositionX = position.X,
+                PositionY = position.Y,
+                PositionZ = position.Z,
+                Rotation = member.GameObject?.Rotation ?? 0,
+                PartyGroup = partyGroup,
+            };
+            identities[identity.DisplayName] = identity;
+        }
+
+        return identities.Values.ToArray();
+    }
+
+    internal static IReadOnlyList<ActPlayerIdentity> BuildObservedPlayerIdentities(IObjectTable objectTable)
+    {
+        var nearby = new List<ActPlayerIdentity>();
+        var local = objectTable.LocalPlayer?.EntityId ?? 0;
+        foreach (var obj in objectTable)
+            if (obj is Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter player)
+                FfxivEntitySnapshotBuilder.AddPlayer(nearby, player, local);
+        return nearby.ToArray();
+    }
+
+    private GameRegionSelection ResolveGameRegionSelection()
+        => GameRegionResolver.Resolve(
+            configuration.GameRegionMode,
+            clientLanguageName,
+            nativeClientLanguageCode);
+
+    private HostGameContext GetHostGameContext()
+        => ResolveGameRegionSelection().ToHostContext();
+
+    private static unsafe byte? ReadNativeClientLanguageCode(IPluginLog log)
+    {
+        try
+        {
+            var framework = NativeFramework.Instance();
+            return framework == null ? null : framework->ClientLanguage;
+        }
+        catch (Exception exception)
+        {
+            // A missing native address must not prevent startup; Auto visibly falls back
+            // to Global and the manual selector remains available.
+            log.Warning(exception, "The native FFXIV client region could not be read.");
+            return null;
+        }
+    }
+
+    private void UpdateHtmlOverlaySuppression(DateTimeOffset now, bool force = false)
+    {
+        if (!force && now < nextForegroundCheckAt)
+        {
+            return;
+        }
+
+        nextForegroundCheckAt = now.AddMilliseconds(100);
+        var fusion = configuration.OverlayFusion ??= new GameUiFusionSettings();
+        GameUiFusionPolicy.SyncDalamudUiHideFlags(services.PluginInterface.UiBuilder, fusion);
+        // Evaluate GameUiFusionPolicy on Framework.Update as well as DrawCore so cutscene /
+        // GPose / ScrollLock suppression still updates when Dalamud skips Draw().
+        var fusionContext = GameUiFusionPolicy.Capture(
+            services.Condition,
+            services.ClientState,
+            gameGui,
+            services.PluginInterface.UiBuilder);
+        var fusionDecision = GameUiFusionPolicy.Evaluate(fusion, fusionContext);
+
+        // Native in-game overlays render inside the game framebuffer and never float over
+        // other desktop apps, so OS foreground focus suppression only applies to legacy WinForms.
+        var focusSuppressed = fusion.RenderMode == OverlayRenderMode.LegacyWinForms &&
+                              configuration.HideHtmlOverlaysWhenGameUnfocused &&
+                              !GameForegroundDetector.IsCurrentProcessForeground();
+        var shouldSuppress = 
+                             focusSuppressed ||
+                             fusionDecision.SuppressOverlays;
+        if (!force && shouldSuppress == htmlOverlaySuppressionApplied)
+        {
+            return;
+        }
+
+        htmlOverlaySuppressionApplied = shouldSuppress;
+        actRuntime.SetHtmlOverlaysSuppressed(shouldSuppress);
+    }
+
+}

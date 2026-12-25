@@ -1,0 +1,66 @@
+{
+  "files": [
+    {
+      "name": "FFXIV_ACT_Plugin.Common.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.Common.dll",
+      "sha256": "7c7d20eceb22471a94a7de7483c91f20fea2337eedcd6d4370ed5e2c1984f2bb",
+      "size": 23552
+    },
+    {
+      "name": "FFXIV_ACT_Plugin.Config.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.Config.dll",
+      "sha256": "c0d54fae35cb0853c6ee1d069d395df3399e33cb66941280bc027d74fdf37788",
+      "size": 6144
+    },
+    {
+      "name": "FFXIV_ACT_Plugin.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.dll",
+      "sha256": "2495cd6d5adbbcc24558880b7973a63008b6cf9f1eeeb642769f094b3459f18c",
+      "size": 103424
+    },
+    {
+      "name": "FFXIV_ACT_Plugin.Logfile.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.Logfile.dll",
+      "sha256": "16bb82abc5f7e369dd3a80743ca97df013cf7e59b32984e9eeeabf9621fba12d",
+      "size": 25600
+    },
+    {
+      "name": "FFXIV_ACT_Plugin.Memory.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.Memory.dll",
+      "sha256": "30a701f556beb1fb9f540e892cf53551d4039ea77351330653b347c7a17513fc",
+      "size": 69120
+    },
+    {
+      "name": "FFXIV_ACT_Plugin.Network.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.Network.dll",
+      "sha256": "58148a184b2c67bd6f9deea15e23f7d7c6a10e978cd373942b1c973466be2a23",
+      "size": 39424
+    },
+    {
+      "name": "FFXIV_ACT_Plugin.Parse.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.Parse.dll",
+      "sha256": "1db5849e77d8ea1486c2ab32f3714d75db3f453848ee476672f7d27f35fa06b6",
+      "size": 105472
+    },
+    {
+      "name": "FFXIV_ACT_Plugin.Resource.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/FFXIV_ACT_Plugin.Resource.dll",
+      "sha256": "1ddb13a882c5f4e3b958d08546fa0323a5674165fb827da39db01a3cc7036bc8",
+      "size": 8727040
+    },
+    {
+      "name": "SafeMemoryReader.dll",
+      "downloadUrl": "https://raw.githubusercontent.com/marzent/IINACT/3341e26235b189b73de6a5adfcc2790dc0855a2e/external_dependencies/SafeMemoryReader.dll",
+      "sha256": "ec4fdecd2445c52dcbab355bb7f8bacbdc717f5f4fe962bb1cc88deb4c8a59ec",
+      "size": 10752
+    },
+    {
+      "name": "unscrambler.xiv.7.58.1.nupkg",
+      "downloadUrl": "https://api.nuget.org/v3-flatcontainer/unscrambler.xiv/7.58.1/unscrambler.xiv.7.58.1.nupkg",
+      "sha256": "86018dccb1303f1d9badbe01c11bf754d1c24795dac01de2c71e8ec1bf84e986",
+      "size": 4402096,
+      "entry": "lib/net10.0/Unscrambler.dll",
+      "entrySha256": "29124de1a3f2abff028bd7c8d323c25cc99943a4ab5b72f24818b2d0f9b5df5a"
+    }
+  ]
+}

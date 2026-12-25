@@ -1,0 +1,146 @@
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using TigerACT.Meter;
+using TigerACT.UI;
+
+namespace TigerACT.Plugin;
+
+public sealed partial class Plugin
+{
+    private void DrawMeterSettings()
+    {
+        var m = configuration.Meter;
+
+        using (var quick = BeginCard("meter-quick", subCard: true))
+        {
+            if (quick.Open)
+            {
+                Check("显示悬浮窗", m.IsVisible, v => m.IsVisible = v);
+                ImGui.SameLine(0, 12f * UiScale);
+                Check("锁定位置", m.IsLocked, v => m.IsLocked = v);
+                ImGui.SameLine(0, 12f * UiScale);
+                ImGui.BeginDisabled(!m.IsLocked);
+                Check("鼠标穿透", m.ClickThroughWhenLocked, v => m.ClickThroughWhenLocked = v);
+                ImGui.EndDisabled();
+                Hint("锁定位置后可开启鼠标穿透。");
+                ImGui.SameLine(0, 12f * UiScale);
+                if (ImGui.Button("重置位置")) resetMeter = true;
+                if (meterService.IsViewingHistory)
+                {
+                    ImGui.SameLine(0, 6f * UiScale);
+                    if (PrimaryButton("返回实时统计")) ReturnToLive();
+                }
+                ImGui.Dummy(new Vector2(0, 1f * UiScale));
+                Note("拖动悬浮窗标题栏可移动位置，拖动右下角调整尺寸，双击右下角恢复自动高度。");
+            }
+        }
+
+        using (var stats = BeginCard("meter-stats", "数据与口径"))
+        {
+            if (stats.Open)
+            {
+                if (BeginGrid("##meter-options"))
+                {
+                    ImGui.TableNextColumn();
+                    Pick("显示范围", m.DisplayScope, [(MeterDisplayScope.Party, "当前小队"),
+                        (MeterDisplayScope.Self, "自己"), (MeterDisplayScope.Alliance, "整个团队"),
+                        (MeterDisplayScope.ParserScope, "跟随解析范围")], v => { m.DisplayScope = v; meterService.Invalidate(); });
+                    ImGui.TableNextColumn();
+                    Pick("姓名显示", m.PlayerIdentityMode, [(PlayerIdentityMode.Original, "角色名"), (PlayerIdentityMode.Job, "职业名"),
+                        (PlayerIdentityMode.Anonymous, "匿名")], v => m.PlayerIdentityMode = v);
+                    ImGui.TableNextColumn();
+                    Pick("排序维度", m.SortMode, [(MeterSortMode.Dps, "输出"), (MeterSortMode.Taken, "承伤"), (MeterSortMode.Hps, "治疗")],
+                        v => { m.SortMode = v; meterService.Invalidate(); });
+                    ImGui.TableNextColumn();
+                    ImGui.BeginDisabled(m.SortMode != MeterSortMode.Dps);
+                    Pick("伤害口径", m.DpsMetric, [(DpsMetric.EncDps, "EncDPS · 整场"), (DpsMetric.Dps, "DPS · 个人"),
+                        (DpsMetric.Rdps, "rDPS · 本地估算"), (DpsMetric.ExtDps, "ExtDPS")],
+                        v => { m.DpsMetric = v; meterService.Invalidate(); });
+                    ImGui.EndDisabled();
+                    ImGui.EndTable();
+                }
+
+                ImGui.Dummy(new Vector2(0, 2f * UiScale));
+                Check("模糊角色名（便于截图）", m.BlurNames, v => m.BlurNames = v);
+                Hint("开启后在输出悬浮窗中模糊所有玩家 ID，也可点击悬浮窗右上角眼睛按钮快速切换。");
+            }
+        }
+
+        using (var look = BeginCard("meter-look", "外观与排版"))
+        {
+            if (look.Open && BeginGrid("##meter-sizes"))
+            {
+                ImGui.TableNextColumn();
+                Pick("布局模式", m.Layout, [(MeterLayout.List, "列表"), (MeterLayout.Horizontal, "横向"),
+                    (MeterLayout.ByRole, "按职能分组")], v => { m.Layout = v; meterService.Invalidate(); });
+                ImGui.TableNextColumn();
+                Slider("窗口宽度", m.Width, MeterSettings.MinimumWidth, MeterSettings.MaximumWidth, v => m.Width = v, "%d px");
+                ImGui.TableNextColumn();
+                Slider("文字大小", (int)MathF.Round(100 * m.FontScale), 70, 160, v => m.FontScale = v / 100f, "%d%%");
+                ImGui.TableNextColumn();
+                Slider("背景透明", (int)MathF.Round(100 * m.BackgroundOpacity), 5, 100, v => m.BackgroundOpacity = v / 100f, "%d%%");
+                ImGui.EndTable();
+            }
+        }
+
+        var sortSubtitle = m.SortMode switch
+        {
+            MeterSortMode.Taken => "当前显示「承伤」相关列",
+            MeterSortMode.Hps => "当前显示「治疗」相关列",
+            _ => "当前显示「输出」相关列",
+        };
+        using (var cols = BeginCard("meter-cols", "数据列", sortSubtitle))
+        {
+            if (cols.Open && BeginGrid("##meter-columns", 4, 7.4f))
+            {
+                ImGui.TableNextColumn();
+                ImGui.BeginDisabled(m.PlayerIdentityMode == PlayerIdentityMode.Job && !m.BlurNames);
+                Check("职业", m.ShowJob, v => m.ShowJob = v);
+                ImGui.EndDisabled();
+                if (m.Layout != MeterLayout.Horizontal)
+                {
+                    ImGui.TableNextColumn();
+                    Check("名次", m.ShowRank, v => m.ShowRank = v);
+                    foreach (var col in MeterFrame.Options(m.SortMode))
+                    {
+                        if (MeterFrame.IsPrimary(col, m)) continue;
+                        ImGui.TableNextColumn();
+                        Check(col.Title, (m.Columns & col.Flag) != 0,
+                            v => m.Columns = v ? m.Columns | col.Flag : m.Columns & ~col.Flag);
+                    }
+                }
+                ImGui.EndTable();
+            }
+        }
+
+        using (var behavior = BeginCard("meter-behavior", "行为与刷新"))
+        {
+            if (behavior.Open)
+            {
+                if (BeginGrid("##meter-display", 2, 16.5f))
+                {
+                    ImGui.TableNextColumn();
+                    Check("开战时返回实时统计", m.AutoReturnToLiveOnCombat, v => m.AutoReturnToLiveOnCombat = v);
+                    ImGui.TableNextColumn();
+                    Check("脱战后自动隐藏", m.AutoHideOutOfCombat, v => m.AutoHideOutOfCombat = v);
+                    ImGui.TableNextColumn();
+                    Slider("刷新间隔", m.RefreshIntervalMs, 50, 1000, v => m.RefreshIntervalMs = v, "%d ms");
+                    if (m.AutoHideOutOfCombat)
+                    {
+                        ImGui.TableNextColumn();
+                        Slider("隐藏延迟", m.AutoHideDelaySeconds, 0, 120, v => m.AutoHideDelaySeconds = v, "%d 秒");
+                    }
+                    ImGui.EndTable();
+                }
+
+                ImGui.Dummy(new Vector2(0, 2f * UiScale));
+                ImGui.Separator();
+                ImGui.Dummy(new Vector2(0, 2f * UiScale));
+                ImGui.AlignTextToFramePadding();
+                ColorLine(UiTheme.TextMuted, "过场动画、切换区域、隐藏界面与集体动作自动隐藏由全局界面联动控制。");
+                ImGui.SameLine(0, 8f * UiScale);
+                if (ImGui.SmallButton("前往基础设置")) OpenPage(Page.Settings);
+            }
+        }
+    }
+}

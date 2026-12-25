@@ -1,0 +1,732 @@
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using TigerACT.ActRuntime;
+using TigerACT.Core.Models;
+using TigerACT.Encounters;
+using TigerACT.Meter;
+using TigerACT.Parser;
+using TigerACT.UI;
+
+namespace TigerACT.Plugin;
+
+public sealed partial class Plugin
+{
+    private int historyMode;
+    private IReadOnlyList<ActionSummary>? skillSource;
+    private (string Id, ActionSummaryKind Kind) skillSelection;
+    private ActionSummary[] sortedSkills = [];
+
+    private ActionSummary[] GetSkills(IReadOnlyList<ActionSummary> source, string id, ActionSummaryKind kind)
+    {
+        if (source is ActionPages<ActionSummary> pages)
+        {
+            source = Array.Empty<ActionSummary>();
+            foreach (var page in pages.Pages)
+            {
+                if ((ActionSummaryKind)page.Kind != kind || !page.Actor.Equals(id, StringComparison.OrdinalIgnoreCase)) continue;
+                source = page.Rows;
+                break;
+            }
+        }
+        if (ReferenceEquals(source, skillSource) && skillSelection == (id, kind)) return sortedSkills;
+        skillSource = source;
+        skillSelection = (id, kind);
+        return sortedSkills = source.Where(a => a.CombatantId.Equals(id, StringComparison.OrdinalIgnoreCase) &&
+            a.EffectiveKind == kind).OrderByDescending(a => a.TotalDamage + a.TotalHealing).ToArray();
+    }
+
+    private static readonly string[] HistorySections = ["最近战斗", "开荒进度", "日志回放"];
+    private static readonly string[] DetailSections = ["伤害", "治疗", "承伤", "受治疗"];
+    private Encounter? detail;
+    private string? detailMember;
+    private ActionSummaryKind detailKind;
+    private volatile ImportedLogSession? import;
+    private double speed = 1;
+    private bool overlayReplay;
+    private bool hostReplay;
+    private int importing;
+    private CancellationTokenSource? importCancellation;
+    private int progressionVersion = -1;
+    private IReadOnlyList<DutyProgress> progression = [];
+    private int replaySeek = -1;
+    private EncounterExportPreset exportPreset;
+
+    private void ReturnToLive()
+    {
+        logReplayController.Stop();
+        meterService.SelectLiveEncounter();
+        hostReplay = false;
+        detail = null;
+        replaySeek = -1;
+    }
+
+    private void ShowDetail(Encounter encounter, string? member = null, ActionSummaryKind kind = ActionSummaryKind.OutgoingDamage)
+    {
+        detail = encounter;
+        detailMember = member;
+        detailKind = kind;
+        OpenPage(Page.History);
+    }
+
+    private void DrawHistory()
+    {
+        if (detail is { } selected)
+        {
+            if (selected.IsActive)
+            {
+                var display = meterService.DisplayEncounter;
+                var current = stateStore.GetSnapshot();
+                if (display?.Id == selected.Id) selected = display;
+                else if (current.Current?.Id == selected.Id) selected = current.Current;
+                else selected = current.Recent.FirstOrDefault(e => e.Id == selected.Id) ??
+                    current.Recent.SelectMany(e => e.SegmentRecords).FirstOrDefault(e => e.Id == selected.Id) ?? selected;
+                detail = selected;
+            }
+            DrawDetail(selected);
+            return;
+        }
+
+        historyMode = Tabs("##history", HistorySections, historyMode, ref visibleHistoryTab);
+        ImGui.Dummy(new Vector2(0, 4f * UiScale));
+
+        if (meterService.IsViewingHistory || logReplayController.IsRunning)
+        {
+            using (var card = BeginCard("history-live-banner", subCard: true))
+            {
+                if (card.Open)
+                {
+                    DrawBadge(logReplayController.IsRunning ? "正在回放" : "历史视图", UiTheme.Accent);
+                    ImGui.SameLine(0, 8f * UiScale);
+                    ImGui.AlignTextToFramePadding();
+                    ColorLine(UiTheme.TextSecondary, "悬浮窗当前显示的不是实时战斗数据。");
+                    ImGui.SameLine(0, 10f * UiScale);
+                    if (PrimaryButton("返回实时统计")) ReturnToLive();
+                }
+            }
+        }
+
+        if (historyMode == 2) { DrawReplay(); return; }
+        if (historyMode == 1) { DrawProgression(); return; }
+
+        var snapshot = stateStore.GetSnapshot();
+        if (snapshot.Current is { IsActive: true } active)
+        {
+            using var liveCard = BeginCard("history-active", subCard: true);
+            if (liveCard.Open)
+            {
+                DrawBadge("战斗中", UiTheme.Success);
+                ImGui.SameLine(0, 8f * UiScale);
+                ImGui.AlignTextToFramePadding();
+                var activeName = string.IsNullOrWhiteSpace(active.EnemyName)
+                    ? zoneNameLocalizer.Localize(active.TerritoryId, active.ZoneName) : active.EnemyName;
+                ImGui.TextUnformatted($"{activeName}   ·   {TimeLabel(active.Duration)}   ·   总伤害 {active.TotalDamage:N0}");
+                ImGui.SameLine(0, 10f * UiScale);
+                if (ImGui.SmallButton("查看明细")) ShowDetail(active);
+            }
+        }
+
+        // Filter bar
+        var list = EncounterHistoryRules.BuildRows(snapshot.Recent, configuration.HistoryFilter);
+        var totalFights = list.Sum(r => r.Entry.SegmentRecords.Count == 0 ? 1 : r.Entry.SegmentRecords.Count);
+        DrawFilterPill("全部", HistoryFilter.All);
+        ImGui.SameLine(0, 4f * UiScale);
+        DrawFilterPill("副本", HistoryFilter.Duty);
+        ImGui.SameLine(0, 4f * UiScale);
+        DrawFilterPill("野外", HistoryFilter.OpenWorld);
+        ImGui.SameLine(0, 12f * UiScale);
+        ImGui.AlignTextToFramePadding();
+        ColorLine(UiTheme.TextMuted, $"共 {totalFights} 场战斗");
+        ImGui.Dummy(new Vector2(0, 3f * UiScale));
+
+        if (list.Count == 0)
+        {
+            using var empty = BeginCard("history-empty");
+            if (empty.Open)
+                Note("当前筛选下暂无战斗记录。完成战斗后将自动保存，也可在「日志回放」中导入本地 Network 日志。");
+            return;
+        }
+
+        using var tableCard = BeginCard("history-list");
+        if (!tableCard.Open) return;
+
+        var wide = ImGui.GetContentRegionAvail().X >= 32 * Em;
+        if (!ImGui.BeginTable("##encounters", wide ? 5 : 4,
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings)) return;
+        try
+        {
+            var actionWidth = ImGui.CalcTextSize("悬浮窗上传").X + ImGui.GetStyle().FramePadding.X * 4
+                + ImGui.GetStyle().ItemSpacing.X + 4f * UiScale;
+            ImGui.TableSetupColumn("开始时间", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00-00 00:00").X + 6f * UiScale);
+            ImGui.TableSetupColumn("战斗", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("时长", ImGuiTableColumnFlags.WidthFixed, 4.2f * Em);
+            if (wide) ImGui.TableSetupColumn("总伤害", ImGuiTableColumnFlags.WidthFixed, 6.6f * Em);
+            ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, actionWidth);
+            ImGui.TableHeadersRow();
+            var first = true;
+            foreach (var item in list)
+            {
+                var entry = item.Entry;
+                var zone = zoneNameLocalizer.Localize(entry.TerritoryId, entry.ZoneName);
+                if (entry.SegmentRecords.Count == 0) DrawPull(entry, zone, wide);
+                else
+                {
+                    ImGui.PushID(entry.Id.ToString());
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn();
+                    ColorLine(UiTheme.TextMuted, $"{entry.StartTime.LocalDateTime:MM-dd HH:mm}");
+                    ImGui.TableNextColumn();
+                    var expand = ImGui.TreeNodeEx($"{zone}  ·  {entry.SegmentRecords.Count} 场###run",
+                        ImGuiTreeNodeFlags.NoTreePushOnOpen | (first ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None));
+                    Hint($"{zone} · {entry.SegmentRecords.Count} 场");
+                    if (expand)
+                        foreach (var fight in entry.SegmentRecords.Reverse()) DrawPull(fight, zone, wide);
+                    ImGui.PopID();
+                }
+                first = false;
+            }
+        }
+        finally { ImGui.EndTable(); }
+    }
+
+    private void DrawFilterPill(string label, HistoryFilter target)
+    {
+        var active = configuration.HistoryFilter == target;
+        if (active)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, UiTheme.AccentFill);
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, UiTheme.AccentHover);
+            ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.WithAlpha(UiTheme.Accent, 0.55f));
+        }
+        try
+        {
+            if (ImGui.Button(label) && !active)
+            {
+                configuration.HistoryFilter = target;
+                SaveConfiguration();
+            }
+        }
+        finally
+        {
+            if (active) ImGui.PopStyleColor(3);
+        }
+    }
+
+    private void DrawPull(Encounter e, string zone, bool wide)
+    {
+        ImGui.PushID(e.Id.ToString());
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.AlignTextToFramePadding();
+        ColorLine(UiTheme.TextMuted, $"{e.StartTime.LocalDateTime:MM-dd HH:mm}");
+        ImGui.TableNextColumn();
+        ImGui.AlignTextToFramePadding();
+        var name = string.IsNullOrWhiteSpace(e.EnemyName) ? zone : e.EnemyName;
+        if (ImGui.Selectable($"{name}##pull", false, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFrameHeight())))
+            ShowDetail(e);
+        Hint($"{name} · {zone}\n总伤害 {e.TotalDamage:N0} · 点击查看战斗明细");
+        ImGui.TableNextColumn();
+        ImGui.AlignTextToFramePadding();
+        ColorLine(UiTheme.TextSecondary, TimeLabel(e.Duration));
+        if (wide)
+        {
+            ImGui.TableNextColumn();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted($"{e.TotalDamage:N0}");
+        }
+        ImGui.TableNextColumn();
+        if (ImGui.SmallButton("悬浮窗"))
+        {
+            logReplayController.Stop();
+            meterService.SelectHistoryEncounter(e.Id);
+            configuration.Meter.IsVisible = true;
+            ShowDetail(e);
+        }
+        Hint("在悬浮窗中显示这场战斗并打开明细。");
+        ImGui.SameLine(0, 4f * UiScale);
+        if (e.IsImported) ColorLine(Palette.Muted, "导入");
+        else if (ImGui.SmallButton("上传")) SelectForUpload(e);
+        ImGui.PopID();
+    }
+
+    private int visibleHistoryTab = -1;
+    private int visibleDetailTab = -1;
+
+    private static int Tabs(string id, string[] names, int current, ref int visible)
+    {
+        if (!ImGui.BeginTabBar(id)) return current;
+        try
+        {
+            var select = visible != current || ImGui.IsWindowAppearing();
+            var active = current;
+            for (var i = 0; i < names.Length; i++)
+            {
+                if (!ImGui.BeginTabItem(names[i], current == i && select
+                        ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None)) continue;
+                if (!select) active = i;
+                ImGui.EndTabItem();
+            }
+            return visible = active;
+        }
+        finally { ImGui.EndTabBar(); }
+    }
+
+    private void DrawProgression()
+    {
+        if (progressionVersion != progressionStore.Version)
+        {
+            progressionVersion = progressionStore.Version;
+            progression = DutyProgress.Summarize(progressionStore.Pulls);
+        }
+        if (progression.Count == 0)
+        {
+            using var empty = BeginCard("prog-empty");
+            if (empty.Open) Note("完成一次副本战斗后，这里会按副本汇总各阶段进度与常见团灭点。");
+            return;
+        }
+        foreach (var duty in progression)
+        {
+            using var card = BeginCard("prog-" + duty.TerritoryId);
+            if (!card.Open) continue;
+            ImGui.PushID((int)duty.TerritoryId);
+            try
+            {
+                var best = duty.Best;
+                DrawBadge(duty.Cleared ? "已通关" : $"P{best.Phase} · {best.BossHpFraction:P1}",
+                    duty.Cleared ? UiTheme.Success : UiTheme.Warning);
+                ImGui.SameLine(0, 8f * UiScale);
+                ImGui.AlignTextToFramePadding();
+                var open = ImGui.TreeNodeEx($"{duty.Name}   ·   共 {duty.Pulls.Count} 场###duty",
+                    ImGuiTreeNodeFlags.SpanAvailWidth);
+                if (!open) continue;
+
+                if (duty.WipePoints.Count > 0)
+                {
+                    ImGui.Dummy(new Vector2(0, 2f * UiScale));
+                    ColorLine(UiTheme.TextMuted, "常见团灭点");
+                    foreach (var point in duty.WipePoints.Take(3))
+                        Note($"  P{point.Phase}  ·  {point.Cast ?? point.Boss ?? "未知"}  ({point.Count} 次)", UiTheme.Warning);
+                }
+
+                ImGui.Dummy(new Vector2(0, 3f * UiScale));
+                if (ImGui.BeginTable("##pulls", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings))
+                {
+                    ImGui.TableSetupColumn("开始时间", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00-00 00:00").X + 6f * UiScale);
+                    ImGui.TableSetupColumn("时长", ImGuiTableColumnFlags.WidthFixed, 4.2f * Em);
+                    ImGui.TableSetupColumn("阶段", ImGuiTableColumnFlags.WidthFixed, 3.2f * Em);
+                    ImGui.TableSetupColumn("结果", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableHeadersRow();
+                    foreach (var pull in duty.Pulls.Reverse())
+                    {
+                        ImGui.TableNextRow();
+                        ImGui.TableNextColumn(); ColorLine(UiTheme.TextMuted, $"{pull.StartTime.LocalDateTime:MM-dd HH:mm}");
+                        ImGui.TableNextColumn(); ColorLine(UiTheme.TextSecondary, TimeLabel(pull.EndTime - pull.StartTime));
+                        ImGui.TableNextColumn(); ImGui.TextUnformatted($"P{pull.Phase}");
+                        ImGui.TableNextColumn();
+                        if (pull.Cleared) ColorLine(UiTheme.Success, "通关");
+                        else ImGui.TextUnformatted($"剩余 {pull.BossHpFraction:P1}   {pull.WipeCast}");
+                    }
+                    ImGui.EndTable();
+                }
+                ImGui.TreePop();
+            }
+            finally { ImGui.PopID(); }
+        }
+    }
+
+    private void DrawDetail(Encounter encounter)
+    {
+        var list = encounter.Combatants;
+        var meter = configuration.Meter;
+        var zone = zoneNameLocalizer.Localize(encounter.TerritoryId, encounter.ZoneName);
+
+        using (var headerCard = BeginCard("detail-header", subCard: true))
+        {
+            if (headerCard.Open)
+            {
+                if (ImGui.Button("← 返回记录")) { detail = null; return; }
+                ImGui.SameLine(0, 10f * UiScale);
+                ImGui.AlignTextToFramePadding();
+                ColorLine(UiTheme.Accent, string.IsNullOrWhiteSpace(encounter.EnemyName) ? zone : encounter.EnemyName);
+                ImGui.SameLine(0, 8f * UiScale);
+                DrawBadge(TimeLabel(encounter.Duration), UiTheme.TextSecondary);
+                ImGui.SameLine(0, 8f * UiScale);
+                ImGui.AlignTextToFramePadding();
+                ColorLine(UiTheme.TextMuted, $"{zone}  ·  {encounter.StartTime.LocalDateTime:yyyy-MM-dd HH:mm}");
+
+                if (list.Count == 0)
+                {
+                    ImGui.Spacing();
+                    Note("这场战斗没有成员数据。");
+                    return;
+                }
+
+                ImGui.Dummy(new Vector2(0, 3f * UiScale));
+                ImGui.Separator();
+                ImGui.Dummy(new Vector2(0, 3f * UiScale));
+
+                var member = list.FirstOrDefault(c => c.Id == detailMember)
+                    ?? list.FirstOrDefault(c => c.IsLocalPlayer) ?? list[0];
+
+                var wideBar = ImGui.GetContentRegionAvail().X >= 36 * Em;
+                FieldLabel("成员", wideBar ? 11f : 14f, labelEm: 3.4f);
+                if (ImGui.BeginCombo("##成员", PlayerIdentityFormatter.Format(member, list, meter, text)))
+                {
+                    foreach (var entry in list)
+                    {
+                        var label = PlayerIdentityFormatter.Format(entry, list, meter, text);
+                        if (ImGui.Selectable(label + "##" + entry.Id, member.Id == entry.Id)) detailMember = entry.Id;
+                    }
+                    ImGui.EndCombo();
+                }
+
+                if (wideBar) ImGui.SameLine(0, 12f * UiScale);
+                FieldLabel("导出格式", 7.8f, labelEm: 4.8f);
+                if (ImGui.BeginCombo("##导出格式", exportPreset switch
+                {
+                    EncounterExportPreset.SelfOnly => "个人",
+                    EncounterExportPreset.HealerSummary => "治疗",
+                    EncounterExportPreset.PartyMultiline => "多人分行",
+                    _ => "队伍",
+                }))
+                {
+                    if (ImGui.Selectable("队伍")) exportPreset = EncounterExportPreset.PartySummary;
+                    if (ImGui.Selectable("多人分行")) exportPreset = EncounterExportPreset.PartyMultiline;
+                    if (ImGui.Selectable("个人")) exportPreset = EncounterExportPreset.SelfOnly;
+                    if (ImGui.Selectable("治疗")) exportPreset = EncounterExportPreset.HealerSummary;
+                    ImGui.EndCombo();
+                }
+
+                ImGui.SameLine(0, 6f * UiScale);
+                if (PrimaryButton("复制战绩"))
+                {
+                    var content = EncounterTextExporter.Format(encounter, meter, text, zoneNameLocalizer.Localize,
+                        exportPreset, meter.ExportCustomTemplate, meter.ExportCustomRowTemplate, maxPlayers: 24);
+                    ImGui.SetClipboardText(content);
+                    ShowMessage("战绩已复制");
+                }
+                ImGui.SameLine(0, 6f * UiScale);
+                if (ImGui.Button("仅自己可见")) SendEncounterSummaryToChat(encounter, GameChatChannel.Echo, exportPreset);
+            }
+        }
+
+        if (list.Count == 0) return;
+        var selectedMember = list.FirstOrDefault(c => c.Id == detailMember)
+            ?? list.FirstOrDefault(c => c.IsLocalPlayer) ?? list[0];
+
+        DrawDetailKpis(selectedMember);
+
+        // Skill breakdown card
+        using (var skillCard = BeginCard("detail-skills", "技能构成"))
+        {
+            if (skillCard.Open)
+            {
+                detailKind = (ActionSummaryKind)Tabs("##actions", DetailSections, (int)detailKind, ref visibleDetailTab);
+                ImGui.Dummy(new Vector2(0, 3f * UiScale));
+                var actions = GetSkills(encounter.ActionSummaries, selectedMember.Id, detailKind);
+                if (actions.Length == 0)
+                {
+                    Note("没有此类技能明细。");
+                }
+                else
+                {
+                    var totalAmount = actions.Sum(a => a.TotalDamage + a.TotalHealing);
+                    var showShare = ImGui.GetContentRegionAvail().X >= 28 * Em && totalAmount > 0;
+                    if (ImGui.BeginTable("##skills", showShare ? 5 : 4,
+                            ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings))
+                    {
+                        ImGui.TableSetupColumn("技能", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("次数", ImGuiTableColumnFlags.WidthFixed, 3.8f * Em);
+                        ImGui.TableSetupColumn("总量", ImGuiTableColumnFlags.WidthFixed, 6.8f * Em);
+                        if (showShare) ImGui.TableSetupColumn("占比", ImGuiTableColumnFlags.WidthFixed, 4.4f * Em);
+                        ImGui.TableSetupColumn("最高", ImGuiTableColumnFlags.WidthFixed, 5.8f * Em);
+                        ImGui.TableHeadersRow();
+                        foreach (var a in actions)
+                        {
+                            var amount = a.TotalDamage + a.TotalHealing;
+                            ImGui.TableNextRow();
+                            ImGui.TableNextColumn(); ImGui.TextUnformatted(a.ActionName);
+                            ImGui.TableNextColumn(); ColorLine(UiTheme.TextSecondary, a.Uses.ToString());
+                            ImGui.TableNextColumn(); ImGui.TextUnformatted($"{amount:N0}");
+                            if (showShare)
+                            {
+                                ImGui.TableNextColumn();
+                                ColorLine(UiTheme.Accent, $"{(double)amount / totalAmount:P1}");
+                            }
+                            ImGui.TableNextColumn(); ColorLine(UiTheme.TextSecondary, $"{a.MaxAmount:N0}");
+                        }
+                        ImGui.EndTable();
+                    }
+                }
+            }
+        }
+
+        // Death recaps
+        var deaths = encounter.DeathEvents.Where(x => x.CombatantId == selectedMember.Id).ToArray();
+        if (deaths.Length > 0)
+        {
+            using var deathCard = BeginCard("detail-deaths", "死亡回放", $"共 {deaths.Length} 次");
+            if (deathCard.Open)
+            {
+                foreach (var death in deaths)
+                {
+                    if (!ImGui.TreeNode($"死亡  {TimeLabel(death.Timestamp - encounter.StartTime)}  ·  致死：{death.LastDamageAction}##{death.Timestamp.Ticks}"))
+                        continue;
+                    foreach (var e in death.RecapEvents ?? [])
+                    {
+                        var sign = e.Kind == DeathRecapEventKind.Damage ? "−" : "+";
+                        var source = meter.PlayerIdentityMode == PlayerIdentityMode.Original ? e.SourceName : "";
+                        ColorLine(e.Kind == DeathRecapEventKind.Damage ? Palette.Error : Palette.Accent,
+                            $"{(e.Timestamp - death.Timestamp).TotalSeconds,5:0.0}s   {e.ActionName}   {sign}{e.Amount:N0}   {source}");
+                    }
+                    ImGui.TreePop();
+                }
+            }
+        }
+    }
+
+    private void DrawDetailKpis(Combatant member)
+    {
+        var cols = ImGui.GetContentRegionAvail().X >= 36 * Em ? 4 : 2;
+        ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, new Vector2(4f * UiScale, 3f * UiScale));
+        var open = ImGui.BeginTable("##detail-kpis", cols, ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.NoSavedSettings);
+        ImGui.PopStyleVar();
+        if (!open) return;
+        try
+        {
+            var critLine = member.DamageHits > 0
+                ? $"暴击 {member.CriticalHits / (double)member.DamageHits:P1}"
+                : "暂无命中";
+            var dhLine = member.DamageHits > 0
+                ? $"直击 {member.DirectHits / (double)member.DamageHits:P1} · 直暴 {member.CriticalDirectHits / (double)member.DamageHits:P1}"
+                : "—";
+            var highestLine = member.HighestDamage > 0
+                ? (string.IsNullOrWhiteSpace(member.HighestDamageAction)
+                    ? $"最高伤害 {member.HighestDamage:N0}"
+                    : $"最高 {member.HighestDamageAction} {member.HighestDamage:N0}")
+                : $"总伤害 {member.TotalDamage:N0}";
+            var overhealPct = member.TotalHealing > 0
+                ? $" ({member.TotalOverheal / (double)member.TotalHealing:P0})"
+                : "";
+
+            ImGui.TableNextColumn();
+            DrawKpiBox("输出 · EncDPS", $"{member.EncDps:N0}", UiTheme.Accent,
+                $"DPS {member.Dps:N0} · rDPS {member.Rdps:N0}",
+                $"总伤害 {member.TotalDamage:N0}");
+
+            ImGui.TableNextColumn();
+            DrawKpiBox("暴击与直击", critLine, UiTheme.TextPrimary,
+                dhLine,
+                highestLine);
+
+            ImGui.TableNextColumn();
+            DrawKpiBox("有效治疗", $"{member.EffectiveHealing:N0}", UiTheme.Success,
+                $"总治疗 {member.TotalHealing:N0}",
+                $"过量 {member.TotalOverheal:N0}{overhealPct}");
+
+            ImGui.TableNextColumn();
+            DrawKpiBox("承伤与生存", $"{member.TotalDamageTaken:N0}",
+                member.Deaths > 0 ? UiTheme.Warning : UiTheme.TextPrimary,
+                $"受治疗 {member.TotalHealingTaken:N0}",
+                $"死亡 {member.Deaths} 次",
+                member.Deaths > 0 ? UiTheme.Error : UiTheme.TextMuted);
+        }
+        finally { ImGui.EndTable(); }
+        ImGui.Dummy(new Vector2(0, 4f * UiScale));
+    }
+
+    private static void DrawKpiBox(string label, string value, Vector4 valueColor,
+        string line1, string line2, Vector4? line2Color = null)
+    {
+        var availX = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+        var padX = 9f * UiScale;
+        var padY = 8f * UiScale;
+        var lineH = ImGui.GetTextLineHeightWithSpacing();
+        var boxH = padY * 2 + lineH * 3.85f;
+        var pos = ImGui.GetCursorScreenPos();
+        var draw = ImGui.GetWindowDrawList();
+        var rounding = 6f * UiScale;
+
+        draw.AddRectFilled(pos, pos + new Vector2(availX, boxH), UiTheme.Col(UiTheme.CardBg), rounding);
+        draw.AddRect(pos, pos + new Vector2(availX, boxH), UiTheme.Col(UiTheme.Border), rounding, ImDrawFlags.None, 1f);
+
+        var x = pos.X + padX;
+        var y = pos.Y + padY;
+
+        draw.PushClipRect(pos + new Vector2(padX, 0), pos + new Vector2(availX - padX, boxH), true);
+        draw.AddText(new Vector2(x, y), UiTheme.Col(UiTheme.TextMuted), label);
+        y += lineH * 0.95f;
+        draw.AddText(new Vector2(x, y), UiTheme.Col(valueColor), value);
+        y += lineH * 1.05f;
+        draw.AddText(new Vector2(x, y), UiTheme.Col(UiTheme.TextSecondary), line1);
+        y += lineH * 0.90f;
+        draw.AddText(new Vector2(x, y), UiTheme.Col(line2Color ?? UiTheme.TextMuted), line2);
+        draw.PopClipRect();
+
+        ImGui.Dummy(new Vector2(availX, boxH));
+        Hint($"{label}：{value}\n{line1}\n{line2}");
+    }
+
+    private void ImportLog(string file)
+    {
+        if (Interlocked.Exchange(ref importing, 1) != 0) return;
+        ReturnToLive();
+        import = null;
+        importCancellation?.Dispose();
+        var session = importCancellation = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token);
+        StartBackgroundOperation(async () =>
+        {
+            try
+            {
+                import = await NetworkLogImporter.ImportFileAsync(file,
+                    actRuntime.ResolveStatusName, cancellationToken: session.Token,
+                    isLimitBreakAction: actRuntime.IsLimitBreakAction).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (session.IsCancellationRequested) { }
+        }, () => Volatile.Write(ref importing, 0));
+    }
+
+    private void DrawReplay()
+    {
+        using (var card = BeginCard("replay-source", "ACT 战斗日志", "支持 .log 与单日志 .zip"))
+        {
+            if (card.Open)
+            {
+                if (Volatile.Read(ref importing) != 0)
+                {
+                    if (DangerButton("取消读取")) importCancellation?.Cancel();
+                    ImGui.SameLine(0, 8f * UiScale);
+                    ImGui.AlignTextToFramePadding();
+                    Note("正在解析日志文件…", UiTheme.Accent);
+                    return;
+                }
+
+                if (PrimaryButton("打开 Network 日志"))
+                    files.OpenFileDialog("选择 ACT 日志", "ACT{.log,.zip}", (bool accepted, string file) => { if (accepted) ImportLog(file); });
+
+                if (import is not { } loaded)
+                {
+                    ImGui.Spacing();
+                    Note("打开本机或他人分享的 Network 日志后，可逐场查看明细、存入历史记录或按倍速回放。");
+                    return;
+                }
+
+                ImGui.SameLine(0, 10f * UiScale);
+                ImGui.AlignTextToFramePadding();
+                ColorLine(UiTheme.TextSecondary, $"{loaded.FileName}  ·  {loaded.TotalLines:N0} 行  ·  {loaded.Encounters.Count} 场");
+
+                ImGui.Dummy(new Vector2(0, 4f * UiScale));
+                ImGui.Separator();
+                ImGui.Dummy(new Vector2(0, 4f * UiScale));
+
+                Pick("回放速度", speed, [(0.5, "0.5×"), (1.0, "1×"), (2.0, "2×"), (4.0, "4×"), (8.0, "8×"), (16.0, "16×")],
+                    v => { speed = v; logReplayController.SetSpeed(v); }, 7.5f, labelEm: 5.2f);
+                ImGui.SameLine(0, 14f * UiScale);
+                ImGui.BeginDisabled(logReplayController.IsRunning);
+                ImGui.Checkbox("推送给 Cactbot", ref overlayReplay);
+                ImGui.SameLine(0, 10f * UiScale);
+                ImGui.Checkbox("推送给触发器", ref hostReplay);
+                ImGui.EndDisabled();
+
+                if (hostReplay)
+                {
+                    ImGui.Dummy(new Vector2(0, 2f * UiScale));
+                    Callout("推送给触发器将激活已启用的规则，可能执行脚本或启动外部程序，请仅对可信规则使用。", UiTheme.Warning);
+                }
+
+                var status = logReplayController.Status;
+                if (status.State is LogReplayState.Playing or LogReplayState.Paused)
+                {
+                    ImGui.Dummy(new Vector2(0, 4f * UiScale));
+                    if (PrimaryButton(status.State == LogReplayState.Playing ? "暂停" : "继续"))
+                    {
+                        if (status.State == LogReplayState.Playing) logReplayController.Pause();
+                        else logReplayController.Resume();
+                    }
+                    ImGui.SameLine(0, 6f * UiScale);
+                    if (DangerButton("结束回放")) { ReturnToLive(); return; }
+                    ImGui.SameLine(0, 10f * UiScale);
+                    ImGui.AlignTextToFramePadding();
+                    ColorLine(UiTheme.Accent, $"{TimeLabel(status.Elapsed)} / {TimeLabel(status.TotalDuration)}");
+                    var progress = replaySeek >= 0 ? replaySeek : (int)Math.Round(status.ProgressFraction * 100);
+                    FieldLabel("回放进度", 18f, labelEm: 5.2f);
+                    if (ImGui.SliderInt("##回放进度", ref progress, 0, 100, "%d%%")) replaySeek = progress;
+                    if (ImGui.IsItemDeactivatedAfterEdit() && replaySeek >= 0)
+                    {
+                        logReplayController.SeekToFraction(replaySeek / 100.0);
+                        replaySeek = -1;
+                    }
+                }
+                if (status.State == LogReplayState.Error)
+                    Callout(status.ErrorMessage ?? "回放失败", UiTheme.Error);
+            }
+        }
+
+        if (import is not { } session) return;
+
+        var inCombat = services.Condition[Dalamud.Game.ClientState.Conditions.ConditionFlag.InCombat];
+        if (inCombat) Callout("当前处于战斗中，脱战后才能启动日志回放。", UiTheme.Warning);
+        var canReplay = !inCombat && (!hostReplay || extensions.Enabled("triggernometry") && hostSupervisor?.IsRunning == true)
+            && (!overlayReplay || configuration.EnableCactbot && actRuntime.IsOverlayRunning);
+
+        using var listCard = BeginCard("replay-fights", "日志中的战斗", $"共 {session.Encounters.Count} 场");
+        if (!listCard.Open) return;
+
+        if (!ImGui.BeginTable("##replay-table", 3,
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings)) return;
+        try
+        {
+            var actionW = ImGui.CalcTextSize("确认回放查看存入记录导出单场").X
+                + ImGui.GetStyle().FramePadding.X * 8 + ImGui.GetStyle().ItemSpacing.X * 3 + 6f * UiScale;
+            ImGui.TableSetupColumn("时间", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00:00:00").X + 8f * UiScale);
+            ImGui.TableSetupColumn("战斗与区域", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, actionW);
+            ImGui.TableHeadersRow();
+            foreach (var pull in session.Encounters)
+            {
+                var entry = pull.Snapshot;
+                ImGui.PushID(pull.Index);
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                ColorLine(UiTheme.TextMuted, $"{entry.StartTime.LocalDateTime:HH:mm:ss}");
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted($"{entry.EnemyName}  ·  {entry.ZoneName}");
+                ImGui.TableNextColumn();
+                if (ActionButton(hostReplay ? "确认回放" : "回放", canReplay))
+                {
+                    configuration.Meter.IsVisible = true;
+                    replaySeek = -1;
+                    logReplayController.Start(session.FilePath, pull, new LogReplayOptions(speed, overlayReplay, hostReplay));
+                }
+                ImGui.SameLine(0, 4f * UiScale);
+                if (ImGui.SmallButton("查看"))
+                {
+                    logReplayController.Stop();
+                    var encounter = ActEncounterMapper.Map(entry);
+                    meterService.PinExternalEncounter(encounter);
+                    configuration.Meter.IsVisible = true;
+                    ShowDetail(encounter);
+                }
+                ImGui.SameLine(0, 4f * UiScale);
+                if (ImGui.SmallButton("存入记录"))
+                {
+                    encounterService.QueueFinishedEncounter(ActEncounterMapper.Map(entry) with { IsImported = true });
+                    ShowMessage("已加入战斗记录");
+                }
+                ImGui.SameLine(0, 4f * UiScale);
+                if (ImGui.SmallButton("导出单场"))
+                {
+                    var target = Path.Combine(paths.LogDirectory, "Exported", $"Fight_{entry.StartTime:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.log");
+                    StartBackgroundOperation(async () =>
+                    {
+                        await NetworkLogImporter.ExportEncounterLogAsync(session.FilePath, pull, target, shutdown.Token).ConfigureAwait(false);
+                        await services.Framework.RunOnFrameworkThread(() => OpenLocation(Path.GetDirectoryName(target)!));
+                    });
+                }
+                ImGui.PopID();
+            }
+        }
+        finally { ImGui.EndTable(); }
+    }
+}
