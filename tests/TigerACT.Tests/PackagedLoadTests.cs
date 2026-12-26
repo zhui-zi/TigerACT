@@ -40,6 +40,7 @@ internal static class PackagedLoadTests
                 throw new InvalidOperationException("Disabled parser loaded its dependencies.");
             if (cache == null)
             {
+                await new TestProcess(root, Path.Combine(root, "extensions")).RunAsync("McpTests", TestPaths.Package, root);
                 Console.WriteLine("PASS  Isolated plugin load with parser disabled");
                 return;
             }

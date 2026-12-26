@@ -9,23 +9,33 @@ namespace TigerACT.Host.FflogsUpload;
 // The --fflogs-upload mode of the Host executable (see FflogsUploadProtocol for why it exists).
 internal static class FflogsUploadServer
 {
-    private static async Task WatchParentAsync(int parentProcessId, CancellationTokenSource stop)
+    private static async Task WatchParentAsync(int parentProcessId, bool parentStdin, CancellationTokenSource stop)
     {
         try
         {
-            using var parent = System.Diagnostics.Process.GetProcessById(parentProcessId);
-            await parent.WaitForExitAsync(stop.Token).ConfigureAwait(false);
+            if (parentStdin)
+            {
+                // EOF also covers a game that exited before the helper started listening.
+                await Task.Run(static () =>
+                {
+                    using var input = Console.OpenStandardInput();
+                    input.CopyTo(Stream.Null, 128);
+                }).ConfigureAwait(false);
+            }
+            else
+            {
+                using var parent = System.Diagnostics.Process.GetProcessById(parentProcessId);
+                await parent.WaitForExitAsync().ConfigureAwait(false);
+            }
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
-            return;
+            // A broken pipe or inaccessible parent cannot own an upload session.
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        finally
         {
-            // The parent is already gone.
+            await stop.CancelAsync().ConfigureAwait(false);
         }
-
-        await stop.CancelAsync().ConfigureAwait(false);
     }
 
     public static async Task<int> RunAsync(string[] args)
@@ -56,8 +66,8 @@ internal static class FflogsUploadServer
         }
 
         using var stop = new CancellationTokenSource();
-        // The game owns this process: when it exits (or crashes) nothing is left to upload for.
-        _ = WatchParentAsync(parentProcessId, stop);
+        var stopping = stop.Token;
+        var parent = WatchParentAsync(parentProcessId, args.Contains(FflogsUploadProtocol.ParentStdinArgument), stop);
         using var session = new FflogsUploadSession(Path.GetFullPath(cacheRoot), loopbackSite);
         UploadLog.Info($"FFLogs upload helper ready for process {parentProcessId}.");
         while (!stop.IsCancellationRequested)
@@ -70,7 +80,7 @@ internal static class FflogsUploadServer
                 PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             try
             {
-                await pipe.WaitForConnectionAsync(stop.Token).ConfigureAwait(false);
+                await pipe.WaitForConnectionAsync(stopping).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -78,9 +88,10 @@ internal static class FflogsUploadServer
                 break;
             }
 
-            _ = Task.Run(() => ServeAsync(pipe, session, stop.Token), CancellationToken.None);
+            _ = Task.Run(() => ServeAsync(pipe, session, stopping), CancellationToken.None);
         }
 
+        await parent.ConfigureAwait(false);
         return 0;
     }
 

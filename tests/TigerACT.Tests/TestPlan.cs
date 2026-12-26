@@ -13,7 +13,7 @@ internal sealed class TestPlan
 
     private static readonly Dictionary<string, string[]> Suites = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["quick"] = ["runner", "unit", "profile", "stats", "replay", "downloads", "policy"],
+        ["quick"] = ["runner", "unit", "mcp", "profile", "stats", "replay", "downloads", "policy"],
         ["integration"] = ["audio", "ui", "upload", "raidboss", "host", "recovery", "simulant", "compat"],
         ["package"] = ["load", "downloads", "assets", "policy", "scanner"],
         ["release"] = ["quick", "runtime", "package", "integration"],
@@ -44,6 +44,7 @@ internal sealed class TestPlan
         var extensions = Environment.GetEnvironmentVariable("TIGERACT_TEST_EXTENSIONS") ?? Path.Combine(root, "extensions");
         var child = new TestProcess(root, extensions);
         Sync("runner", "runner.selection", VerifySelection);
+        Add("mcp", "mcp.read-only", () => child.RunAsync("McpTests", TestPaths.Package));
         Add("unit", "unit.xunit", () => child.RunUnitAsync(UnitGroups, groups ?? new HashSet<string>()));
         Sync("profile", "profile.migration", () => ProfileTests.Run(root));
         Add("unload", "load.isolation", () => PackagedLoadTests.RunAsync(root));

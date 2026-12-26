@@ -19,6 +19,7 @@ public static class FflogsUploadProtocol
     public const string ModeArgument = "--fflogs-upload";
     public const string PipeArgument = "--pipe";
     public const string ParentArgument = "--parent";
+    public const string ParentStdinArgument = "--parent-stdin";
     public const string CacheArgument = "--cache-root";
 
     // For the smoke tests: a loopback stand-in for fflogs.com. The helper refuses any other

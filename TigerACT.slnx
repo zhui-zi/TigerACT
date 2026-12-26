@@ -2,8 +2,10 @@
   <Project Path="src/TigerACT/TigerACT.csproj" />
   <Project Path="src/TigerACT.ActRuntime/TigerACT.ActRuntime.csproj" />
   <Project Path="src/TigerACT.Host/TigerACT.Host.csproj" />
+  <Project Path="src/TigerACT.Mcp/TigerACT.Mcp.csproj" />
   <Project Path="src/TigerACT.Protocol/TigerACT.Protocol.csproj" />
   <Project Path="tests/TigerACT.HostSmokeTests/TigerACT.HostSmokeTests.csproj" />
+  <Project Path="tests/TigerACT.McpTests/TigerACT.McpTests.csproj" />
   <Project Path="tests/TigerACT.RuntimeSmokeTests/TigerACT.RuntimeSmokeTests.csproj" />
   <Project Path="tests/TigerACT.ScannerSmokeTests/TigerACT.ScannerSmokeTests.csproj" />
   <Project Path="tests/TigerACT.Tests/TigerACT.Tests.csproj" />

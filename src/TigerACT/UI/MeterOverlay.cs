@@ -35,6 +35,7 @@ public sealed partial class Plugin
     private MeterFrame? meterFrame;
     private (MeterLayout, MeterColumns, PlayerIdentityMode, DpsMetric, MeterSortMode, bool, bool) meterKey;
     private readonly MeterGeometry meterGeometry = new();
+    private readonly MeterBarAnimation meterBars = new();
     private readonly Dictionary<uint, ISharedImmediateTexture?> jobIcons = [];
     private const float MeterFoldDurationSeconds = 0.18f;
     private long lastMeterActive;
@@ -143,6 +144,7 @@ public sealed partial class Plugin
                 meterKey = displayKey;
             }
             var frame = meterFrame;
+            meterBars.Update(frame, encounter?.Id, meter, ImGui.GetTime());
 
             var collapsed = expand <= 0f;
             var body = origin + new Vector2(0, bar + headings);
@@ -481,8 +483,9 @@ public sealed partial class Plugin
             canvas.PopClipRect();
         }
 
-        if (player.Fraction > 0)
-            DrawFill((end.X - start.X) * player.Fraction, ImGui.GetColorU32(MeterColor(tone, alpha * (player.Local ? 0.72f : 0.54f))));
+        var fraction = meterBars[lineIndex];
+        if (fraction > 0)
+            DrawFill((end.X - start.X) * fraction, ImGui.GetColorU32(MeterColor(tone, alpha * (player.Local ? 0.72f : 0.54f))));
         if (player.Local)
             DrawFill(MathF.Max(2f, size * 0.15f), meterColors.Accent);
 

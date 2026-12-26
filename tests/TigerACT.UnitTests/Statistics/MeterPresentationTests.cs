@@ -60,6 +60,51 @@ public sealed class MeterPresentationTests
     }
 
     [Fact]
+    public void MeterBarsFollowActorsAndRetargetFromTheDisplayedWidth()
+    {
+        var bars = new MeterBarAnimation();
+        var id = meter.DisplayEncounter!.Id;
+        var frame = Frame(MeterSortMode.Dps);
+        var swapped = frame with { Lines = [frame.Lines[1] with { Fraction = 1f }, frame.Lines[0] with { Fraction = 0f }] };
+        bars.Update(frame, id, settings, 0);
+        bars.Update(swapped, id, settings, 0.05);
+        Assert.Equal(frame.Lines[1].Fraction, bars[0]);
+        Assert.Equal(1f, bars[1]);
+
+        bars.Update(swapped, id, settings, 0.13);
+        var midway = bars[1];
+        Assert.InRange(midway, 0.01f, 0.49f);
+        Assert.Equal(0f, swapped.Lines[1].Fraction);
+        bars.Update(frame, id, settings, 0.13);
+        Assert.Equal(midway, bars[0]);
+        bars.Update(frame with { }, id, settings, 0.20);
+        Assert.InRange(bars[0], midway, 0.99f);
+        bars.Update(frame, id, settings, 0.30);
+        Assert.Equal(1f, bars[0]);
+    }
+
+    [Fact]
+    public void MeterBarsResetOnEncounterMetricOrScopeChanges()
+    {
+        var bars = new MeterBarAnimation();
+        var frame = Frame(MeterSortMode.Dps);
+        var lower = frame with { Lines = [frame.Lines[0] with { Fraction = 0.4f }] };
+        var next = Guid.NewGuid();
+        bars.Update(frame, meter.DisplayEncounter!.Id, settings, 0);
+        bars.Update(lower, next, settings, 0.01);
+        Assert.Equal(0.4f, bars[0]);
+        settings.DpsMetric = DpsMetric.Rdps;
+        bars.Update(frame, next, settings, 0.02);
+        Assert.Equal(1f, bars[0]);
+        settings.SortMode = MeterSortMode.Hps;
+        bars.Update(lower, next, settings, 0.03);
+        Assert.Equal(0.4f, bars[0]);
+        settings.DisplayScope = MeterDisplayScope.Self;
+        bars.Update(frame, next, settings, 0.04);
+        Assert.Equal(1f, bars[0]);
+    }
+
+    [Fact]
     public void HealingFrameShowsEffectiveHealingCritsAndOverheal()
     {
         var frame = Frame(MeterSortMode.Hps);

@@ -36,6 +36,22 @@ internal static class NativeUiTests
         return false;
     }
 
+    private static unsafe int PeakAlpha(ImDrawDataPtr data, Vector2 min, Vector2 max)
+    {
+        var result = 0;
+        for (var i = 0; i < data.CmdListsCount; i++)
+        {
+            var vertices = new ImDrawListPtr(data.CmdLists[i]).VtxBuffer;
+            for (var j = 0; j < vertices.Size; j++)
+            {
+                var v = vertices[j];
+                if (v.Pos.X >= min.X && v.Pos.X <= max.X && v.Pos.Y >= min.Y && v.Pos.Y <= max.Y)
+                    result = Math.Max(result, (int)(v.Col >> 24));
+            }
+        }
+        return result;
+    }
+
     private static unsafe NativeUiRasterizer SetupFonts()
     {
         var io = ImGui.GetIO();
@@ -147,20 +163,21 @@ internal static class NativeUiTests
             if (Field("page").GetValue(plugin)?.ToString() != "Overlays") throw new Exception("Overlays command failed");
             var index = 0;
             void Render(string name, int page, bool meter = false, bool small = false, Vector2? display = null,
-                uint? expectedAccent = null, Vector2? click = null)
+                uint? expectedAccent = null, Vector2? click = null, Action<int, ImDrawDataPtr>? inspect = null)
             {
                 Set("page", Enum.ToObject(Field("page").FieldType, page));
                 var size = display ?? (meter ? new Vector2(680, 500) : small ? new Vector2(626, 430) : new Vector2(930, 730));
                 var style = ImGui.GetStyle();
                 var colors = style.Colors.ToArray();
-                var layout = (style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing);
-                var finalFrame = click.HasValue ? 4 : 2;
+                var layout = (style.Alpha, style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing);
+                var finalFrame = meter ? 2 : 15;
                 for (var frame = 0; frame <= finalFrame; frame++)
                 {
                     io.DisplaySize = size;
                     if (click is { } point)
                     {
-                        io.AddMousePosEvent(point.X, point.Y);
+                        if (frame == 0) io.AddMousePosEvent(point.X, point.Y);
+                        if (frame == 3) io.AddMousePosEvent(-1, -1);
                         io.AddMouseButtonEvent(0, frame == 1);
                     }
                     ImGui.NewFrame();
@@ -172,7 +189,7 @@ internal static class NativeUiTests
                         if (style.Colors[(int)ImGuiCol.WindowBg] != colors[(int)ImGuiCol.WindowBg] ||
                             style.Colors[(int)ImGuiCol.Text] != colors[(int)ImGuiCol.Text] ||
                             style.Colors[(int)ImGuiCol.Button] != colors[(int)ImGuiCol.Button] ||
-                            layout != (style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing))
+                            layout != (style.Alpha, style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing))
                             throw new Exception(name + " overrode the host theme");
                         ImGui.SetNextWindowSize(size - new Vector2(30));
                         var open = true;
@@ -182,10 +199,11 @@ internal static class NativeUiTests
                         main.PostDraw();
                     }
                     if (!style.Colors.SequenceEqual(colors) ||
-                        layout != (style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing))
+                        layout != (style.Alpha, style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing))
                         throw new Exception(name + " leaked style changes");
                     ImGui.Render();
                     var data = ImGui.GetDrawData();
+                    inspect?.Invoke(frame, data);
                     if (expectedAccent is { } accent && !ContainsColor(data, accent))
                         throw new Exception($"{name} missed the active theme accent on frame {frame}");
                     if (frame != finalFrame) continue;
@@ -193,10 +211,23 @@ internal static class NativeUiTests
                     if (output != null) raster.Save(data, Path.Combine(output, name + ".png"));
                     index++;
                 }
-                if (click.HasValue) io.AddMousePosEvent(-1, -1);
             }
             string[] names = ["settings-meter", "history", "upload", "speech", "extensions", "settings", "cactbot", "overlays"];
             for (var i = 0; i < names.Length; i++) Render(names[i], i);
+            var highlight = new List<int>();
+            var heading = new List<int>();
+            Render("speech-navigation", 7, click: new(90, 293), inspect: (_, data) =>
+            {
+                // Sample the left edge of the row and the first card title.
+                highlight.Add(PeakAlpha(data, new(30, 279), new(39, 308)));
+                heading.Add(PeakAlpha(data, new(223, 97), new(306, 119)));
+            });
+            if (Field("page").GetValue(plugin)?.ToString() != "Speech" ||
+                highlight[0] <= 0 || highlight[0] >= highlight[2] ||
+                highlight[^1] != ImGui.GetColorU32(ImGuiCol.Header) >> 24 ||
+                heading[3] <= 0 || heading[3] >= heading[5] || heading[5] >= heading[^1] || heading[^1] != 255)
+                throw new Exception($"Speech navigation: row [{string.Join(", ", highlight)}], content [{string.Join(", ", heading)}]");
+            Render("settings-mcp-narrow", 5, display: new(626, 980));
 
             var run = sample with
             {
@@ -206,7 +237,7 @@ internal static class NativeUiTests
             };
             store.Replace(sample, [run]);
             Render("history-summary", 1);
-            Render("history-summary-detail", 1, click: new(356, 260));
+            Render("history-summary-detail", 1, click: new(356, 224));
             if (Field("detail").GetValue(plugin) is not Encounter summary || summary.Id != run.Id || summary.ActionSummaries.Count == 0)
                 throw new Exception("Field summary did not open the parent skill rows.");
             Set("detail", null);
@@ -260,6 +291,7 @@ internal static class NativeUiTests
                 config.Meter.BlurNames = false;
                 main.IsOpen = true;
                 Render("history-light", 1, expectedAccent: accent);
+                services.Commands["/tigeract"].Handler("/tigeract", "settings");
                 Render("settings-light", 5, small: true);
                 Render("overlays-light", 7);
             }
@@ -463,9 +495,9 @@ internal static class NativeUiTests
             Render("upload-confirm", 2);
             var selections = (HashSet<int>)Field("selectedFights").GetValue(plugin)!;
             if (selections.Count != 0) throw new Exception("An ambiguous match was preselected.");
-            Render("upload-first", 2, click: new(243, 397));
+            Render("upload-first", 2, click: new(243, 361));
             if (!selections.SetEquals([0])) throw new Exception("First match did not select.");
-            Render("upload-second", 2, click: new(243, 446));
+            Render("upload-second", 2, click: new(243, 410));
             if (!selections.SetEquals([1])) throw new Exception("Matching uploads must be mutually exclusive.");
             selections.Clear();
             Set("singleUpload", null);

@@ -53,6 +53,10 @@ public sealed partial class Plugin
 
     private bool resetScroll;
     private bool resetMeter;
+    private readonly (float Highlight, float Hover, float Press)[] navMotion =
+        new (float, float, float)[Enum.GetValues<Page>().Length];
+    private Guid? visibleDetailId;
+    private float pageFadeRemaining;
     private readonly Dictionary<string, float> cardHeights = new(StringComparer.Ordinal);
     private sealed record Notice(string Message, bool Error, long Expires);
     private volatile Notice? notice;
@@ -271,24 +275,35 @@ public sealed partial class Plugin
         var active = ImGui.BeginChild("##content", Vector2.Zero, false);
         try
         {
-            if (!active) return;
-            if (resetScroll) ImGui.SetScrollY(0);
-            resetScroll = false;
-            var title = page switch
-            {
-                Page.History when detail != null => "战斗明细",
-                Page.History => "战斗记录",
-                Page.Meter => "输出悬浮窗",
-                Page.Upload => "FF Logs",
-                Page.Cactbot => "Cactbot",
-                Page.Overlays => "自定义悬浮窗",
-                Page.Speech => "语音播报",
-                Page.Extensions => "ACT 扩展",
-                _ => "基础设置",
-            };
+            if (active) DrawPage();
+        }
+        finally
+        {
+            ImGui.EndChild();
+            ImGui.PopID();
+        }
+    }
 
-            DrawPageHeader(title);
+    private void DrawPage()
+    {
+        if (resetScroll) ImGui.SetScrollY(0);
+        resetScroll = false;
 
+        var detailId = page == Page.History ? detail?.Id : null;
+        if (ImGui.IsWindowAppearing() || visibleDetailId != detailId)
+        {
+            pageFadeRemaining = 1f;
+            visibleDetailId = detailId;
+        }
+        pageFadeRemaining = MathF.Max(0f, pageFadeRemaining - ImGui.GetIO().DeltaTime / 0.16f);
+        var fading = pageFadeRemaining > 0f;
+        if (fading)
+        {
+            var opacity = 1f - 0.75f * pageFadeRemaining * pageFadeRemaining * pageFadeRemaining;
+            ImGui.PushStyleVar(ImGuiStyleVar.Alpha, ImGui.GetStyle().Alpha * opacity);
+        }
+        try
+        {
             if (conflictingParser is { } other)
                 Callout($"检测到 {other} 正在运行，TigerACT 已暂停采集。停用该解析器后将自动恢复。", UiTheme.Warning);
 
@@ -307,25 +322,8 @@ public sealed partial class Plugin
         }
         finally
         {
-            ImGui.EndChild();
-            ImGui.PopID();
+            if (fading) ImGui.PopStyleVar();
         }
-    }
-
-    private static void DrawPageHeader(string title)
-    {
-        var draw = ImGui.GetWindowDrawList();
-        var start = ImGui.GetCursorScreenPos();
-        var barH = Em * 1.05f;
-        draw.AddRectFilled(
-            start + new Vector2(0, Em * 0.08f),
-            start + new Vector2(3f * UiScale, Em * 0.08f + barH),
-            UiTheme.Col(UiTheme.Accent), 1.5f * UiScale);
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + 9f * UiScale);
-        ImGui.TextUnformatted(title);
-        ImGui.Dummy(new Vector2(0, 1f * UiScale));
-        ImGui.Separator();
-        ImGui.Dummy(new Vector2(0, 2f * UiScale));
     }
 
     private static void NavGroup(string label, bool first = false)
@@ -340,9 +338,14 @@ public sealed partial class Plugin
         ColorLine(UiTheme.TextMuted, label);
     }
 
+    private static float NavBlend(ref float progress, bool active, float step)
+    {
+        progress = Math.Clamp(progress + (active ? step : -step), 0f, 1f);
+        return progress * progress * (3f - 2f * progress);
+    }
+
     private void Navigate(Page target, string label, Vector4? statusDot = null, string? badge = null)
     {
-        var selected = page == target;
         var availX = ImGui.GetContentRegionAvail().X;
         var itemH = MathF.Round(Em * 1.58f);
         var pos = ImGui.GetCursorScreenPos();
@@ -350,24 +353,36 @@ public sealed partial class Plugin
 
         ImGui.PushID((int)target);
         var clicked = ImGui.InvisibleButton("##nav", new Vector2(availX, itemH));
-        var hovered = ImGui.IsItemHovered();
         ImGui.PopID();
 
-        if (selected || hovered)
+        if (clicked)
         {
-            var bg = ImGui.IsItemActive() ? ImGuiCol.HeaderActive : hovered ? ImGuiCol.HeaderHovered : ImGuiCol.Header;
-            draw.AddRectFilled(pos, pos + new Vector2(availX, itemH), ImGui.GetColorU32(bg), ImGui.GetStyle().FrameRounding);
-        }
-        if (selected)
-        {
-            var barInset = 4f * UiScale;
-            draw.AddRectFilled(
-                pos + new Vector2(0, barInset),
-                pos + new Vector2(3f * UiScale, itemH - barInset),
-                UiTheme.Col(UiTheme.Accent), 1.5f * UiScale);
+            if (target == Page.History) detail = null;
+            page = target;
+            resetScroll = true;
         }
 
-        var textColor = selected || hovered ? UiTheme.TextPrimary : UiTheme.TextSecondary;
+        var selected = page == target;
+        var hovered = ImGui.IsItemHovered();
+        var appearing = ImGui.IsWindowAppearing();
+        if (selected && (appearing || resetScroll) && !ImGui.IsItemVisible())
+            ImGui.SetScrollHereY();
+
+        ref var motion = ref navMotion[(int)target];
+        var dt = appearing ? 1f : ImGui.GetIO().DeltaTime;
+        var highlight = NavBlend(ref motion.Highlight, selected || hovered, dt / 0.12f);
+        var hover = NavBlend(ref motion.Hover, hovered, dt / 0.10f);
+        var press = NavBlend(ref motion.Press, ImGui.IsItemActive(), dt / 0.06f);
+        if (highlight > 0f)
+        {
+            var bg = Vector4.Lerp(UiTheme.Color(ImGuiCol.Header), UiTheme.Color(ImGuiCol.HeaderHovered), hover);
+            bg = Vector4.Lerp(bg, UiTheme.Color(ImGuiCol.HeaderActive), press);
+            bg.W *= highlight;
+            var inset = new Vector2((1f - highlight) * 4f * UiScale, 0);
+            draw.AddRectFilled(pos + inset, pos + new Vector2(availX, itemH) - inset, UiTheme.Col(bg), ImGui.GetStyle().FrameRounding);
+        }
+
+        var textColor = Vector4.Lerp(UiTheme.TextSecondary, UiTheme.TextPrimary, highlight);
         var textY = pos.Y + (itemH - Em) * 0.5f;
         draw.AddText(new Vector2(pos.X + 10f * UiScale, textY), UiTheme.Col(textColor), label);
 
@@ -388,11 +403,6 @@ public sealed partial class Plugin
             var center = new Vector2(pos.X + availX - 10f * UiScale, pos.Y + itemH * 0.5f);
             draw.AddCircleFilled(center, 3.2f * UiScale, UiTheme.Col(dot));
         }
-
-        if (!clicked) return;
-        if (target == Page.History) detail = null;
-        page = target;
-        resetScroll = true;
     }
 
     private void DrawSidebarFooter()
