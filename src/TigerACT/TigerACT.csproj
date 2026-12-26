@@ -4,7 +4,7 @@
     <AssemblyName>TigerACT</AssemblyName>
     <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/_/TigerACT</PathMap>
     <RootNamespace>TigerACT</RootNamespace>
-    <Version>0.2.4.3</Version>
+    <Version>0.2.4.4</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <InformationalVersion>$(Version)</InformationalVersion>
@@ -28,6 +28,7 @@
     <InternalsVisibleTo Include="TigerACT.UnitTests" />
     <Reference Include="TerraFX.Interop.Windows" Private="false" />
     <ProjectReference Include="../TigerACT.Host/TigerACT.Host.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+    <ProjectReference Include="../TigerACT.Mcp/TigerACT.Mcp.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
     <ProjectReference Include="../TigerACT.Protocol/TigerACT.Protocol.csproj" />
     <ProjectReference Include="../TigerACT.ActRuntime/TigerACT.ActRuntime.csproj" />
     <EmbeddedResource Include="../../vendor/parser.lock.json" LogicalName="parser.lock.json" />
@@ -45,13 +46,16 @@
                               Exclude="../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/System.Speech.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Mono.Cecil.Pdb.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Mono.Cecil.Mdb.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Mono.Cecil.Rocks.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/Advanced Combat Tracker.dll;../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/FFXIV_ACT_Plugin*.dll" />
       <CompatibilityHostFiles Include="../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/*.json" />
       <CompatibilityHostFiles Include="$(SystemSpeechRuntimeImplementation)" />
+      <McpFiles Include="../TigerACT.Mcp/bin/$(Configuration)/$(TargetFramework)/*.dll;../TigerACT.Mcp/bin/$(Configuration)/$(TargetFramework)/TigerACT.Mcp.*json;../TigerACT.Mcp/bin/$(Configuration)/$(TargetFramework)/TigerACT.Mcp.exe" />
     </ItemGroup>
     <ItemGroup>
       <DownloadedParserFiles Include="$(OutputPath)FFXIV_ACT_Plugin*.dll;$(OutputPath)Unscrambler.dll" />
     </ItemGroup>
     <Delete Files="@(DownloadedParserFiles)" />
-    <RemoveDir Directories="$(OutputPath)host;$(OutputPath)BundledActPlugins;$(OutputPath)BundledCactbot" />
-    <MakeDir Directories="$(OutputPath)host" />
+    <RemoveDir Directories="$(OutputPath)host;$(OutputPath)mcp;$(OutputPath)BundledActPlugins;$(OutputPath)BundledCactbot" />
+    <MakeDir Directories="$(OutputPath)host;$(OutputPath)mcp" />
+    <Copy SourceFiles="@(McpFiles)" DestinationFolder="$(OutputPath)mcp" />
+    <Delete Files="$(OutputPath)TigerACT.Mcp.exe;$(OutputPath)TigerACT.Mcp.deps.json;$(OutputPath)TigerACT.Mcp.runtimeconfig.json" />
     <Copy SourceFiles="../TigerACT.Host/bin/$(Configuration)/$(CompatibilityHostTargetFramework)/TigerACT.Host.exe"
           DestinationFiles="$(OutputPath)host/AdvancedCombatTracker.exe" />
     <Copy SourceFiles="@(CompatibilityHostFiles)" DestinationFolder="$(OutputPath)host" SkipUnchangedFiles="true" />

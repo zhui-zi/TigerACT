@@ -3304,7 +3304,8 @@ public sealed class SelfHostedActRuntime : IDisposable
         var gameVersion = Day0ParserPolicy.ReadRunningGameVersion();
         var region = chineseRegion ? Machina.FFXIV.GameRegion.Chinese : Machina.FFXIV.GameRegion.Global;
         var verified = Day0ParserPolicy.IsOpcodeProfileVerified(region, gameVersion);
-        var (useClientHooks, plannedBackend) = Day0ParserPolicy.ResolveBackend(configuredMode, verified);
+        var (useClientHooks, plannedBackend, deucalionLoaded) = PacketCaptureGuard.Resolve(
+            configuredMode, verified, PacketCaptureGuard.CurrentModules);
 
         if (!useClientHooks)
         {
@@ -3348,14 +3349,14 @@ public sealed class SelfHostedActRuntime : IDisposable
             }
         }
 
-        StartClientHookBackend(
-            configuredMode,
-            plannedBackend,
-            gameVersion,
-            verified,
-            fallbackReason: plannedBackend == ParserCaptureBackend.ClientHookAutoFallback
-                ? $"No verified opcode/unscrambler profile for {gameVersion} ({region})"
-                : "ClientHook mode explicitly selected");
+        var reason = plannedBackend switch
+        {
+            ParserCaptureBackend.ClientHookForced => "ClientHook mode explicitly selected",
+            _ when deucalionLoaded => "Deucalion is already loaded in the game process",
+            _ when verified => "Could not check for packet capture conflicts",
+            _ => $"No verified opcode/unscrambler profile for {gameVersion} ({region})",
+        };
+        StartClientHookBackend(configuredMode, plannedBackend, gameVersion, verified, reason, deucalionLoaded);
     }
 
     private void StartClientHookBackend(
@@ -3363,7 +3364,8 @@ public sealed class SelfHostedActRuntime : IDisposable
         ParserCaptureBackend backend,
         string gameVersion,
         bool opcodeProfileVerified,
-        string fallbackReason)
+        string fallbackReason,
+        bool deucalionLoaded = false)
     {
         if (parser?.ActPluginInstance is not FFXIV_ACT_Plugin.FFXIV_ACT_Plugin ffxivPlugin)
         {
@@ -3387,7 +3389,7 @@ public sealed class SelfHostedActRuntime : IDisposable
             opcodeProfileVerified,
             clientHookParserManager.ActiveHooks.ToArray(),
             clientHookParserManager.UnavailableHooks.ToArray(),
-            detail);
+            detail) { DeucalionLoaded = deucalionLoaded };
         UpdateCaptureStatus(status);
 
         if (backend == ParserCaptureBackend.ClientHookAutoFallback)

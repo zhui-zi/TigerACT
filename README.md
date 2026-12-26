@@ -14,13 +14,13 @@ The main window, meter, and overlay controls follow the active Dalamud theme. Jo
    ```text
    https://raw.githubusercontent.com/zhui-zi/DalamudPlugins/main/pluginmaster.json
    ```
-2. Disable other in-game ACT parsers (such as IINACT).
+2. Disable other in-game ACT parsers (such as IINACT). If external ACT loaded Deucalion, close external ACT and restart the game before using standard capture. Automatic mode uses fallback capture while Deucalion is loaded. Fallback logs cannot be uploaded to FF Logs.
 3. Search for **TigerACT** in the Plugin Installer, install it, and run `/tigeract`.
 
 ### Requirements
 
 - **Windows x64** and **Dalamud API 15**
-- **x64 .NET 10 Desktop Runtime** (for ACT extensions and FF Logs upload)
+- **x64 .NET 10 Desktop Runtime** (for ACT extensions, FF Logs upload and MCP)
 - **Microsoft Edge WebView2** (for Cactbot and custom web overlays)
 - Access to GitHub and NuGet on first use to download pinned parser and extension assets
 
@@ -32,6 +32,38 @@ The main window, meter, and overlay controls follow the active Dalamud theme. Jo
 - **ACT Extensions**: On-demand out-of-process host supporting Triggernometry, PostNamazu, Simulant, SilverDasher, and manually imported third-party `IActPluginV1` `.dll`/`.zip` plugins. Failed managed updates restore the previous approved version when a backup exists. Sending replay lines to triggers restarts the host when replay ends.
 - **TTS & Audio**: Windows speech synthesis and configurable audio output routing.
 - **FF Logs**: CN/Global uploads are private by default. Confirm the fight, log file, and visibility before uploading from history. Live logging retries interrupted steps within the current report and keeps confirmed segments. Optional DPS percentile estimates in the meter and history use separate API credentials stored in the local plugin configuration.
+
+### Read-only MCP
+
+Open **Basic Settings → AI Integration (MCP)** to copy the Codex command or Antigravity configuration for this profile.
+Refresh the client configuration after moving the plugin or changing the log directory.
+For manual setup, point a local stdio client at `mcp\TigerACT.Mcp.exe` in the extracted plugin folder.
+Keep the entire `mcp` folder together. For Codex, run:
+
+```powershell
+codex mcp add tigeract -- 'C:\Plugins\TigerACT\mcp\TigerACT.Mcp.exe'
+```
+
+For Antigravity, merge this entry into `mcp_config.json` and adjust the path:
+
+```json
+{
+  "mcpServers": {
+    "tigeract": { "command": "C:\\Plugins\\TigerACT\\mcp\\TigerACT.Mcp.exe", "args": [] }
+  }
+}
+```
+
+- `get_status` reports live connectivity and local data availability. `get_current_encounter` requires the plugin running under the same Windows user and profile.
+- `list_encounters` returns individual pulls, newest first. Pass an `encounter_id` to `get_encounter`, `get_death_recap` or `get_action_summary`. Filter the last two by `player` using `self` or a returned alias. Older pulls may retain totals only.
+- `get_progression` groups common wipe points on the selected page. A cast near the first death is a timing clue.
+- `query_log` filters combat events by `start_time` and `end_time` (ISO 8601 with an offset, up to one hour), optional actor alias and skill name. Check `scan_truncated` and `has_more` before drawing conclusions.
+
+Saved data works offline. The server prefers the XIVLauncherCN profile, then XIVLauncher.
+Use startup arguments `--profile <absolute TigerACT profile directory>` and
+`--log-directory <absolute Network log directory>` for custom local paths.
+Names use stable aliases unless started with `--show-names`. The client can send returned data to its model provider.
+Tools cannot execute game commands, upload reports, change settings or return raw log lines.
 
 ### SilverDasher distribution
 

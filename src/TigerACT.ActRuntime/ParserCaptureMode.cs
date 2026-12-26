@@ -52,6 +52,8 @@ public sealed record ParserCaptureStatus(
     string Detail,
     long SynthesizedLineCount = 0)
 {
+    public bool DeucalionLoaded { get; init; }
+
     public bool IsClientHookActive
         => ActiveBackend is ParserCaptureBackend.ClientHookAutoFallback or ParserCaptureBackend.ClientHookForced;
 

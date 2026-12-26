@@ -68,7 +68,9 @@ public sealed partial class Plugin
                     if (!capture.IsRankingSafe)
                     {
                         ImGui.Dummy(new Vector2(0, 2f * UiScale));
-                        Callout("当前使用备用采集模式，数据不完整，无法上传至 FF Logs。", UiTheme.Warning);
+                        Callout(capture.DeucalionLoaded
+                            ? "检测到外部 ACT 的 Deucalion，已使用备用采集。日志不可上传 FF Logs。关闭外部 ACT 后重启游戏可恢复标准采集。"
+                            : "当前使用备用采集模式，数据不完整，无法上传至 FF Logs。", UiTheme.Warning);
                     }
                     if (!actRuntime.IsOverlayRunning && status.Detail is not null)
                     {
@@ -114,6 +116,8 @@ public sealed partial class Plugin
                 ImGui.EndDisabled();
             }
         }
+
+        DrawMcpSettings();
 
         using (var logCard = BeginCard("settings-logs", "ACT 日志与历史"))
         {
@@ -180,6 +184,38 @@ public sealed partial class Plugin
                 }
             }
         }
+    }
+
+    private void DrawMcpSettings()
+    {
+        using var card = BeginCard("settings-mcp", "AI 接入（MCP）", "本机只读 · 默认匿名");
+        if (!card.Open) return;
+        Note("查询插件状态、实时战斗和历史记录，按时间筛选日志。查看死亡回顾、技能统计和开荒进度。", UiTheme.TextPrimary);
+        if (mcpExecutable is null)
+        {
+            Callout("未找到 MCP 程序，请检查插件目录中的 mcp 文件夹是否完整。", UiTheme.Warning);
+            return;
+        }
+
+        if (BeginGrid("##mcp-clients", 2, 11.5f))
+        {
+            ImGui.TableNextColumn();
+            if (ActionButton("复制 Codex 命令"))
+            {
+                ImGui.SetClipboardText(new McpSetup(mcpExecutable, paths.ConfigDirectory, configuration.LogDirectory).CodexCommand());
+                ShowMessage("已复制命令，请在 PowerShell 中运行。");
+            }
+            Note("在 PowerShell 中运行命令");
+            ImGui.TableNextColumn();
+            if (ActionButton("复制 Antigravity 配置"))
+            {
+                ImGui.SetClipboardText(new McpSetup(mcpExecutable, paths.ConfigDirectory, configuration.LogDirectory).AntigravityJson());
+                ShowMessage("已复制配置，请合并到 mcp_config.json 并刷新 MCP 服务。");
+            }
+            Note("合并到 mcp_config.json");
+            ImGui.EndTable();
+        }
+        Note("接入后，AI 客户端可能将查询结果发送给模型服务商。");
     }
 
     private void ChangeLogDirectory(string folder)

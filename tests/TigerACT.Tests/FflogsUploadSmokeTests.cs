@@ -290,6 +290,8 @@ internal static class FflogsUploadSmokeTests
         Assert(site.Requests.All(request => request.UserAgent.Contains("FFLogsUploader/", StringComparison.Ordinal)),
             "A request reached the site without the desktop-client identification it requires.");
         await ParentExitAsync(executable, Path.Combine(root, "parent-cache"));
+        await ParentDisconnectAsync(executable, root, duringStartup: true);
+        await ParentDisconnectAsync(executable, root, duringStartup: false);
         Assert(await ExitCodeAsync(executable, Path.Combine(root, "refused-cache"), "https://example.com") == 2,
             "The helper accepted a non-loopback stand-in site.");
         Console.WriteLine("FFLogs upload: pinned V8 packages, helper process, sign-in, upload settings, whole-log/selected/single-pull uploads, cancellation, live start/stop, sign-out, owner and parent exit passed.");
@@ -398,6 +400,29 @@ internal static class FflogsUploadSmokeTests
         Assert(await ExitedAsync(child.Id), "The FFLogs upload helper kept running after its parent exited.");
     }
 
+    private static async Task ParentDisconnectAsync(string executable, string cacheRoot, bool duringStartup)
+    {
+        // Keep the PID alive so only closing the owner's pipe can stop the helper.
+        using var child = StartHelper(executable, cacheRoot, Environment.ProcessId, null, parentStdin: true);
+        try
+        {
+            if (!duringStartup)
+            {
+                var ready = await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(8));
+                Assert(ready?.Contains("helper ready", StringComparison.Ordinal) == true && !child.HasExited,
+                    "The helper did not stay alive with an open owner pipe.");
+            }
+
+            child.StandardInput.Close();
+            Assert(await ExitedAsync(child.Id) && child.ExitCode == 0,
+                $"The helper outlived its owner pipe (during startup: {duringStartup}).");
+        }
+        finally
+        {
+            if (!child.HasExited) child.Kill();
+        }
+    }
+
     private static async Task<int> ExitCodeAsync(string executable, string cacheRoot, string site)
     {
         using var child = StartHelper(executable, cacheRoot, Environment.ProcessId, site);
@@ -406,12 +431,13 @@ internal static class FflogsUploadSmokeTests
         return child.ExitCode;
     }
 
-    private static Process StartHelper(string executable, string cacheRoot, int parent, string? site)
+    private static Process StartHelper(string executable, string cacheRoot, int parent, string? site, bool parentStdin = false)
     {
         var start = new ProcessStartInfo(executable)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = parentStdin,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -422,10 +448,11 @@ internal static class FflogsUploadSmokeTests
             FflogsUploadProtocol.ParentArgument, parent.ToString(),
             FflogsUploadProtocol.CacheArgument, cacheRoot,
         };
+        if (parentStdin) arguments.Add(FflogsUploadProtocol.ParentStdinArgument);
         if (site is not null) arguments.AddRange([FflogsUploadProtocol.LoopbackSiteArgument, site]);
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         var child = Process.Start(start)!;
-        _ = child.StandardOutput.ReadToEndAsync();
+        if (!parentStdin) _ = child.StandardOutput.ReadToEndAsync();
         _ = child.StandardError.ReadToEndAsync();
         return child;
     }

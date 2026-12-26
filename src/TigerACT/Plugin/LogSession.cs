@@ -42,7 +42,9 @@ public sealed partial class Plugin
                 StartBackgroundOperation(StopLiveUploadForNonOpcodeCaptureAsync);
             }
 
-            if (!string.Equals(status.GameVersion, configuration.LastDay0HookNoticeGameVersion, StringComparison.Ordinal))
+            if (status.DeucalionLoaded)
+                ShowMessage("检测到外部 ACT 的 Deucalion，已使用备用采集，日志不可上传 FF Logs。", true);
+            else if (!string.Equals(status.GameVersion, configuration.LastDay0HookNoticeGameVersion, StringComparison.Ordinal))
             {
                 configuration.LastDay0HookNoticeGameVersion = status.GameVersion;
                 ShowMessage("当前使用备用解析，日志不可上传 FF Logs。", true);

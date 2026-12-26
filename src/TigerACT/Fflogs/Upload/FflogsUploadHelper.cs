@@ -90,6 +90,8 @@ internal sealed class FflogsUploadHelper : IDisposable
         {
             UseShellExecute = false,
             CreateNoWindow = true,
+            // Only the game holds the write end. Windows closes it even on a crash.
+            RedirectStandardInput = true,
             // The helper reports through standard output; an unread pipe would block it.
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -100,6 +102,7 @@ internal sealed class FflogsUploadHelper : IDisposable
             FflogsUploadProtocol.ModeArgument,
             FflogsUploadProtocol.PipeArgument, name,
             FflogsUploadProtocol.ParentArgument, Environment.ProcessId.ToString(),
+            FflogsUploadProtocol.ParentStdinArgument,
             FflogsUploadProtocol.CacheArgument, cacheDirectory,
         };
         if (loopbackSite is not null)

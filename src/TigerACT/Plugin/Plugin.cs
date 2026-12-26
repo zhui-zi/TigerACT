@@ -102,8 +102,10 @@ public sealed partial class Plugin : IDalamudPlugin
     private DateTimeOffset nextForegroundCheckAt;
 
     private readonly string pluginAssemblyDirectory;
+    private readonly string? mcpExecutable;
     private readonly CancellationTokenSource shutdown = new();
     private readonly Task startup = Task.CompletedTask;
+    private readonly Task mcpListener = Task.CompletedTask;
     private string? conflictingParser;
     private long nextConflictCheck;
     private int pluginInitialized;
@@ -183,6 +185,8 @@ public sealed partial class Plugin : IDalamudPlugin
             pluginInterface.GetPluginConfig() as PluginConfiguration);
         configuration.Normalize();
         pluginAssemblyDirectory = pluginInterface.AssemblyLocation.Directory!.FullName;
+        var mcpPath = Path.Combine(pluginAssemblyDirectory, "mcp", "TigerACT.Mcp.exe");
+        mcpExecutable = File.Exists(mcpPath) ? mcpPath : null;
         conflictingParser = FindConflict();
         text = new UiText();
         logger = new PluginLogger(log);
@@ -331,6 +335,7 @@ public sealed partial class Plugin : IDalamudPlugin
         Volatile.Write(ref pluginInitialized, 1);
         if (configuration.Fflogs.Enabled) StartFflogsEstimates();
         startup = Task.Run(InitializeAsync);
+        mcpListener = Task.Run(ServeMcpAsync);
     }
 
     private string? FindConflict()
@@ -490,6 +495,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private async Task DisposeComponentsAsync()
     {
         await startup.ConfigureAwait(false);
+        await mcpListener.ConfigureAwait(false);
         await ShutdownBackgroundOperationsAsync().ConfigureAwait(false);
         importCancellation?.Dispose();
         changes.Dispose();

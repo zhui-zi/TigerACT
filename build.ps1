@@ -138,7 +138,7 @@ try {
         $version = [version]$manifest.AssemblyVersion
         if ($manifest.InternalName -ne 'TigerACT' -or $manifest.DalamudApiLevel -ne 15) { throw 'Unexpected plugin manifest.' }
         $extensions = Join-Path $stage.FullName 'extensions'
-        foreach ($file in 'TigerACT.dll','host\AdvancedCombatTracker.exe','TigerACT.ActRuntime.dll') {
+        foreach ($file in 'TigerACT.dll','host\AdvancedCombatTracker.exe','TigerACT.ActRuntime.dll','mcp\TigerACT.Mcp.exe') {
             if (-not (Test-Path -LiteralPath (Join-Path $package $file))) { throw "Missing package file $file" }
         }
         if (Get-ChildItem -LiteralPath $package -File -Recurse | Where-Object { $_.Name -like 'FFXIV_ACT_Plugin*.dll' -or $_.Name -eq 'Unscrambler.dll' -or $_.Extension -eq '.zip' }) {
