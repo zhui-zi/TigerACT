@@ -43,15 +43,33 @@ public sealed partial class Plugin
         else if (status.Transfer is { } transfer)
         {
             var label = $"{name} · {status.Detail}";
-            ImGui.ProgressBar(transfer.Percent / 100f, new(-1, ImGui.GetFrameHeight()), "");
-            var start = ImGui.GetItemRectMin();
-            var end = ImGui.GetItemRectMax();
-            var offset = (end - start - ImGui.CalcTextSize(label)) * 0.5f;
+            var availX = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+            var barH = MathF.Round(ImGui.GetFrameHeight() * 1.05f);
+            var pos = ImGui.GetCursorScreenPos();
+            var end = pos + new Vector2(availX, barH);
             var draw = ImGui.GetWindowDrawList();
-            draw.PushClipRect(start, end, true);
-            draw.AddText(start + new Vector2(MathF.Max(6, offset.X), offset.Y),
-                UiTheme.Col(UiTheme.TextPrimary), label);
+            var rounding = UiTheme.ControlRounding(UiScale);
+            var fraction = Math.Clamp(transfer.Percent / 100f, 0f, 1f);
+
+            draw.AddRectFilled(pos, end, UiTheme.Col(UiTheme.CardSurface(inset: true)), rounding);
+            if (fraction > 0f)
+            {
+                var fillEnd = new Vector2(pos.X + MathF.Max(rounding * 2f, availX * fraction), end.Y);
+                draw.PushClipRect(pos, fillEnd, true);
+                var fillLeft = UiTheme.Col(UiTheme.WithAlpha(UiTheme.Accent, UiTheme.IsLightTheme ? 0.24f : 0.32f));
+                var fillRight = UiTheme.Col(UiTheme.WithAlpha(UiTheme.Accent, UiTheme.IsLightTheme ? 0.42f : 0.56f));
+                draw.AddRectFilledMultiColor(pos, end, fillLeft, fillRight, fillRight, fillLeft);
+                draw.PopClipRect();
+            }
+            draw.AddRect(pos, end, UiTheme.Col(UiTheme.WithAlpha(UiTheme.Accent, 0.42f)), rounding, ImDrawFlags.None, 1f);
+
+            var textSize = ImGui.CalcTextSize(label);
+            var textPos = pos + new Vector2(MathF.Max(10f * UiScale, (availX - textSize.X) * 0.5f), (barH - textSize.Y) * 0.5f);
+            draw.PushClipRect(pos + new Vector2(6f * UiScale, 0), end - new Vector2(6f * UiScale, 0), true);
+            draw.AddText(textPos, UiTheme.Col(UiTheme.TextPrimary), label);
             draw.PopClipRect();
+
+            ImGui.Dummy(new Vector2(availX, barH));
             Hint(label);
         }
         else
@@ -89,7 +107,7 @@ public sealed partial class Plugin
             {
                 var showType = ImGui.GetContentRegionAvail().X >= 30 * Em;
                 if (ImGui.BeginTable("##extensions", showType ? 5 : 4,
-                        ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings))
+                        ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX))
                 {
                     try
                     {
@@ -98,9 +116,9 @@ public sealed partial class Plugin
                         ImGui.TableSetupColumn("扩展", ImGuiTableColumnFlags.WidthStretch);
                         if (showType) ImGui.TableSetupColumn("运行方式", ImGuiTableColumnFlags.WidthFixed, 4.4f * Em);
                         ImGui.TableSetupColumn("版本", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00.00.00.00").X + 4f * UiScale);
-                        ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, Em * 4.0f);
+                        ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, Em * 4.8f);
                         ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, buttons);
-                        ImGui.TableHeadersRow();
+                        DrawTableHeaders();
 
                         foreach (var id in ExtensionPolicy.Order)
                         {
@@ -144,11 +162,15 @@ public sealed partial class Plugin
                                 DrawExtensionVersion(id, installed?.DisplayVersion ?? bundle?.Version ?? "—");
 
                                 ImGui.TableNextColumn();
-                                ImGui.AlignTextToFramePadding();
-                                if (operation is not null) DrawOperationStatus(operation);
+                                if (operation is not null)
+                                {
+                                    ImGui.AlignTextToFramePadding();
+                                    DrawOperationStatus(operation);
+                                }
                                 else
                                 {
-                                    ColorLine(running ? Palette.Accent : (failed || blocked || missing) ? Palette.Warning : Palette.Muted, status);
+                                    var statusColor = running ? Palette.Accent : (failed || blocked || missing) ? Palette.Warning : Palette.Muted;
+                                    DrawStatusDotText(statusColor, status, glow: running);
                                     if (failed) Hint(stage!.Detail);
                                     if (blocked) Hint(reason!);
                                     if (missing) Hint("找不到扩展版本信息。");
@@ -254,7 +276,7 @@ public sealed partial class Plugin
                     HostMemoryProtectionState.EmergencyCountdown or HostMemoryProtectionState.DeferredForCombat)
                 {
                     ImGui.Dummy(new Vector2(0, 2f * UiScale));
-                    if (ImGui.Button("本次忽略内存保护")) hostSupervisor?.IgnoreMemoryProtectionForCurrentSession();
+                    if (SecondaryButton("本次忽略内存保护")) hostSupervisor?.IgnoreMemoryProtectionForCurrentSession();
                 }
             }
         }
@@ -342,7 +364,7 @@ public sealed partial class Plugin
 
         ImGui.Dummy(new Vector2(0, 4f * UiScale));
         if (ImGui.BeginTable("##manual-extensions", 4,
-                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings))
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX))
         {
             try
             {
@@ -350,9 +372,9 @@ public sealed partial class Plugin
                     + ImGui.GetStyle().ItemSpacing.X * 2 + 8f * UiScale;
                 ImGui.TableSetupColumn("插件", ImGuiTableColumnFlags.WidthStretch);
                 ImGui.TableSetupColumn("版本", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00.00.00.00").X + 4f * UiScale);
-                ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, Em * 4.0f);
+                ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, Em * 4.8f);
                 ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, buttons);
-                ImGui.TableHeadersRow();
+                DrawTableHeaders();
 
                 foreach (var item in plan.Manual)
                 {
@@ -381,11 +403,14 @@ public sealed partial class Plugin
                         ColorLine(UiTheme.TextSecondary, item.DisplayVersion);
 
                         ImGui.TableNextColumn();
-                        ImGui.AlignTextToFramePadding();
-                        if (operation is not null) DrawOperationStatus(operation);
+                        if (operation is not null)
+                        {
+                            ImGui.AlignTextToFramePadding();
+                            DrawOperationStatus(operation);
+                        }
                         else
                         {
-                            ColorLine(running ? Palette.Accent : failed ? Palette.Warning : Palette.Muted, status);
+                            DrawStatusDotText(running ? Palette.Accent : failed ? Palette.Warning : Palette.Muted, status, glow: running);
                             if (failed) Hint(stage!.Detail);
                         }
 

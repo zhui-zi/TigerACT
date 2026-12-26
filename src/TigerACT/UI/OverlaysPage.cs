@@ -184,7 +184,7 @@ public sealed partial class Plugin
             ImGui.InputTextWithHint("##new-overlay-url", "https://... 或选择本地 .html 文件",
                 ref newOverlayUrl, 1024);
             ImGui.SameLine();
-            if (ImGui.Button("本地文件##browse-new-overlay"))
+            if (SecondaryButton("本地文件##browse-new-overlay"))
             {
                 files.OpenFileDialog("选择本地 HTML 悬浮窗", ".html,.htm", (ok, path) =>
                 {
@@ -244,7 +244,7 @@ public sealed partial class Plugin
 
         var showSource = ImGui.GetContentRegionAvail().X >= 32f * Em;
         if (!ImGui.BeginTable("##custom-overlays", showSource ? 4 : 3,
-                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings))
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX))
             return;
         try
         {
@@ -253,9 +253,9 @@ public sealed partial class Plugin
                 + style.ItemSpacing.X + 4f * UiScale;
             ImGui.TableSetupColumn("名称", ImGuiTableColumnFlags.WidthStretch);
             if (showSource) ImGui.TableSetupColumn("类型", ImGuiTableColumnFlags.WidthFixed, 4.4f * Em);
-            ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, 4.6f * Em);
+            ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, 5.2f * Em);
             ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, actionsWidth);
-            ImGui.TableHeadersRow();
+            DrawTableHeaders();
 
             foreach (var (key, settings, isTemplate) in managed)
             {
@@ -288,8 +288,7 @@ public sealed partial class Plugin
                     }
 
                     ImGui.TableNextColumn();
-                    ImGui.AlignTextToFramePadding();
-                    ColorLine(statusColor, statusLabel);
+                    DrawStatusDotText(statusColor, statusLabel, glow: open && !settings.IsUserHidden);
                     if (!string.IsNullOrWhiteSpace(statusHint)) Hint(statusHint);
 
                     ImGui.TableNextColumn();
@@ -403,7 +402,7 @@ public sealed partial class Plugin
                     return;
                 }
                 ImGui.SameLine(0, 4f * UiScale);
-                if (ImGui.Button("取消")) pendingDeleteOverlayKey = null;
+                if (SecondaryButton("取消")) pendingDeleteOverlayKey = null;
             }
 
             ImGui.Dummy(new Vector2(0, 4f * UiScale));
@@ -437,7 +436,7 @@ public sealed partial class Plugin
                 ImGui.SetNextItemWidth(Math.Max(Em * 6f, ImGui.GetContentRegionAvail().X - buttonsWidth));
                 ImGui.InputText("##edit-overlay-url", ref editOverlayUrl, 1024);
                 ImGui.SameLine();
-                if (ImGui.Button("浏览##edit-browse"))
+                if (SecondaryButton("浏览##edit-browse"))
                 {
                     files.OpenFileDialog("选择本地 HTML 悬浮窗", ".html,.htm", (ok, path) =>
                     {
@@ -529,7 +528,7 @@ public sealed partial class Plugin
             ImGui.AlignTextToFramePadding();
             ColorLine(UiTheme.TextMuted, "过场动画、切图、隐藏界面与集体动作自动隐藏由全局设置统一控制。");
             ImGui.SameLine(0, 8f * UiScale);
-            if (ImGui.SmallButton("前往基础设置")) OpenPage(Page.Settings);
+            if (SmallSecondaryButton("前往基础设置")) OpenPage(Page.Settings);
         }
         finally { ImGui.PopID(); }
     }
@@ -560,7 +559,7 @@ public sealed partial class Plugin
         ImGui.SameLine(0, 8f * UiScale);
         ColorLine(endpoint.Running ? UiTheme.Accent : UiTheme.Warning, endpoint.LocalUrl);
         ImGui.SameLine(0, 10f * UiScale);
-        if (ImGui.SmallButton("复制地址"))
+        if (SmallSecondaryButton("复制地址"))
         {
             ImGui.SetClipboardText(endpoint.LocalUrl);
             ShowMessage("已复制 WSServer 地址");

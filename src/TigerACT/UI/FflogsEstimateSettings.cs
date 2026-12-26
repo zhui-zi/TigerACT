@@ -69,7 +69,7 @@ public sealed partial class Plugin
             }
         }
 
-        ImGui.SameLine();
+        ImGui.SameLine(0, 8f * UiScale);
         if (busy) DrawBadge("正在刷新…", UiTheme.Accent);
         else if (edited) DrawBadge("尚未保存", UiTheme.Warning);
         else if (status.FailureKind is not null) DrawBadge("刷新失败", UiTheme.Warning);
