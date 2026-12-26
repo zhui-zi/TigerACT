@@ -409,7 +409,7 @@ public sealed partial class Plugin
                 ImGui.AlignTextToFramePadding();
                 ColorLine(UiTheme.TextSecondary, cancel.IsCancellationRequested ? "正在取消…" : progress);
                 ImGui.SameLine(0, 10f * UiScale);
-                if (!cancel.IsCancellationRequested && ImGui.SmallButton("取消请求"))
+                if (!cancel.IsCancellationRequested && SmallSecondaryButton("取消请求"))
                 {
                     try { _ = cancel.CancelAsync(); }
                     catch (ObjectDisposedException) { }
@@ -435,7 +435,7 @@ public sealed partial class Plugin
                 ImGui.SameLine(0, 10f * UiScale);
                 if (PrimaryButton("查看报告")) OpenLocation(result.Url);
                 ImGui.SameLine(0, 6f * UiScale);
-                if (ImGui.Button("复制链接"))
+                if (SecondaryButton("复制链接"))
                 {
                     ImGui.SetClipboardText(result.Url);
                     ShowMessage("报告链接已复制");

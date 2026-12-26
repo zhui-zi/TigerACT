@@ -14,8 +14,17 @@ public sealed partial class Plugin
         public readonly uint Text = UiTheme.Col(UiTheme.TextPrimary);
         public readonly uint Dim = UiTheme.Col(UiTheme.TextSecondary);
         public readonly uint Accent = UiTheme.Col(UiTheme.Accent);
-        public readonly uint LocalText = UiTheme.Col(Vector4.Lerp(UiTheme.Accent, UiTheme.TextPrimary, 0.7f));
-        public readonly uint Divider = UiTheme.Col(UiTheme.Divider);
+        public readonly uint Error = UiTheme.Col(UiTheme.Error);
+        public readonly uint LocalText = UiTheme.Col(Vector4.Lerp(UiTheme.Accent, UiTheme.TextPrimary, 0.65f));
+        public readonly uint Divider = UiTheme.Col(UiTheme.SoftDivider);
+        public readonly uint Hairline = UiTheme.Col(UiTheme.WithAlpha(
+            UiTheme.IsLightTheme ? UiTheme.Border : Vector4.One,
+            UiTheme.IsLightTheme ? 0.24f : 0.09f));
+        public readonly uint OuterBorder = UiTheme.Col(UiTheme.WithAlpha(
+            UiTheme.IsLightTheme ? UiTheme.Border : Vector4.Lerp(UiTheme.Border, UiTheme.TextPrimary, 0.28f),
+            MathF.Max(0.32f, opacity * 0.56f)));
+        public readonly uint HoverPill = UiTheme.Col(UiTheme.WithAlpha(
+            UiTheme.TextPrimary, UiTheme.IsLightTheme ? 0.09f : 0.11f));
         public readonly uint Bar = Background(ImGuiCol.TitleBg, opacity);
         public readonly uint Headings = Background(ImGuiCol.TableHeaderBg, opacity);
         public readonly uint Row = Background(ImGuiCol.TableRowBg, opacity);
@@ -131,6 +140,8 @@ public sealed partial class Plugin
             var origin = ImGui.GetWindowPos();
             meterColors = new MeterColors(meter.BackgroundOpacity);
             canvas.AddRectFilled(origin, origin + new Vector2(width, bar), meterColors.Bar, rounding, ImDrawFlags.RoundCornersTop);
+            canvas.AddLine(new Vector2(origin.X, origin.Y + bar - 0.5f),
+                new Vector2(origin.X + width, origin.Y + bar - 0.5f), meterColors.Hairline, 1f);
             DrawMeterHeader(canvas, encounter, meter, origin, width, bar, expand);
             meterPosition = ImGui.GetWindowPos();
 
@@ -169,6 +180,8 @@ public sealed partial class Plugin
                     {
                         var top = origin + new Vector2(0, bar);
                         canvas.AddRectFilled(top, body + new Vector2(width, 0), meterColors.Headings);
+                        canvas.AddLine(new Vector2(top.X, body.Y - 0.5f),
+                            new Vector2(top.X + width, body.Y - 0.5f), meterColors.Hairline, 1f);
                         var y = top.Y + (headings - size) * 0.5f;
                         canvas.AddText(new Vector2(top.X + 0.55f * size, y), meterColors.Dim, "名字");
                         meterGeometry.DrawValues(canvas, top.X, y, frame, -1, meterColors);
@@ -213,12 +226,17 @@ public sealed partial class Plugin
                     var footerOrigin = new Vector2(origin.X, footerTop);
                     canvas.AddRectFilled(footerOrigin, origin + new Vector2(width, height), meterColors.Bar,
                         rounding, ImDrawFlags.RoundCornersBottom);
+                    canvas.AddLine(new Vector2(origin.X, footerTop + 0.5f),
+                        new Vector2(origin.X + width, footerTop + 0.5f), meterColors.Hairline, 1f);
                     DrawMeterFooter(canvas, meter, frame, footerOrigin, width, footer, grip, !animating);
                 }
                 finally { canvas.PopClipRect(); }
                 if (!meter.IsLocked && !animating)
                     DrawMeterResize(canvas, meter, origin, new Vector2(width, height), grip, minimumHeight);
             }
+
+            canvas.AddRect(origin, origin + new Vector2(width, height), meterColors.OuterBorder,
+                rounding, ImDrawFlags.None, 1f);
         }
         finally
         {
@@ -325,13 +343,19 @@ public sealed partial class Plugin
         var center = origin + new Vector2(height / 2, height / 2);
         var y = center.Y - size * 0.5f;
         var thick = Math.Max(1.4f, size * 0.10f);
+        var hoverInset = MathF.Max(2.5f, height * 0.12f);
+        var hoverRound = MathF.Round(size * 0.24f);
+
+        ImGui.InvisibleButton("##history", new Vector2(height));
+        if (ImGui.IsItemHovered())
+            canvas.AddRectFilled(origin + new Vector2(hoverInset), origin + new Vector2(height - hoverInset),
+                meterColors.HoverPill, hoverRound);
         canvas.PathArcTo(center, size * 0.45f, -2.86f, 2.48f, 26);
         canvas.PathStroke(meterColors.Accent, ImDrawFlags.None, thick);
         canvas.AddTriangleFilled(center + new Vector2(-0.7f, -0.26f) * size,
             center + new Vector2(-0.25f, -0.26f) * size, center + new Vector2(-0.47f, -0.01f) * size, meterColors.Accent);
         canvas.AddLine(center, center - new Vector2(0, size * 0.27f), meterColors.Accent, thick);
         canvas.AddLine(center, center + new Vector2(0.18f, 0.12f) * size, meterColors.Accent, thick);
-        ImGui.InvisibleButton("##history", new Vector2(height));
         if (ImGui.IsItemClicked())
         {
             detail = null;
@@ -355,8 +379,18 @@ public sealed partial class Plugin
             encounter?.IsTransitioning == true ? "转场" : null;
         if (state != null)
         {
-            canvas.AddText(new Vector2(cursor, y), meterColors.Dim, state);
-            cursor += size * 2.45f;
+            var tagSize = ImGui.CalcTextSize(state);
+            var tagPadX = size * 0.28f;
+            var tagH = size * 1.12f;
+            var tagW = tagSize.X + tagPadX * 2;
+            var tagMin = new Vector2(cursor, center.Y - tagH * 0.5f);
+            canvas.AddRectFilled(tagMin, tagMin + new Vector2(tagW, tagH),
+                UiTheme.Col(UiTheme.WithAlpha(UiTheme.Accent, 0.16f)), tagH * 0.5f);
+            canvas.AddRect(tagMin, tagMin + new Vector2(tagW, tagH),
+                UiTheme.Col(UiTheme.WithAlpha(UiTheme.Accent, 0.36f)), tagH * 0.5f, ImDrawFlags.None, 1f);
+            canvas.AddText(new Vector2(tagMin.X + tagPadX, tagMin.Y + (tagH - tagSize.Y) * 0.5f),
+                meterColors.Accent, state);
+            cursor += tagW + size * 0.45f;
         }
         MeterClip(canvas, new(cursor, y), origin.X + width - height * 3, label, meterColors.Text);
 
@@ -367,9 +401,14 @@ public sealed partial class Plugin
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) OpenPage(Page.Meter);
 
         center.X = origin.X + width - 2.5f * height;
-        ImGui.SetCursorScreenPos(new Vector2(origin.X + width - 3f * height, origin.Y));
+        var blurMin = new Vector2(origin.X + width - 3f * height, origin.Y);
+        ImGui.SetCursorScreenPos(blurMin);
         ImGui.InvisibleButton("##blur", new Vector2(height));
-        var ink = meter.BlurNames || ImGui.IsItemHovered() ? meterColors.Accent : meterColors.Dim;
+        var blurHovered = ImGui.IsItemHovered();
+        if (blurHovered)
+            canvas.AddRectFilled(blurMin + new Vector2(hoverInset), blurMin + new Vector2(height - hoverInset),
+                meterColors.HoverPill, hoverRound);
+        var ink = meter.BlurNames || blurHovered ? meterColors.Accent : meterColors.Dim;
         DrawPrivacyIcon(canvas, center, size, thick, ink, meter.BlurNames, meterColors.Bar);
         if (ImGui.IsItemClicked())
         {
@@ -379,9 +418,14 @@ public sealed partial class Plugin
         Hint(meter.BlurNames ? "恢复原有姓名显示" : "用随机 NPC 名替换角色名");
 
         center.X = origin.X + width - 1.5f * height;
-        ImGui.SetCursorScreenPos(new Vector2(origin.X + width - 2f * height, origin.Y));
+        var foldMin = new Vector2(origin.X + width - 2f * height, origin.Y);
+        ImGui.SetCursorScreenPos(foldMin);
         ImGui.InvisibleButton("##fold", new Vector2(height));
-        ink = ImGui.IsItemHovered() ? meterColors.Accent : meterColors.Dim;
+        var foldHovered = ImGui.IsItemHovered();
+        if (foldHovered)
+            canvas.AddRectFilled(foldMin + new Vector2(hoverInset), foldMin + new Vector2(height - hoverInset),
+                meterColors.HoverPill, hoverRound);
+        ink = foldHovered ? meterColors.Accent : meterColors.Dim;
         var angle = (1f - expand) * MathF.PI;
         var cos = MathF.Cos(angle);
         var sin = MathF.Sin(angle);
@@ -395,9 +439,14 @@ public sealed partial class Plugin
         Hint(meterCollapsed ? "展开全部成员" : "收起（仅显示自己）");
 
         center.X = origin.X + width - 0.5f * height;
-        ImGui.SetCursorScreenPos(new Vector2(origin.X + width - height, origin.Y));
+        var optMin = new Vector2(origin.X + width - height, origin.Y);
+        ImGui.SetCursorScreenPos(optMin);
         ImGui.InvisibleButton("##options", new Vector2(height));
-        ink = ImGui.IsItemHovered() ? meterColors.Accent : meterColors.Dim;
+        var optHovered = ImGui.IsItemHovered();
+        if (optHovered)
+            canvas.AddRectFilled(optMin + new Vector2(hoverInset), optMin + new Vector2(height - hoverInset),
+                meterColors.HoverPill, hoverRound);
+        ink = optHovered ? meterColors.Accent : meterColors.Dim;
         for (var i = -1; i <= 1; i++)
             canvas.AddCircleFilled(center + new Vector2(0, i * size * 0.34f), size * 0.095f, ink);
         if (ImGui.IsItemClicked()) OpenPage(Page.Meter);
@@ -468,26 +517,64 @@ public sealed partial class Plugin
         var shade = hovered ? meterColors.Hovered : slotIndex % 2 == 0 ? meterColors.Row : meterColors.Alternate;
         canvas.AddRectFilled(start, end, shade, rounding, ImDrawFlags.RoundCornersBottom);
 
-        void DrawFill(float fillWidth, uint color)
+        void DrawFill(float fillWidth, uint leftColor, uint rightColor)
         {
             var limit = new Vector2(start.X + fillWidth, end.Y);
             if (rounding == 0f)
             {
-                canvas.AddRectFilled(start, limit, color);
+                canvas.AddRectFilledMultiColor(start, limit, leftColor, rightColor, rightColor, leftColor);
                 return;
             }
 
             // Clip the folded row's rounded outline to keep narrow fills inside the corners.
             canvas.PushClipRect(start, limit, true);
-            canvas.AddRectFilled(start, end, color, rounding, ImDrawFlags.RoundCornersBottom);
+            canvas.AddRectFilled(start, end, leftColor, rounding, ImDrawFlags.RoundCornersBottom);
             canvas.PopClipRect();
         }
 
         var fraction = meterBars[lineIndex];
         if (fraction > 0)
-            DrawFill((end.X - start.X) * fraction, ImGui.GetColorU32(MeterColor(tone, alpha * (player.Local ? 0.72f : 0.54f))));
+        {
+            var barWidth = (end.X - start.X) * fraction;
+            var baseAlpha = alpha * (player.Local ? 0.68f : 0.52f);
+            var tailAlpha = alpha * (player.Local ? 0.42f : 0.30f);
+            DrawFill(barWidth,
+                ImGui.GetColorU32(MeterColor(tone, baseAlpha)),
+                ImGui.GetColorU32(MeterColor(tone, tailAlpha)));
+            var accentLineH = MathF.Max(1.5f, size * 0.095f);
+            var edgeCol = ImGui.GetColorU32(MeterColor(tone, MathF.Min(1f, alpha * (player.Local ? 0.96f : 0.82f))));
+            if (rounding == 0f)
+            {
+                canvas.AddRectFilled(
+                    new Vector2(start.X, end.Y - accentLineH),
+                    new Vector2(start.X + barWidth, end.Y),
+                    edgeCol);
+            }
+        }
         if (player.Local)
-            DrawFill(MathF.Max(2f, size * 0.15f), meterColors.Accent);
+        {
+            var stripW = MathF.Max(2.5f, size * 0.16f);
+            if (rounding == 0f)
+                canvas.AddRectFilled(start, new Vector2(start.X + stripW, end.Y), meterColors.Accent);
+            else
+            {
+                canvas.PushClipRect(start, new Vector2(start.X + stripW, end.Y), true);
+                canvas.AddRectFilled(start, end, meterColors.Accent, rounding, ImDrawFlags.RoundCornersBottom);
+                canvas.PopClipRect();
+            }
+        }
+
+        if (horizontal)
+        {
+            if (slotIndex % tiles != 0)
+                canvas.AddLine(start, new Vector2(start.X, end.Y), meterColors.Hairline, 1f);
+            if (slotIndex >= tiles)
+                canvas.AddLine(start, new Vector2(end.X, start.Y), meterColors.Hairline, 1f);
+        }
+        else if (rounding == 0f && slotIndex > 0)
+        {
+            canvas.AddLine(start, new Vector2(end.X, start.Y), meterColors.Hairline, 1f);
+        }
 
         var y = start.Y + (horizontal ? size * 0.22f : (rowHeight - size) * 0.5f);
         var x = start.X + size * 0.40f;
@@ -590,8 +677,23 @@ public sealed partial class Plugin
                     SaveConfiguration();
                 }
             }
+            if (hovered && !active)
+            {
+                canvas.AddRectFilled(tab + new Vector2(2f, 2f), tab + new Vector2(tabWidth - 2f, height - 2f),
+                    meterColors.HoverPill, MathF.Round(size * 0.2f));
+            }
             var x = tab.X + (tabWidth - ImGui.CalcTextSize(label).X) * 0.5f;
             canvas.AddText(new Vector2(x, y), active || hovered ? meterColors.Accent : meterColors.Dim, label);
+            if (active)
+            {
+                var indW = MathF.Min(tabWidth - 8f, ImGui.CalcTextSize(label).X + 6f);
+                var indH = MathF.Max(2f, size * 0.12f);
+                var indX = tab.X + (tabWidth - indW) * 0.5f;
+                canvas.AddRectFilled(
+                    new Vector2(indX, origin.Y + height - indH - 1f),
+                    new Vector2(indX + indW, origin.Y + height - 1f),
+                    meterColors.Accent, indH * 0.5f);
+            }
             right = tab.X + tabWidth;
             canvas.AddLine(new Vector2(right, y), new Vector2(right, y + size), meterColors.Divider);
         }

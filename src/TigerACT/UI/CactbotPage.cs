@@ -64,20 +64,23 @@ public sealed partial class Plugin
             ImGui.AlignTextToFramePadding();
             DrawExtensionVersion("cactbot", bundledCactbot.BundledVersion);
             ImGui.TableNextColumn();
-            ImGui.AlignTextToFramePadding();
-            if (GetExtensionStatus("cactbot") is { } status) DrawOperationStatus(status);
-            else if (!configuration.EnableCactbot) ColorLine(Palette.Muted, "未启用");
+            if (GetExtensionStatus("cactbot") is { } status)
+            {
+                ImGui.AlignTextToFramePadding();
+                DrawOperationStatus(status);
+            }
+            else if (!configuration.EnableCactbot) DrawStatusDotText(Palette.Muted, "未启用");
             else if (actRuntime.RaidbossHost is { Status: OffscreenOverlayStatus.Error } host)
             {
-                ColorLine(Palette.Error, "异常");
+                DrawStatusDotText(Palette.Error, "异常", glow: true);
                 Hint(host.StatusDetail);
             }
-            else if (actRuntime.RaidbossOpen) ColorLine(Palette.Accent, configuration.CactbotVoiceOnly ? "仅语音" : "运行中");
-            else ColorLine(Palette.Warning, actRuntime.IsParserRunning ? "未就绪" : "已暂停");
+            else if (actRuntime.RaidbossOpen) DrawStatusDotText(Palette.Accent, configuration.CactbotVoiceOnly ? "仅语音" : "运行中", glow: true);
+            else DrawStatusDotText(Palette.Warning, actRuntime.IsParserRunning ? "未就绪" : "已暂停");
             ImGui.TableNextColumn();
             DrawCactbotToggle(true);
             ImGui.SameLine(0, 4f * UiScale);
-            if (ImGui.Button("配置")) OpenPage(Page.Cactbot);
+            if (SecondaryButton("配置")) OpenPage(Page.Cactbot);
         }
         finally { ImGui.PopID(); }
     }
@@ -114,7 +117,7 @@ public sealed partial class Plugin
                 ImGui.SameLine(0, 8f * UiScale);
                 DrawCactbotRules();
                 ImGui.SameLine(0, 6f * UiScale);
-                if (ImGui.Button("自定义规则目录"))
+                if (SecondaryButton("自定义规则目录"))
                 {
                     try
                     {
@@ -125,7 +128,7 @@ public sealed partial class Plugin
                     catch (Exception ex) { ReportFailure(ex, "打开规则目录"); }
                 }
                 ImGui.SameLine(0, 6f * UiScale);
-                if (ImGui.Button("语音设置")) OpenPage(Page.Speech);
+                if (SecondaryButton("语音设置")) OpenPage(Page.Speech);
             }
         }
 
@@ -224,7 +227,7 @@ public sealed partial class Plugin
             ImGui.SameLine(0, 8f * UiScale);
             DrawBadge(editing ? "调整中" : "已锁定", editing ? UiTheme.Accent : UiTheme.TextMuted);
             ImGui.SameLine(0, 12f * UiScale);
-            var toggleClicked = editing ? PrimaryButton("完成并锁定") : ImGui.Button("预览与调整");
+            var toggleClicked = editing ? PrimaryButton("完成并锁定") : SecondaryButton("预览与调整");
             if (toggleClicked)
             {
                 settings.SetEditing(!editing);
@@ -232,7 +235,7 @@ public sealed partial class Plugin
                 SaveConfiguration();
             }
             ImGui.SameLine(0, 6f * UiScale);
-            if (ImGui.Button("重置位置"))
+            if (SecondaryButton("重置位置"))
             {
                 settings.Left = settings.Top = settings.Width = settings.Height = null;
                 settings.SetEditing(true);
@@ -267,14 +270,14 @@ public sealed partial class Plugin
     private void DrawCactbotModules()
     {
         if (!ImGui.BeginTable("##cactbot-modules", 3,
-                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings)) return;
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX)) return;
         try
         {
             ImGui.TableSetupColumn("悬浮窗", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, Em * 4.2f);
+            ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, Em * 5.0f);
             ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed,
                 ImGui.CalcTextSize("关闭调整").X + ImGui.GetStyle().FramePadding.X * 4 + ImGui.GetStyle().ItemSpacing.X + 4f * UiScale);
-            ImGui.TableHeadersRow();
+            DrawTableHeaders();
             foreach (var template in actRuntime.OverlayTemplates)
             {
                 if (!template.IsCactbot || ModuleTitle(template.Name) is not { } title) continue;
@@ -289,8 +292,7 @@ public sealed partial class Plugin
                     ImGui.AlignTextToFramePadding();
                     ImGui.TextUnformatted(title);
                     ImGui.TableNextColumn();
-                    ImGui.AlignTextToFramePadding();
-                    ColorLine(open ? Palette.Accent : Palette.Muted, open ? "已打开" : "未打开");
+                    DrawStatusDotText(open ? Palette.Accent : Palette.Muted, open ? "已打开" : "未打开", glow: open);
                     ImGui.TableNextColumn();
                     if (ActionButton(open ? "关闭" : "打开", !Busy && GetExtensionStatus("cactbot") is not { Error: null }))
                         SetCactbotModule(name, !open);

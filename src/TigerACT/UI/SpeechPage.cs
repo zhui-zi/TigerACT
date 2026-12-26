@@ -93,7 +93,7 @@ public sealed partial class Plugin
                 if (audio.TtsBackend == TtsBackendMode.EdgeTtsDalamud)
                 {
                     ImGui.Dummy(new Vector2(0, 2f * UiScale));
-                    if (ImGui.Button("打开 EdgeTTS.Dalamud 配置") && !AudioOutput.TryOpenEdgeTtsSettings())
+                    if (SecondaryButton("打开 EdgeTTS.Dalamud 配置") && !AudioOutput.TryOpenEdgeTtsSettings())
                         ShowMessage("EdgeTTS.Dalamud 未就绪。", true);
                 }
 
@@ -144,12 +144,13 @@ public sealed partial class Plugin
                 if (PrimaryButton("试听播报", !audio.MuteAllTts) && !AudioOutput.Speak("分散，注意脚下", "ui-test"))
                     ShowMessage("语音播报不可用，请检查设置。", true);
                 ImGui.SameLine(0, 6f * UiScale);
-                if (ImGui.Button("停止播放")) AudioOutput.StopAll();
+                if (SecondaryButton("停止播放")) AudioOutput.StopAll();
 
                 if (audioTelemetry is { } state)
                 {
                     ImGui.Dummy(new Vector2(0, 4f * UiScale));
-                    Note($"当前引擎：{state.EffectiveBackendName}   ·   输出设备：{state.SelectedDeviceName}   ·   待播队列：{state.PendingQueueCount}");
+                    DrawInsetInfoStrip("运行状态",
+                        $"{state.EffectiveBackendName}   ·   {state.SelectedDeviceName}   ·   待播队列 {state.PendingQueueCount}");
                     if (!string.IsNullOrEmpty(state.LastError)) Callout(state.LastError, UiTheme.Warning);
                 }
             }

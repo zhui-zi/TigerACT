@@ -24,7 +24,7 @@ public sealed partial class Plugin
                 ImGui.EndDisabled();
                 Hint("锁定位置后可开启鼠标穿透。");
                 ImGui.SameLine(0, 12f * UiScale);
-                if (ImGui.Button("重置位置")) resetMeter = true;
+                if (SecondaryButton("重置位置")) resetMeter = true;
                 if (meterService.IsViewingHistory)
                 {
                     ImGui.SameLine(0, 6f * UiScale);
@@ -143,7 +143,7 @@ public sealed partial class Plugin
                 ImGui.AlignTextToFramePadding();
                 ColorLine(UiTheme.TextMuted, "过场动画、切换区域、隐藏界面与集体动作自动隐藏由全局界面联动控制。");
                 ImGui.SameLine(0, 8f * UiScale);
-                if (ImGui.SmallButton("前往基础设置")) OpenPage(Page.Settings);
+                if (SmallSecondaryButton("前往基础设置")) OpenPage(Page.Settings);
             }
         }
     }

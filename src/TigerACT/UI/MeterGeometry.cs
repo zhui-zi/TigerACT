@@ -78,7 +78,9 @@ public sealed partial class Plugin
                 var value = row < 0 ? frame.Headings[j].Heading : frame.Lines[row].Values[j];
                 var x = left + edges[j] - textWidths[(row + 1) * frame.Headings.Length + j];
                 var color = row < 0 ? (j == frame.Primary ? colors.Accent : colors.Dim) : colors.Text;
-                if (j == frame.ScoreColumn && row >= 0 && frame.Lines[row].Score.Available)
+                if (row >= 0 && frame.Headings[j].Flag == MeterColumns.Deaths)
+                    color = value is ("·" or "0" or "—") ? colors.Dim : colors.Error;
+                else if (j == frame.ScoreColumn && row >= 0 && frame.Lines[row].Score.Available)
                     color = UiTheme.Col(frame.Lines[row].Score.Color);
                 canvas.AddText(new Vector2(x, y), color, value);
             }

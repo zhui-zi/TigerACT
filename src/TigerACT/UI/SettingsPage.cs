@@ -124,10 +124,8 @@ public sealed partial class Plugin
             if (logCard.Open)
             {
                 var logDir = ResolveActiveCombatLogDirectory();
-                ImGui.AlignTextToFramePadding();
-                ColorLine(UiTheme.TextSecondary, "日志目录");
-                ImGui.SameLine(0, 8f * UiScale);
-                Note(logDir, UiTheme.TextPrimary);
+                DrawInsetInfoStrip("日志目录", logDir);
+                ImGui.Dummy(new Vector2(0, 3f * UiScale));
 
                 if (ActionButton("选择目录", !busy))
                     files.OpenFolderDialog("选择战斗日志目录", (ok, folder) => { if (ok) ChangeLogDirectory(folder); });
@@ -135,7 +133,7 @@ public sealed partial class Plugin
                 if (ActionButton("使用默认目录", !busy && !string.IsNullOrEmpty(configuration.LogDirectory)))
                     ChangeLogDirectory(paths.CombatLogDirectory);
                 ImGui.SameLine(0, 6f * UiScale);
-                if (ImGui.Button("在资源管理器中打开")) OpenLocation(logDir);
+                if (SecondaryButton("在资源管理器中打开")) OpenLocation(logDir);
 
                 ImGui.Dummy(new Vector2(0, 3f * UiScale));
                 var limit = configuration.HistoryLimit;
@@ -216,6 +214,35 @@ public sealed partial class Plugin
             ImGui.EndTable();
         }
         Note("接入后，AI 客户端可能将查询结果发送给模型服务商。");
+    }
+
+    private static void DrawInsetInfoStrip(string label, string value)
+    {
+        var availX = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+        var padX = 9f * UiScale;
+        var padY = 5f * UiScale;
+        var labelSize = ImGui.CalcTextSize(label);
+        var gap = 10f * UiScale;
+        var valueWrap = MathF.Max(40f, availX - padX * 2 - labelSize.X - gap);
+        var valueSize = ImGui.CalcTextSize(value, false, valueWrap);
+        var boxH = MathF.Max(labelSize.Y, valueSize.Y) + padY * 2;
+        var pos = ImGui.GetCursorScreenPos();
+        var draw = ImGui.GetWindowDrawList();
+        var rounding = UiTheme.ControlRounding(UiScale);
+
+        draw.AddRectFilled(pos, pos + new Vector2(availX, boxH),
+            UiTheme.Col(UiTheme.CardSurface(inset: true)), rounding);
+        draw.AddRect(pos, pos + new Vector2(availX, boxH),
+            UiTheme.Col(UiTheme.CardBorder(inset: true)), rounding, ImDrawFlags.None, 1f);
+
+        ImGui.SetCursorScreenPos(pos + new Vector2(padX, padY));
+        ColorLine(UiTheme.TextMuted, label);
+        ImGui.SetCursorScreenPos(pos + new Vector2(padX + labelSize.X + gap, padY));
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + valueWrap);
+        ColorLine(UiTheme.TextPrimary, value);
+        ImGui.PopTextWrapPos();
+        ImGui.SetCursorScreenPos(new Vector2(pos.X, pos.Y + boxH + 2f * UiScale));
+        ImGui.Dummy(Vector2.Zero);
     }
 
     private void ChangeLogDirectory(string folder)

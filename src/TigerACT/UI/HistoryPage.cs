@@ -50,6 +50,21 @@ public sealed partial class Plugin
     private IReadOnlyList<DutyProgress> progression = [];
     private int replaySeek = -1;
     private EncounterExportPreset exportPreset;
+    private readonly HashSet<Guid> expandedHistoryGroups = [];
+    private readonly HashSet<Guid> seenHistoryGroups = [];
+
+    private string ResolveEncounterTitle(Encounter encounter, string localizedZone, string? rawParentZone = null)
+    {
+        var enemy = encounter.EnemyName?.Trim();
+        if (string.IsNullOrWhiteSpace(enemy)) return localizedZone;
+        if (!string.IsNullOrWhiteSpace(encounter.ZoneName) &&
+            enemy.Equals(encounter.ZoneName.Trim(), StringComparison.OrdinalIgnoreCase))
+            return localizedZone;
+        if (!string.IsNullOrWhiteSpace(rawParentZone) &&
+            enemy.Equals(rawParentZone.Trim(), StringComparison.OrdinalIgnoreCase))
+            return localizedZone;
+        return enemy;
+    }
 
     private void ReturnToLive()
     {
@@ -121,22 +136,18 @@ public sealed partial class Plugin
                 DrawBadge("战斗中", UiTheme.Success);
                 ImGui.SameLine(0, 8f * UiScale);
                 ImGui.AlignTextToFramePadding();
-                var activeName = string.IsNullOrWhiteSpace(active.EnemyName)
-                    ? zoneNameLocalizer.Localize(active.TerritoryId, active.ZoneName) : active.EnemyName;
+                var activeZone = zoneNameLocalizer.Localize(active.TerritoryId, active.ZoneName);
+                var activeName = ResolveEncounterTitle(active, activeZone);
                 ImGui.TextUnformatted($"{activeName}   ·   {TimeLabel(active.Duration)}   ·   总伤害 {active.TotalDamage:N0}");
                 ImGui.SameLine(0, 10f * UiScale);
-                if (ImGui.SmallButton("查看明细")) ShowDetail(active);
+                if (SmallSecondaryButton("查看明细")) ShowDetail(active);
             }
         }
 
-        // Filter bar
+        // Filter bar (segmented pills)
         var list = EncounterHistoryRules.BuildRows(snapshot.Recent, configuration.HistoryFilter);
         var totalFights = list.Sum(r => r.Entry.SegmentRecords.Count == 0 ? 1 : r.Entry.SegmentRecords.Count);
-        DrawFilterPill("全部", HistoryFilter.All);
-        ImGui.SameLine(0, 4f * UiScale);
-        DrawFilterPill("副本", HistoryFilter.Duty);
-        ImGui.SameLine(0, 4f * UiScale);
-        DrawFilterPill("野外", HistoryFilter.OpenWorld);
+        DrawFilterSegmentBar();
         ImGui.SameLine(0, 12f * UiScale);
         ImGui.AlignTextToFramePadding();
         ColorLine(UiTheme.TextMuted, $"共 {totalFights} 场战斗");
@@ -157,7 +168,7 @@ public sealed partial class Plugin
         var wide = width >= 32 * Em;
         var showScore = configuration.Fflogs.Enabled && width >= 38 * Em;
         if (!ImGui.BeginTable("##encounters", showScore ? 6 : wide ? 5 : 4,
-                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings)) return;
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX)) return;
         try
         {
             var actionWidth = ImGui.CalcTextSize("悬浮窗上传").X + ImGui.GetStyle().FramePadding.X * 4
@@ -168,61 +179,296 @@ public sealed partial class Plugin
             if (wide) ImGui.TableSetupColumn("总伤害", ImGuiTableColumnFlags.WidthFixed, 6.6f * Em);
             if (showScore) ImGui.TableSetupColumn("我的估算", ImGuiTableColumnFlags.WidthFixed, 4.8f * Em);
             ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, actionWidth);
-            ImGui.TableHeadersRow();
-            var first = true;
+            DrawTableHeaders();
+            var firstGroup = true;
             foreach (var item in list)
             {
                 var entry = item.Entry;
                 var zone = zoneNameLocalizer.Localize(entry.TerritoryId, entry.ZoneName);
-                if (entry.SegmentRecords.Count == 0) DrawPull(entry, zone, wide, showScore);
-                else
+
+                // Flat row for standalone fights and single-pull duties (avoid wrapping 1 fight in a folder).
+                if (entry.SegmentRecords.Count == 0)
                 {
-                    ImGui.PushID(entry.Id.ToString());
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    ColorLine(UiTheme.TextMuted, $"{entry.StartTime.LocalDateTime:MM-dd HH:mm}");
-                    ImGui.TableNextColumn();
-                    var expand = ImGui.TreeNodeEx($"{zone}  ·  {entry.SegmentRecords.Count} 场###run",
-                        ImGuiTreeNodeFlags.NoTreePushOnOpen | (first ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None));
-                    Hint($"{zone} · {entry.SegmentRecords.Count} 场");
-                    if (expand)
-                    {
-                        foreach (var summary in item.Summaries) DrawPull(summary, zone, wide, showScore, summary: true);
-                        foreach (var fight in entry.SegmentRecords.Reverse()) DrawPull(fight, zone, wide, showScore);
-                    }
-                    ImGui.PopID();
+                    DrawPull(entry, zone, wide, showScore, rawParentZone: entry.ZoneName);
+                    continue;
                 }
-                first = false;
+                if (entry.SegmentRecords.Count == 1 && item.Summaries.Count == 0)
+                {
+                    var single = entry.SegmentRecords[0];
+                    var singleZone = zoneNameLocalizer.Localize(
+                        single.TerritoryId ?? entry.TerritoryId,
+                        string.IsNullOrWhiteSpace(single.ZoneName) ? entry.ZoneName : single.ZoneName);
+                    DrawPull(single, singleZone, wide, showScore, rawParentZone: entry.ZoneName);
+                    continue;
+                }
+
+                // Multi-fight group: collapsible header with aggregated stats + indented child tree rows.
+                ImGui.PushID(entry.Id.ToString());
+                if (seenHistoryGroups.Add(entry.Id) && firstGroup)
+                    expandedHistoryGroups.Add(entry.Id);
+                firstGroup = false;
+
+                var expanded = expandedHistoryGroups.Contains(entry.Id);
+                var count = entry.SegmentRecords.Count;
+                var groupDuration = TimeSpan.Zero;
+                long groupDamage = 0;
+                foreach (var seg in entry.SegmentRecords)
+                {
+                    groupDuration += seg.Duration;
+                    groupDamage += seg.TotalDamage;
+                }
+
+                ImGui.TableNextRow();
+                var headerBg = UiTheme.WithAlpha(
+                    UiTheme.IsLightTheme ? UiTheme.Accent : UiTheme.TextPrimary,
+                    UiTheme.IsLightTheme ? 0.055f : 0.045f);
+                ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, UiTheme.Col(headerBg));
+
+                ImGui.TableNextColumn();
+                ColorLine(UiTheme.TextMuted, $"{entry.StartTime.LocalDateTime:MM-dd HH:mm}");
+
+                ImGui.TableNextColumn();
+                if (DrawHistoryGroupHeader(zone, count, expanded))
+                {
+                    if (expanded) expandedHistoryGroups.Remove(entry.Id);
+                    else expandedHistoryGroups.Add(entry.Id);
+                    expanded = !expanded;
+                }
+                Hint($"{zone} · 共 {count} 场战斗\n点击{(expanded ? "收起" : "展开")}各场明细");
+
+                ImGui.TableNextColumn();
+                ColorLine(UiTheme.TextMuted, TimeLabel(groupDuration));
+                if (wide)
+                {
+                    ImGui.TableNextColumn();
+                    ColorLine(UiTheme.TextMuted, $"{groupDamage:N0}");
+                }
+                if (showScore && ImGui.TableNextColumn())
+                {
+                    ColorLine(UiTheme.TextMuted, "—");
+                }
+                ImGui.TableNextColumn();
+                var toggleLabel = expanded ? "收起" : "展开";
+                if (SmallSecondaryButton(toggleLabel + "##group-toggle"))
+                {
+                    if (expanded) expandedHistoryGroups.Remove(entry.Id);
+                    else expandedHistoryGroups.Add(entry.Id);
+                    expanded = !expanded;
+                }
+
+                if (expanded)
+                {
+                    var totalChildren = item.Summaries.Count + count;
+                    var childIndex = 0;
+                    foreach (var summary in item.Summaries)
+                    {
+                        childIndex++;
+                        DrawPull(summary, zone, wide, showScore, summary: true,
+                            nested: true, isLastChild: childIndex == totalChildren,
+                            parentDate: entry.StartTime.LocalDateTime.Date, rawParentZone: entry.ZoneName);
+                    }
+                    for (var i = count - 1; i >= 0; i--)
+                    {
+                        childIndex++;
+                        var fight = entry.SegmentRecords[i];
+                        var fightZone = zoneNameLocalizer.Localize(
+                            fight.TerritoryId ?? entry.TerritoryId,
+                            string.IsNullOrWhiteSpace(fight.ZoneName) ? entry.ZoneName : fight.ZoneName);
+                        DrawPull(fight, fightZone, wide, showScore,
+                            nested: true, isLastChild: childIndex == totalChildren,
+                            pullNumber: i + 1,
+                            parentDate: entry.StartTime.LocalDateTime.Date, rawParentZone: entry.ZoneName);
+                    }
+                }
+                ImGui.PopID();
             }
         }
         finally { ImGui.EndTable(); }
     }
 
-    private void DrawFilterPill(string label, HistoryFilter target)
+    private static readonly (HistoryFilter Filter, string Label)[] HistoryFilterItems =
+    [
+        (HistoryFilter.All, "全部"),
+        (HistoryFilter.Duty, "副本"),
+        (HistoryFilter.OpenWorld, "野外"),
+    ];
+
+    private void DrawFilterSegmentBar()
     {
-        var active = configuration.HistoryFilter == target;
-        var clicked = active ? PrimaryButton(label) : ImGui.Button(label);
-        if (clicked && !active)
+        var style = ImGui.GetStyle();
+        var draw = ImGui.GetWindowDrawList();
+        var frameH = ImGui.GetFrameHeight();
+        var padX = 11f * UiScale;
+        var gap = 2f * UiScale;
+        var inset = 2f * UiScale;
+        var totalW = inset * 2 + gap * (HistoryFilterItems.Length - 1);
+        Span<float> itemWidths = stackalloc float[HistoryFilterItems.Length];
+        for (var i = 0; i < HistoryFilterItems.Length; i++)
         {
-            configuration.HistoryFilter = target;
-            SaveConfiguration();
+            itemWidths[i] = ImGui.CalcTextSize(HistoryFilterItems[i].Label).X + padX * 2;
+            totalW += itemWidths[i];
         }
+
+        var origin = ImGui.GetCursorScreenPos();
+        var trackRounding = UiTheme.ControlRounding(UiScale);
+        draw.AddRectFilled(origin, origin + new Vector2(totalW, frameH),
+            UiTheme.Col(UiTheme.CardSurface(inset: true)), trackRounding);
+        draw.AddRect(origin, origin + new Vector2(totalW, frameH),
+            UiTheme.Col(UiTheme.CardBorder(inset: true)), trackRounding, ImDrawFlags.None, 1f);
+
+        var x = origin.X + inset;
+        var segH = frameH - inset * 2;
+        var segRounding = MathF.Max(2f, trackRounding - 1.5f);
+        var (primaryBase, primaryHover, _, _, primaryText) = UiTheme.PrimaryButtonColors();
+
+        for (var i = 0; i < HistoryFilterItems.Length; i++)
+        {
+            var (filter, label) = HistoryFilterItems[i];
+            var segW = itemWidths[i];
+            var min = new Vector2(x, origin.Y + inset);
+            var max = min + new Vector2(segW, segH);
+            ImGui.SetCursorScreenPos(min);
+            ImGui.PushID((int)filter);
+            var clicked = ImGui.InvisibleButton("##filter-seg", new Vector2(segW, segH));
+            ImGui.PopID();
+            var hovered = ImGui.IsItemHovered();
+            var active = configuration.HistoryFilter == filter;
+            if (active)
+            {
+                draw.AddRectFilled(min, max, UiTheme.Col(hovered ? primaryHover : primaryBase), segRounding);
+            }
+            else if (hovered)
+            {
+                draw.AddRectFilled(min, max, UiTheme.Col(UiTheme.WithAlpha(UiTheme.TextPrimary, 0.08f)), segRounding);
+            }
+            var textSize = ImGui.CalcTextSize(label);
+            var textCol = active ? primaryText : hovered ? UiTheme.TextPrimary : UiTheme.TextSecondary;
+            draw.AddText(new Vector2(min.X + (segW - textSize.X) * 0.5f, min.Y + (segH - textSize.Y) * 0.5f),
+                UiTheme.Col(textCol), label);
+
+            if (clicked && !active)
+            {
+                configuration.HistoryFilter = filter;
+                SaveConfiguration();
+            }
+            x += segW + gap;
+        }
+
+        ImGui.SetCursorScreenPos(origin);
+        ImGui.Dummy(new Vector2(totalW, frameH));
     }
 
-    private void DrawPull(Encounter e, string zone, bool wide, bool showScore, bool summary = false)
+    private static bool DrawHistoryGroupHeader(string zone, int count, bool expanded)
+    {
+        var pos = ImGui.GetCursorScreenPos();
+        var availX = MathF.Max(20f, ImGui.GetContentRegionAvail().X);
+        var lineH = ImGui.GetTextLineHeight();
+        var clicked = ImGui.InvisibleButton("##run-toggle", new Vector2(availX, lineH));
+        var hovered = ImGui.IsItemHovered();
+        var draw = ImGui.GetWindowDrawList();
+
+        if (hovered)
+        {
+            draw.AddRectFilled(
+                pos - new Vector2(3f * UiScale, 1f),
+                pos + new Vector2(availX, lineH + 1f),
+                UiTheme.Col(UiTheme.WithAlpha(UiTheme.TextPrimary, UiTheme.IsLightTheme ? 0.06f : 0.07f)),
+                3f * UiScale);
+        }
+
+        // Crisp left-aligned disclosure chevron
+        var chevCenter = new Vector2(pos.X + 5f * UiScale, pos.Y + lineH * 0.52f);
+        var chevSize = 3.4f * UiScale;
+        var chevCol = UiTheme.Col(hovered || expanded ? UiTheme.Accent : UiTheme.TextSecondary);
+        if (expanded)
+        {
+            draw.AddTriangleFilled(
+                chevCenter + new Vector2(-chevSize, -chevSize * 0.55f),
+                chevCenter + new Vector2(chevSize, -chevSize * 0.55f),
+                chevCenter + new Vector2(0f, chevSize * 0.75f),
+                chevCol);
+        }
+        else
+        {
+            draw.AddTriangleFilled(
+                chevCenter + new Vector2(-chevSize * 0.55f, -chevSize),
+                chevCenter + new Vector2(chevSize * 0.75f, 0f),
+                chevCenter + new Vector2(-chevSize * 0.55f, chevSize),
+                chevCol);
+        }
+
+        var textX = pos.X + 15f * UiScale;
+        var badgeText = $"{count} 场";
+        var badgeTextSize = ImGui.CalcTextSize(badgeText);
+        var badgePadX = 6f * UiScale;
+        var badgeW = badgeTextSize.X + badgePadX * 2;
+        var badgeH = lineH * 0.96f;
+        var zoneWidth = ImGui.CalcTextSize(zone).X;
+        var maxZoneW = MathF.Max(20f, availX - 15f * UiScale - badgeW - 10f * UiScale);
+        var clippedZoneW = MathF.Min(zoneWidth, maxZoneW);
+
+        draw.PushClipRect(new Vector2(textX, pos.Y - 1f), new Vector2(textX + clippedZoneW, pos.Y + lineH + 1f), true);
+        draw.AddText(new Vector2(textX, pos.Y), UiTheme.Col(UiTheme.TextPrimary), zone);
+        draw.PopClipRect();
+
+        var badgeMin = new Vector2(textX + clippedZoneW + 8f * UiScale, pos.Y + (lineH - badgeH) * 0.5f);
+        if (badgeMin.X + badgeW <= pos.X + availX + 2f)
+        {
+            var badgeCol = expanded ? UiTheme.Accent : UiTheme.TextSecondary;
+            draw.AddRectFilled(badgeMin, badgeMin + new Vector2(badgeW, badgeH),
+                UiTheme.Col(UiTheme.WithAlpha(badgeCol, UiTheme.IsLightTheme ? 0.11f : 0.14f)), badgeH * 0.5f);
+            draw.AddRect(badgeMin, badgeMin + new Vector2(badgeW, badgeH),
+                UiTheme.Col(UiTheme.WithAlpha(badgeCol, 0.34f)), badgeH * 0.5f, ImDrawFlags.None, 1f);
+            draw.AddText(
+                new Vector2(badgeMin.X + badgePadX, badgeMin.Y + (badgeH - badgeTextSize.Y) * 0.5f),
+                UiTheme.Col(badgeCol), badgeText);
+        }
+
+        return clicked;
+    }
+
+    private void DrawPull(Encounter e, string zone, bool wide, bool showScore, bool summary = false,
+        bool nested = false, bool isLastChild = false, int? pullNumber = null,
+        DateTime? parentDate = null, string? rawParentZone = null)
     {
         ImGui.PushID(e.Id.ToString());
         ImGui.TableNextRow();
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
-        ColorLine(UiTheme.TextMuted, $"{e.StartTime.LocalDateTime:MM-dd HH:mm}");
+        var localTime = e.StartTime.LocalDateTime;
+        var timeText = nested && parentDate.HasValue && localTime.Date == parentDate.Value
+            ? $"   {localTime:HH:mm:ss}"
+            : $"{localTime:MM-dd HH:mm}";
+        ColorLine(UiTheme.TextMuted, timeText);
+
         ImGui.TableNextColumn();
+        var cellPos = ImGui.GetCursorScreenPos();
+        var frameH = ImGui.GetFrameHeight();
+        var title = summary ? $"合计 · {e.SegmentRecords.Count} 场" : ResolveEncounterTitle(e, zone, rawParentZone);
+        if (nested)
+        {
+            var draw = ImGui.GetWindowDrawList();
+            var guideX = cellPos.X + 5f * UiScale;
+            var midY = cellPos.Y + frameH * 0.5f;
+            var guideCol = UiTheme.Col(UiTheme.SoftDivider);
+            var cellPadY = ImGui.GetStyle().CellPadding.Y;
+            draw.AddLine(new Vector2(guideX, cellPos.Y - cellPadY),
+                new Vector2(guideX, isLastChild ? midY : cellPos.Y + frameH + cellPadY), guideCol, 1f);
+            draw.AddLine(new Vector2(guideX, midY), new Vector2(guideX + 7f * UiScale, midY), guideCol, 1f);
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + 15f * UiScale);
+        }
+
+        var displayLabel = nested && pullNumber.HasValue
+            ? $"#{pullNumber.Value}  {title}"
+            : (!nested && !summary && !string.IsNullOrWhiteSpace(zone) &&
+               !title.Equals(zone, StringComparison.OrdinalIgnoreCase))
+                ? $"{title}  ·  {zone}"
+                : title;
+
         ImGui.AlignTextToFramePadding();
-        var name = string.IsNullOrWhiteSpace(e.EnemyName) ? zone : e.EnemyName;
-        if (summary) name = $"合计 · {e.SegmentRecords.Count} 场";
-        if (ImGui.Selectable($"{name}##pull", false, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFrameHeight())))
+        if (ImGui.Selectable($"{displayLabel}##pull", false, ImGuiSelectableFlags.None, new Vector2(0, frameH)))
             ShowDetail(e);
-        Hint($"{name} · {zone}\n总伤害 {e.TotalDamage:N0} · 点击查看战斗明细");
+        Hint($"{title} · {zone}\n总伤害 {e.TotalDamage:N0} · 点击查看战斗明细");
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
         ColorLine(UiTheme.TextSecondary, TimeLabel(e.Duration));
@@ -240,7 +486,7 @@ public sealed partial class Plugin
             if (score.Available && ImGui.IsItemHovered()) Hint(score.Description);
         }
         ImGui.TableNextColumn();
-        if (ImGui.SmallButton("悬浮窗"))
+        if (SmallSecondaryButton("悬浮窗"))
         {
             logReplayController.Stop();
             meterService.SelectHistoryEncounter(e.Id);
@@ -249,9 +495,17 @@ public sealed partial class Plugin
         }
         Hint("在悬浮窗中显示这场战斗并打开明细。");
         ImGui.SameLine(0, 4f * UiScale);
-        if (summary) ColorLine(Palette.Muted, "合计");
-        else if (e.IsImported) ColorLine(Palette.Muted, "导入");
-        else if (ImGui.SmallButton("上传")) SelectForUpload(e);
+        if (summary)
+        {
+            ImGui.AlignTextToFramePadding();
+            ColorLine(Palette.Muted, "合计");
+        }
+        else if (e.IsImported)
+        {
+            ImGui.AlignTextToFramePadding();
+            ColorLine(Palette.Muted, "导入");
+        }
+        else if (SmallSecondaryButton("上传")) SelectForUpload(e);
         ImGui.PopID();
     }
 
@@ -265,10 +519,15 @@ public sealed partial class Plugin
         {
             var select = visible != current || ImGui.IsWindowAppearing();
             var active = current;
+            var activeText = UiTheme.ContrastTextOn(UiTheme.WithAlpha(UiTheme.Accent, UiTheme.IsLightTheme ? 0.90f : 0.84f));
             for (var i = 0; i < names.Length; i++)
             {
-                if (!ImGui.BeginTabItem(names[i], current == i && select
-                        ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None)) continue;
+                var isSelected = current == i;
+                if (isSelected) ImGui.PushStyleColor(ImGuiCol.Text, activeText);
+                var opened = ImGui.BeginTabItem(names[i], isSelected && select
+                    ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None);
+                if (isSelected) ImGui.PopStyleColor();
+                if (!opened) continue;
                 if (!select) active = i;
                 ImGui.EndTabItem();
             }
@@ -315,13 +574,13 @@ public sealed partial class Plugin
                 }
 
                 ImGui.Dummy(new Vector2(0, 3f * UiScale));
-                if (ImGui.BeginTable("##pulls", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings))
+                if (ImGui.BeginTable("##pulls", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX))
                 {
                     ImGui.TableSetupColumn("开始时间", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00-00 00:00").X + 6f * UiScale);
                     ImGui.TableSetupColumn("时长", ImGuiTableColumnFlags.WidthFixed, 4.2f * Em);
                     ImGui.TableSetupColumn("阶段", ImGuiTableColumnFlags.WidthFixed, 3.2f * Em);
                     ImGui.TableSetupColumn("结果", ImGuiTableColumnFlags.WidthStretch);
-                    ImGui.TableHeadersRow();
+                    DrawTableHeaders();
                     foreach (var pull in duty.Pulls.Reverse())
                     {
                         ImGui.TableNextRow();
@@ -346,21 +605,34 @@ public sealed partial class Plugin
         var meter = configuration.Meter;
         var zone = zoneNameLocalizer.Localize(encounter.TerritoryId, encounter.ZoneName);
 
+        var selectedMember = list.Count > 0
+            ? (list.FirstOrDefault(c => c.Id == detailMember) ?? list.FirstOrDefault(c => c.IsLocalPlayer) ?? list[0])
+            : null;
+        var detailScore = selectedMember != null && configuration.Fflogs.Enabled
+            ? MeterScore.For(encounter, selectedMember)
+            : default;
+
         using (var headerCard = BeginCard("detail-header", subCard: true))
         {
             if (headerCard.Open)
             {
-                if (ImGui.Button("← 返回记录")) { detail = null; return; }
+                if (SecondaryButton("← 返回记录")) { detail = null; return; }
                 ImGui.SameLine(0, 10f * UiScale);
                 ImGui.AlignTextToFramePadding();
-                ColorLine(UiTheme.Accent, string.IsNullOrWhiteSpace(encounter.EnemyName) ? zone : encounter.EnemyName);
+                ColorLine(UiTheme.Accent, ResolveEncounterTitle(encounter, zone));
                 ImGui.SameLine(0, 8f * UiScale);
                 DrawBadge(TimeLabel(encounter.Duration), UiTheme.TextSecondary);
+                if (detailScore.Available)
+                {
+                    ImGui.SameLine(0, 6f * UiScale);
+                    DrawBadge($"FF Logs {detailScore.Text}", detailScore.Color);
+                    if (ImGui.IsItemHovered()) Hint(detailScore.Description);
+                }
                 ImGui.SameLine(0, 8f * UiScale);
                 ImGui.AlignTextToFramePadding();
                 ColorLine(UiTheme.TextMuted, $"{zone}  ·  {encounter.StartTime.LocalDateTime:yyyy-MM-dd HH:mm}");
 
-                if (list.Count == 0)
+                if (selectedMember == null)
                 {
                     ImGui.Spacing();
                     Note("这场战斗没有成员数据。");
@@ -371,17 +643,14 @@ public sealed partial class Plugin
                 ImGui.Separator();
                 ImGui.Dummy(new Vector2(0, 3f * UiScale));
 
-                var member = list.FirstOrDefault(c => c.Id == detailMember)
-                    ?? list.FirstOrDefault(c => c.IsLocalPlayer) ?? list[0];
-
                 var wideBar = ImGui.GetContentRegionAvail().X >= 36 * Em;
                 FieldLabel("成员", wideBar ? 11f : 14f, labelEm: 3.4f);
-                if (ImGui.BeginCombo("##成员", PlayerIdentityFormatter.Format(member, list, meter, text)))
+                if (ImGui.BeginCombo("##成员", PlayerIdentityFormatter.Format(selectedMember, list, meter, text)))
                 {
                     foreach (var entry in list)
                     {
                         var label = PlayerIdentityFormatter.Format(entry, list, meter, text);
-                        if (ImGui.Selectable(label + "##" + entry.Id, member.Id == entry.Id)) detailMember = entry.Id;
+                        if (ImGui.Selectable(label + "##" + entry.Id, selectedMember.Id == entry.Id)) detailMember = entry.Id;
                     }
                     ImGui.EndCombo();
                 }
@@ -412,19 +681,11 @@ public sealed partial class Plugin
                     ShowMessage("战绩已复制");
                 }
                 ImGui.SameLine(0, 6f * UiScale);
-                if (ImGui.Button("仅自己可见")) SendEncounterSummaryToChat(encounter, GameChatChannel.Echo, exportPreset);
+                if (SecondaryButton("仅自己可见")) SendEncounterSummaryToChat(encounter, GameChatChannel.Echo, exportPreset);
             }
         }
 
-        if (list.Count == 0) return;
-        var selectedMember = list.FirstOrDefault(c => c.Id == detailMember)
-            ?? list.FirstOrDefault(c => c.IsLocalPlayer) ?? list[0];
-
-        if (configuration.Fflogs.Enabled && MeterScore.For(encounter, selectedMember) is { Available: true } score)
-        {
-            DrawBadge($"FF Logs · DPS 估算 {score.Text}", score.Color);
-            if (ImGui.IsItemHovered()) Hint(score.Description);
-        }
+        if (selectedMember == null) return;
         DrawDetailKpis(selectedMember);
 
         // Skill breakdown card
@@ -444,14 +705,14 @@ public sealed partial class Plugin
                     var totalAmount = actions.Sum(a => a.TotalDamage + a.TotalHealing);
                     var showShare = ImGui.GetContentRegionAvail().X >= 28 * Em && totalAmount > 0;
                     if (ImGui.BeginTable("##skills", showShare ? 5 : 4,
-                            ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings))
+                            ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX))
                     {
                         ImGui.TableSetupColumn("技能", ImGuiTableColumnFlags.WidthStretch);
                         ImGui.TableSetupColumn("次数", ImGuiTableColumnFlags.WidthFixed, 3.8f * Em);
                         ImGui.TableSetupColumn("总量", ImGuiTableColumnFlags.WidthFixed, 6.8f * Em);
-                        if (showShare) ImGui.TableSetupColumn("占比", ImGuiTableColumnFlags.WidthFixed, 4.4f * Em);
+                        if (showShare) ImGui.TableSetupColumn("占比", ImGuiTableColumnFlags.WidthFixed, 5.4f * Em);
                         ImGui.TableSetupColumn("最高", ImGuiTableColumnFlags.WidthFixed, 5.8f * Em);
-                        ImGui.TableHeadersRow();
+                        DrawTableHeaders();
                         foreach (var a in actions)
                         {
                             var amount = a.TotalDamage + a.TotalHealing;
@@ -462,9 +723,12 @@ public sealed partial class Plugin
                             if (showShare)
                             {
                                 ImGui.TableNextColumn();
-                                ColorLine(UiTheme.Accent, $"{(double)amount / totalAmount:P1}");
+                                var share = Math.Clamp((float)((double)amount / totalAmount), 0f, 1f);
+                                DrawShareCell(share);
                             }
-                            ImGui.TableNextColumn(); ColorLine(UiTheme.TextSecondary, $"{a.MaxAmount:N0}");
+                            ImGui.TableNextColumn();
+                            if (a.MaxAmount > 0) ColorLine(UiTheme.TextSecondary, $"{a.MaxAmount:N0}");
+                            else ColorLine(UiTheme.TextMuted, "—");
                         }
                         ImGui.EndTable();
                     }
@@ -522,23 +786,25 @@ public sealed partial class Plugin
                 : "";
 
             ImGui.TableNextColumn();
-            DrawKpiBox("输出 · EncDPS", $"{member.EncDps:N0}", UiTheme.Accent,
+            DrawKpiBox("输出 · EncDPS", $"{member.EncDps:N0}", UiTheme.Accent, UiTheme.Accent,
                 dpsLine,
                 $"总伤害 {member.TotalDamage:N0}");
 
             ImGui.TableNextColumn();
-            DrawKpiBox("暴击与直击", critLine, UiTheme.TextPrimary,
+            DrawKpiBox("暴击与直击", critLine, UiTheme.TextPrimary, UiTheme.Warning,
                 dhLine,
                 highestLine);
 
             ImGui.TableNextColumn();
-            DrawKpiBox("有效治疗", $"{member.EffectiveHealing:N0}", UiTheme.Success,
+            var healColor = member.EffectiveHealing > 0 ? UiTheme.Success : UiTheme.TextMuted;
+            DrawKpiBox("有效治疗", $"{member.EffectiveHealing:N0}", healColor, healColor,
                 $"总治疗 {member.TotalHealing:N0}",
                 $"过量 {member.TotalOverheal:N0}{overhealPct}");
 
             ImGui.TableNextColumn();
+            var surviveAccent = member.Deaths > 0 ? UiTheme.Error : UiTheme.TextSecondary;
             DrawKpiBox("承伤与生存", $"{member.TotalDamageTaken:N0}",
-                member.Deaths > 0 ? UiTheme.Warning : UiTheme.TextPrimary,
+                member.Deaths > 0 ? UiTheme.Warning : UiTheme.TextPrimary, surviveAccent,
                 $"受治疗 {member.TotalHealingTaken:N0}",
                 $"死亡 {member.Deaths} 次",
                 member.Deaths > 0 ? UiTheme.Error : UiTheme.TextMuted);
@@ -547,28 +813,63 @@ public sealed partial class Plugin
         ImGui.Dummy(new Vector2(0, 4f * UiScale));
     }
 
-    private static void DrawKpiBox(string label, string value, Vector4 valueColor,
+    private static void DrawShareCell(float share)
+    {
+        var pos = ImGui.GetCursorScreenPos();
+        var availX = MathF.Max(20f, ImGui.GetContentRegionAvail().X);
+        var lineH = ImGui.GetTextLineHeight();
+        var draw = ImGui.GetWindowDrawList();
+        var barH = 3f * UiScale;
+        var barY = pos.Y + lineH + 2f * UiScale;
+        var trackW = MathF.Max(12f, availX - 6f * UiScale);
+        draw.AddRectFilled(
+            new Vector2(pos.X, barY),
+            new Vector2(pos.X + trackW, barY + barH),
+            UiTheme.Col(UiTheme.WithAlpha(UiTheme.TextPrimary, UiTheme.IsLightTheme ? 0.08f : 0.10f)),
+            barH * 0.5f);
+        var fillW = MathF.Max(barH, trackW * share);
+        draw.AddRectFilled(
+            new Vector2(pos.X, barY),
+            new Vector2(pos.X + fillW, barY + barH),
+            UiTheme.Col(UiTheme.WithAlpha(UiTheme.Accent, 0.85f)),
+            barH * 0.5f);
+        ColorLine(UiTheme.Accent, $"{share:P1}");
+        ImGui.Dummy(new Vector2(0, barH + 1f * UiScale));
+    }
+
+    private static void DrawKpiBox(string label, string value, Vector4 valueColor, Vector4 accentColor,
         string line1, string line2, Vector4? line2Color = null)
     {
         var availX = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        var padX = ImGui.GetStyle().WindowPadding.X;
+        var padX = ImGui.GetStyle().WindowPadding.X + 2f * UiScale;
         var padY = ImGui.GetStyle().WindowPadding.Y;
         var lineH = ImGui.GetTextLineHeightWithSpacing();
-        var boxH = padY * 2 + lineH * 3.85f;
+        var heroSize = Em * 1.28f;
+        var boxH = padY * 2 + lineH * 3.15f + heroSize * 1.05f;
         var pos = ImGui.GetCursorScreenPos();
         var draw = ImGui.GetWindowDrawList();
-        UiTheme.DrawCardBackground(draw, pos, pos + new Vector2(availX, boxH));
+        UiTheme.DrawCardBackground(draw, pos, pos + new Vector2(availX, boxH), uiScale: UiScale);
 
-        var x = pos.X + padX;
+        // Subtle left accent pill along the card header/value region
+        var stripW = 3f * UiScale;
+        var stripY = pos.Y + padY;
+        var stripH = lineH * 0.85f + heroSize;
+        draw.AddRectFilled(
+            new Vector2(pos.X + 3.5f * UiScale, stripY),
+            new Vector2(pos.X + 3.5f * UiScale + stripW, stripY + stripH),
+            UiTheme.Col(UiTheme.WithAlpha(accentColor, 0.85f)),
+            stripW * 0.5f);
+
+        var x = pos.X + padX + 3f * UiScale;
         var y = pos.Y + padY;
 
-        draw.PushClipRect(pos + new Vector2(padX, 0), pos + new Vector2(availX - padX, boxH), true);
+        draw.PushClipRect(pos + new Vector2(padX, 0), pos + new Vector2(availX - padX + 4f * UiScale, boxH), true);
         draw.AddText(new Vector2(x, y), UiTheme.Col(UiTheme.TextMuted), label);
-        y += lineH * 0.95f;
-        draw.AddText(new Vector2(x, y), UiTheme.Col(valueColor), value);
-        y += lineH * 1.05f;
+        y += lineH * 0.92f;
+        draw.AddText(ImGui.GetFont(), heroSize, new Vector2(x, y), UiTheme.Col(valueColor), value);
+        y += heroSize * 1.08f + 2f * UiScale;
         draw.AddText(new Vector2(x, y), UiTheme.Col(UiTheme.TextSecondary), line1);
-        y += lineH * 0.90f;
+        y += lineH * 0.92f;
         draw.AddText(new Vector2(x, y), UiTheme.Col(line2Color ?? UiTheme.TextMuted), line2);
         draw.PopClipRect();
 
@@ -682,7 +983,7 @@ public sealed partial class Plugin
         if (!listCard.Open) return;
 
         if (!ImGui.BeginTable("##replay-table", 3,
-                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings)) return;
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.NoPadOuterX)) return;
         try
         {
             var actionW = ImGui.CalcTextSize("确认回放查看存入记录导出单场").X
@@ -690,7 +991,7 @@ public sealed partial class Plugin
             ImGui.TableSetupColumn("时间", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00:00:00").X + 8f * UiScale);
             ImGui.TableSetupColumn("战斗与区域", ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, actionW);
-            ImGui.TableHeadersRow();
+            DrawTableHeaders();
             foreach (var pull in session.Encounters)
             {
                 var entry = pull.Snapshot;
@@ -710,7 +1011,7 @@ public sealed partial class Plugin
                     logReplayController.Start(session.FilePath, pull, new LogReplayOptions(speed, overlayReplay, hostReplay));
                 }
                 ImGui.SameLine(0, 4f * UiScale);
-                if (ImGui.SmallButton("查看"))
+                if (SmallSecondaryButton("查看"))
                 {
                     logReplayController.Stop();
                     var encounter = ActEncounterMapper.Map(entry);
@@ -719,7 +1020,7 @@ public sealed partial class Plugin
                     ShowDetail(encounter);
                 }
                 ImGui.SameLine(0, 4f * UiScale);
-                if (ImGui.SmallButton("存入记录"))
+                if (SmallSecondaryButton("存入记录"))
                 {
                     encounterService.QueueFinishedEncounter(ActEncounterMapper.Map(entry) with
                     {
@@ -729,7 +1030,7 @@ public sealed partial class Plugin
                     ShowMessage("已加入战斗记录");
                 }
                 ImGui.SameLine(0, 4f * UiScale);
-                if (ImGui.SmallButton("导出单场"))
+                if (SmallSecondaryButton("导出单场"))
                 {
                     var target = Path.Combine(paths.LogDirectory, "Exported", $"Fight_{entry.StartTime:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.log");
                     StartBackgroundOperation(async () =>
