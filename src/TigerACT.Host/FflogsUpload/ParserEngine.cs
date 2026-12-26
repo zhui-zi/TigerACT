@@ -812,10 +812,29 @@ namespace TigerACT.Host.FflogsUpload
 
                 int nextSegmentId = 1;
                 DateTime lastFileCheckTime = DateTime.UtcNow;
-                bool checkPending = false;
                 long lastPosition = 0;
-                bool fightEndDetected = false;
-                DateTime fightEndDetectedTime = DateTime.MinValue;
+                DateTime? collectAt = null;
+                bool awaitZone = false;
+                bool zoneChanged = false;
+                bool livePhaseReady = false;
+
+                Task ObserveLiveBatch(LogFileHelper.LogFileBatch batch)
+                {
+                    foreach (var line in batch.Lines)
+                    {
+                        // Some duties only close in the parser on the following zone change.
+                        // Keep this check even if the timer collected an earlier segment.
+                        if (awaitZone && line.StartsWith("01|", StringComparison.Ordinal))
+                        {
+                            zoneChanged = true;
+                            awaitZone = false;
+                        }
+                        if (!HandleDirectorLine(line, livePhaseReady)) continue;
+                        collectAt = DateTime.UtcNow.AddMilliseconds(FightEndDelayMs);
+                        awaitZone = true;
+                    }
+                    return Task.CompletedTask;
+                }
 
                 var firstBatch = await LogFileHelper.ReadBatchSharedAsync(logPath, 0).ConfigureAwait(false);
                 long? firstLineMs = null;
@@ -838,8 +857,12 @@ namespace TigerACT.Host.FflogsUpload
                         Array.Empty<object>(),
                         async batch =>
                         {
+                            // The initial file can end between a victory and the player's exit.
+                            await ObserveLiveBatch(batch).ConfigureAwait(false);
                             nextSegmentId = await DrainCompletedFightsAsync(
                                 nextSegmentId, onFightComplete, false, "LiveLog").ConfigureAwait(false);
+                            zoneChanged = false;
+                            if (!awaitZone) collectAt = null;
                         },
                         cancellationToken).ConfigureAwait(false);
                 }
@@ -860,8 +883,6 @@ namespace TigerACT.Host.FflogsUpload
                         cancellationToken).ConfigureAwait(false);
                 }
 
-                bool livePhaseReady = false;
-
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     try
@@ -873,19 +894,10 @@ namespace TigerACT.Host.FflogsUpload
                             regionCode,
                             false,
                             Array.Empty<object>(),
-                            batch =>
-                            {
-                                foreach (var line in batch.Lines)
-                                    HandleDirectorLine(line, ref fightEndDetected, ref fightEndDetectedTime, livePhaseReady);
-                                return Task.CompletedTask;
-                            },
+                            ObserveLiveBatch,
                             cancellationToken).ConfigureAwait(false);
 
-                        if (lastPosition > positionBeforeRead)
-                        {
-                            checkPending = false;
-                        }
-                        else if (!livePhaseReady)
+                        if (lastPosition == positionBeforeRead && !livePhaseReady)
                         {
                             livePhaseReady = true;
                             UploadLog.Info("[LiveLog] Caught up with file — live phase started");
@@ -906,7 +918,7 @@ namespace TigerACT.Host.FflogsUpload
                                         regionCode,
                                         false,
                                         Array.Empty<object>(),
-                                        null,
+                                        ObserveLiveBatch,
                                         cancellationToken).ConfigureAwait(false);
                                     UploadLog.Info($"[LiveLog] Switching to newer log file: {Path.GetFileName(newestFile)}");
                                     EnsureUploadableLogFile(newestFile, cancellationToken);
@@ -917,14 +929,13 @@ namespace TigerACT.Host.FflogsUpload
                             }
                         }
 
-                        bool fightEndCheck = fightEndDetected && (DateTime.UtcNow - fightEndDetectedTime).TotalMilliseconds >= FightEndDelayMs;
-
-                        if (fightEndCheck && !checkPending)
+                        var timerDue = collectAt <= DateTime.UtcNow;
+                        if (timerDue || zoneChanged)
                         {
-                            fightEndDetected = false;
-                            checkPending = true;
                             nextSegmentId = await DrainCompletedFightsAsync(
                                 nextSegmentId, onFightComplete, false, "LiveLog").ConfigureAwait(false);
+                            if (timerDue) collectAt = null;
+                            zoneChanged = false;
                         }
 
                         await Task.Delay(LiveLogPollIntervalMs, cancellationToken).ConfigureAwait(false);
@@ -998,9 +1009,9 @@ namespace TigerACT.Host.FflogsUpload
             }
         }
 
-        private void HandleDirectorLine(string line, ref bool fightEndDetected, ref DateTime fightEndDetectedTime, bool sendCallWipe)
+        private bool HandleDirectorLine(string line, bool sendCallWipe)
         {
-            if (!line.StartsWith("33|")) return;
+            if (!line.StartsWith("33|", StringComparison.Ordinal)) return false;
 
             if (sendCallWipe && line.Contains($"|{WipeDirectorCode}|"))
             {
@@ -1008,19 +1019,13 @@ namespace TigerACT.Host.FflogsUpload
                 SendCallWipe();
             }
 
-            if (!fightEndDetected)
+            foreach (var code in FightEndDirectorCodes)
             {
-                foreach (var code in FightEndDirectorCodes)
-                {
-                    if (line.Contains($"|{code}|"))
-                    {
-                        UploadLog.Info($"[LiveLog] Fight end detected (Director {code})");
-                        fightEndDetected = true;
-                        fightEndDetectedTime = DateTime.UtcNow;
-                        break;
-                    }
-                }
+                if (!line.Contains($"|{code}|", StringComparison.Ordinal)) continue;
+                UploadLog.Info($"[LiveLog] Fight end detected (Director {code})");
+                return true;
             }
+            return false;
         }
 
         private async Task<int> DrainCompletedFightsAsync(

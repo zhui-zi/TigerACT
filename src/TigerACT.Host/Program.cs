@@ -181,35 +181,18 @@ internal static class Program
             shutdown.Token,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
+        var inbox = new HostEventInbox(options.SessionId, HostPluginBridge.CompleteCommand);
+        using var receiving = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token);
+        var receive = inbox.ReceiveAsync(bridgeInput, receiving.Token);
         try
         {
-            while (!shutdown.IsCancellationRequested)
+            await foreach (var frame in inbox.Reader.ReadAllAsync(shutdown.Token).ConfigureAwait(false))
             {
-                var envelope = await HostFrameCodec.ReadAsync(bridgeInput, shutdown.Token)
-                    .ConfigureAwait(false);
-                if (envelope is null)
-                {
-                    Console.WriteLine("Dalamud bridge disconnected.");
-                    break;
-                }
-
-                if (!string.Equals(
-                        envelope.SessionId,
-                        options.SessionId,
-                        StringComparison.Ordinal))
-                {
-                    throw new InvalidDataException("IPC session identifier mismatch.");
-                }
-
-                var previousSequence = Volatile.Read(ref receivedSequence);
-                if (envelope.Sequence <= previousSequence)
-                {
-                    throw new InvalidDataException(
-                        $"IPC sequence regressed from {previousSequence} to {envelope.Sequence}.");
-                }
-
+                if (shutdown.IsCancellationRequested) break;
+                var envelope = frame.Envelope;
+                // The watchdog tracks dispatch progress, not how far the pipe has read ahead.
                 Volatile.Write(ref receivedSequence, envelope.Sequence);
-                if (envelope.Deadline is { } deadline && deadline < DateTimeOffset.UtcNow)
+                if (frame.Reply is null && envelope.Deadline is { } deadline && deadline < DateTimeOffset.UtcNow)
                 {
                     Console.Error.WriteLine(
                         $"Expired game-side IPC message dropped: {envelope.Type}.");
@@ -351,11 +334,8 @@ internal static class Program
                             shutdown.Token).ConfigureAwait(false);
                         break;
                     case HostMessageTypes.CommandResult:
-                        if (envelope.Payload.Deserialize<HostCommandResult>() is { } commandResult)
+                        if (frame.Reply is { } commandResult)
                         {
-                            HostPluginBridge.CompleteCommand(
-                                envelope.CorrelationId,
-                                commandResult);
                             Console.WriteLine(
                                 $"command result correlation={envelope.CorrelationId ?? "none"} " +
                                 $"status={commandResult.Status} success={commandResult.Success} " +
@@ -365,7 +345,7 @@ internal static class Program
                     case HostMessageTypes.LogBatch:
                         var logs = envelope.Payload.Deserialize<IReadOnlyList<HostLogEvent>>() ?? [];
                         // Measure on arrival, before buffering or gating adds Host-side delay.
-                        GameClockOffset.Shared.Observe(logs, DateTimeOffset.Now);
+                        GameClockOffset.Shared.Observe(logs, frame.ReceivedAt);
                         lock (criticalStateSync)
                         {
                             if (Volatile.Read(ref pluginRuntimeReady) == 1)
@@ -521,6 +501,8 @@ internal static class Program
         }
         finally
         {
+            receiving.Cancel();
+            await receive.ConfigureAwait(false);
             var postNamazuQueuesStopped = await HostPluginBridge
                 .StopPostNamazuQueuesAsync()
                 .ConfigureAwait(false);

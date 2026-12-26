@@ -10,6 +10,7 @@ namespace TigerACT.ActRuntime;
 internal sealed class EffectiveDamageLedger
 {
     private static readonly TimeSpan NormalizedCandidateLifetime = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan PreviousTickLifetime = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan PreEncounterRawLineLifetime = TimeSpan.FromSeconds(2);
     private readonly object syncRoot = new();
     private readonly Func<string, string, bool>? includeCombatEvent;
@@ -23,6 +24,7 @@ internal sealed class EffectiveDamageLedger
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<ActionTargetKey, Queue<PendingActionDamage>> pendingActions = [];
     private readonly List<PendingPeriodicDamage> pendingPeriodicEffects = [];
+    private readonly Dictionary<string, NormalizedDamageCandidate> lastSingleEffects = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<NormalizedDamageCandidate> normalizedCandidates = [];
     private readonly Queue<ParsedLogLine> preEncounterRawLines = new();
     private readonly Dictionary<string, long> targetEffectiveHp =
@@ -50,6 +52,7 @@ internal sealed class EffectiveDamageLedger
         {
             pendingActions.Clear();
             pendingPeriodicEffects.Clear();
+            lastSingleEffects.Clear();
             normalizedCandidates.Clear();
             targetEffectiveHp.Clear();
             sourceDamage.Clear();
@@ -79,6 +82,7 @@ internal sealed class EffectiveDamageLedger
             FlushPeriodicEffectsUnsafe(DateTimeOffset.MaxValue);
             pendingActions.Clear();
             pendingPeriodicEffects.Clear();
+            lastSingleEffects.Clear();
             normalizedCandidates.Clear();
             preEncounterRawLines.Clear();
             targetEffectiveHp.Clear();
@@ -104,6 +108,7 @@ internal sealed class EffectiveDamageLedger
             ownerIdsByActorId.Clear();
             pendingActions.Clear();
             pendingPeriodicEffects.Clear();
+            lastSingleEffects.Clear();
             normalizedCandidates.Clear();
             preEncounterRawLines.Clear();
             targetEffectiveHp.Clear();
@@ -159,8 +164,8 @@ internal sealed class EffectiveDamageLedger
             }
             UpdatePartyActorsUnsafe(identities);
             item = ResolveNormalizedSourceIdentity(item, identities);
-            PruneNormalizedCandidatesUnsafe(item.Timestamp);
-            if (item.IsDamageSwing || item.Amount <= 0 || !item.IsPartyOwned || item.IsPartyTarget)
+            FlushPeriodicEffectsUnsafe(item.Timestamp);
+            if (item.IsDamageSwing || item.Amount <= 0 || item.IsPartyTarget)
             {
                 return;
             }
@@ -179,7 +184,6 @@ internal sealed class EffectiveDamageLedger
         lock (syncRoot)
         {
             if (!encounterActive) return false;
-            PruneNormalizedCandidatesUnsafe(timestamp);
             return FlushPeriodicEffectsUnsafe(timestamp);
         }
     }
@@ -280,9 +284,10 @@ internal sealed class EffectiveDamageLedger
     private bool ObserveActiveRawLineUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
     {
         var periodicChanged = FlushPeriodicEffectsUnsafe(timestamp);
-        PruneNormalizedCandidatesUnsafe(timestamp);
         if (fields[0] is "21" or "22")
             QueueActionEffectsUnsafe(timestamp, fields);
+        else if (fields[0] == "30" && pendingPeriodicEffects.Count != 0)
+            ObservePeriodicRemovalUnsafe(timestamp, fields);
         var lineChanged = fields[0] switch
         {
             "24" => ObservePeriodicEffectUnsafe(timestamp, fields),
@@ -441,23 +446,51 @@ internal sealed class EffectiveDamageLedger
             timestamp,
             targetId,
             targetName,
-            rawAmount,
-            rawEffectiveDamage));
+            rawEffectiveDamage,
+            IsLethal: currentHp > 0 && currentHp == targetCurrentHp && rawEffectiveDamage == currentHp));
         return rawEffectiveDamage > 0;
+    }
+
+    private void ObservePeriodicRemovalUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
+    {
+        if (fields.Count < 9) return;
+        foreach (var tick in pendingPeriodicEffects)
+        {
+            if (!tick.IsLethal || tick.Timestamp != timestamp || tick.TargetId.Length == 0 ||
+                !tick.TargetId.Equals(fields[7], StringComparison.OrdinalIgnoreCase)) continue;
+            if (++tick.Removals > 1)
+            {
+                tick.RemovedEffect = null;
+                continue;
+            }
+            // Death can clear the effect before ACT emits its final estimate. The raw
+            // tick's source field may belong to an unrelated status on the same target.
+            if (lastSingleEffects.TryGetValue(tick.TargetId, out var previous) &&
+                timestamp > previous.Timestamp && timestamp - previous.Timestamp <= PreviousTickLifetime &&
+                previous.SourceId.Equals(fields[5], StringComparison.OrdinalIgnoreCase) &&
+                RaidDpsEstimator.NormalizePeriodicEffectName(previous.AbilityName) ==
+                RaidDpsEstimator.NormalizePeriodicEffectName(fields[3]))
+                tick.RemovedEffect = previous;
+        }
     }
 
     private bool FlushPeriodicEffectsUnsafe(DateTimeOffset beforeTimestamp)
     {
         var force = beforeTimestamp == DateTimeOffset.MaxValue;
-        var pending = pendingPeriodicEffects
-            .Where(item => force || beforeTimestamp - item.Timestamp > NormalizedCandidateLifetime)
-            .ToArray();
         var changed = false;
-        foreach (var item in pending)
+        for (var i = 0; i < pendingPeriodicEffects.Count;)
         {
-            pendingPeriodicEffects.Remove(item);
+            var item = pendingPeriodicEffects[i];
+            if (!force && beforeTimestamp - item.Timestamp <= NormalizedCandidateLifetime)
+            {
+                i++;
+                continue;
+            }
+            pendingPeriodicEffects.RemoveAt(i);
             changed |= CommitPeriodicEffectUnsafe(item);
         }
+        // Ticks and their source estimates age out together. Match before expiring either.
+        if (!force && normalizedCandidates.Count != 0) PruneNormalizedCandidatesUnsafe(beforeTimestamp);
         return changed;
     }
 
@@ -472,13 +505,25 @@ internal sealed class EffectiveDamageLedger
                     periodic.TargetId,
                     periodic.TargetName))
             .ToArray();
-        if (candidates.Length == 0)
-        {
-            return false;
-        }
         foreach (var candidate in candidates)
         {
             normalizedCandidates.Remove(candidate);
+        }
+
+        if (candidates.Length == 1 && !periodic.IsLethal && periodic.RawEffectiveDamage > 0 &&
+            candidates[0].IsPartyOwned && IsActorId(candidates[0].SourceId))
+            lastSingleEffects[periodic.TargetId] = candidates[0];
+        else
+            lastSingleEffects.Remove(periodic.TargetId);
+
+        if (candidates.Length == 0)
+        {
+            if (periodic.RemovedEffect is not { } previous) return false;
+            candidates = [previous with
+            {
+                Timestamp = periodic.Timestamp, TargetId = periodic.TargetId, TargetName = periodic.TargetName,
+                Amount = periodic.RawEffectiveDamage, Critical = false, DirectHit = false,
+            }];
         }
 
         var normalizedTotal = candidates.Sum(static item => Math.Max(0, item.Amount));
@@ -486,22 +531,18 @@ internal sealed class EffectiveDamageLedger
         {
             return false;
         }
-        var effectiveNormalizedTotal = periodic.RawEffectiveDamage >= periodic.RawAmount ||
-                                       periodic.RawAmount <= 0
-            ? normalizedTotal
-            : (long)Math.Floor(
-                (decimal)normalizedTotal * periodic.RawEffectiveDamage / periodic.RawAmount);
-        var remainingNormalized = normalizedTotal;
-        var remainingEffective = effectiveNormalizedTotal;
+        // ACT estimates the relative contribution of each effect. The server owns the total.
+        long weight = 0;
+        long assigned = 0;
+        var previousCount = committedEvents.Count;
         foreach (var item in candidates)
         {
-            var amount = Math.Max(0, item.Amount);
-            // Allocate a partially overkilled aggregate tick proportionally while
-            // preserving the exact group total across source and owner attribution.
-            var effectiveAmount = remainingNormalized == amount
-                ? remainingEffective
-                : (long)Math.Floor((decimal)amount * effectiveNormalizedTotal / normalizedTotal);
-            effectiveAmount = Math.Min(effectiveAmount, remainingEffective);
+            weight += item.Amount;
+            var cumulative = (long)((decimal)weight * periodic.RawEffectiveDamage / normalizedTotal);
+            var effectiveAmount = cumulative - assigned;
+            assigned = cumulative;
+            // Other players share the same tick but their portion is not party damage.
+            if (!item.IsPartyOwned) continue;
             AddDamageUnsafe(new EffectiveDamageEvent(
                 item.Timestamp,
                 item.SourceId,
@@ -514,10 +555,8 @@ internal sealed class EffectiveDamageLedger
                 item.Critical,
                 item.DirectHit,
                 IsPeriodic: true));
-            remainingNormalized -= amount;
-            remainingEffective -= effectiveAmount;
         }
-        return effectiveNormalizedTotal > 0;
+        return committedEvents.Count != previousCount;
     }
 
     private void RemoveMatchingNormalizedCandidateUnsafe(PendingActionDamage action)
@@ -695,8 +734,12 @@ internal sealed class EffectiveDamageLedger
         DateTimeOffset Timestamp,
         string TargetId,
         string TargetName,
-        long RawAmount,
-        long RawEffectiveDamage);
+        long RawEffectiveDamage,
+        bool IsLethal)
+    {
+        public int Removals { get; set; }
+        public NormalizedDamageCandidate? RemovedEffect { get; set; }
+    }
 }
 
 internal sealed record NormalizedDamageCandidate(

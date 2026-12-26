@@ -53,6 +53,33 @@ public sealed class MeterPresentationTests
     }
 
     [Fact]
+    public void MeterJobColorsMatchCombatRoles()
+    {
+        var sample = meter.DisplayEncounter!;
+        var fight = sample with
+        {
+            Combatants = JobDisplayFormatter.SupportedJobCodes.Select(job =>
+                sample.Combatants[0] with { Id = job, Job = job }).ToArray(),
+        };
+        var frame = MeterFrame.Create(fight, meter.GetRows(fight), settings, new UiText());
+        Assert.Equal(JobDisplayFormatter.SupportedJobCodes.Count, frame.Lines.Length);
+        foreach (var line in frame.Lines)
+        {
+            var rgb = Plugin.Plugin.JobColor(line);
+            var red = rgb >> 16;
+            var green = (rgb >> 8) & 255;
+            var blue = rgb & 255;
+            Assert.True(line.Role switch
+            {
+                0 => blue > Math.Max(red, green),
+                1 => red > Math.Max(green, blue),
+                2 => green > Math.Max(red, blue),
+                _ => false,
+            }, $"{line.Job} color #{rgb:X6} does not match role {line.Role}.");
+        }
+    }
+
+    [Fact]
     public void StableMeterReusesRows()
     {
         Frame(MeterSortMode.Dps);

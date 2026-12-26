@@ -101,8 +101,44 @@ internal static class EncounterResetSmokeTests
             runtime.UpdateFrameworkState(At.AddSeconds(30));
             VerifyLimitBreakFallback(runtime, roster[0], snapshots);
             VerifyHealingSnapshots(runtime, snapshots);
+            VerifyHitCounts(runtime, snapshots);
         }
         finally { ActGlobals.oFormActMain = previous; }
+    }
+
+    private static void VerifyHitCounts(SelfHostedActRuntime runtime,
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots)
+    {
+        var start = At.AddSeconds(90);
+        runtime.UpdateFrameworkState(start);
+        var fight = new EncounterData("Self", "Boss room", null!) { Active = true };
+        fight.StartTimes.Add(start.LocalDateTime);
+        for (var i = 0; i < 14; i++)
+        {
+            var swing = new MasterSwing(2, i < 4, 50, start.AddSeconds(i).LocalDateTime, i,
+                "Hit", "Self", "damage", "Boss");
+            swing.Tags["DirectHit"] = i < 3;
+            fight.AddCombatAction(swing);
+            var outgoing = fight.Items["SELF"].Items[CombatantData.DamageTypeDataOutgoingDamage];
+            // Simulate an aggregate read before the parser publishes the swing list.
+            foreach (var aggregate in outgoing.Items.Values)
+            {
+                var swings = aggregate.Items.ToArray();
+                aggregate.Items.Clear();
+                _ = aggregate.Hits;
+                _ = aggregate.CritHits;
+                aggregate.Items.AddRange(swings);
+            }
+            typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!
+                .Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+        }
+        typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [fight]);
+        var result = snapshots[^1].Data;
+        foreach (var member in result.Combatants.Concat(result.ParsedPlayers!))
+            Check(member is { DamageHits: 14, CriticalHits: 4, DirectHits: 3, CriticalDirectHits: 3 },
+                "Hit rates must use the same swing list in party and parser snapshots.");
+        Check(snapshots[^1].Finished && result.Combatants.Count == 1 && result.ParsedPlayers!.Count == 1,
+            "The final hit snapshot is missing.");
     }
 
     private static void VerifyHealingSnapshots(SelfHostedActRuntime runtime,

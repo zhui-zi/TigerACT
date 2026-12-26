@@ -189,6 +189,7 @@ internal static class FflogsUploadSmokeTests
             Assert(await UntilAsync(service, current => !current.LiveActive), "Live upload kept running after it was stopped.");
             Assert(service.Status is { LoggedIn: true, LiveError: null }, "Stopping live upload ended the session or was reported as an error.");
 
+            await DelayedDutyExitAsync(service, site, Path.Combine(root, "live-duty"));
             site.FailSecondSegment = true;
             await service.StartLiveAsync(log.Directory, Options with { IncludePreviousFights = true });
             Assert(await UntilAsync(service, s => s is { LiveFightCount: 1, LiveError: not null, LiveActive: true }),
@@ -333,6 +334,41 @@ internal static class FflogsUploadSmokeTests
         Assert(report.Terminated && report.Create.GetProperty("fileName").GetString() == alternate &&
             report.Segments.Single().Contains("copy-2a", StringComparison.Ordinal), "The selected log did not supply the uploaded segment.");
         Console.WriteLine("PASS  FF Logs overlapping sources, restricted capture filtering and exact file selection");
+    }
+
+    private static async Task DelayedDutyExitAsync(FflogsUploadService service, FakeSite site, string directory)
+    {
+        var log = SyntheticLog.Write(directory);
+        var path = Path.Combine(directory, "Network_fixture.log");
+        var at = log.SecondEnd.AddMinutes(1);
+        string Line(string type, string text)
+        {
+            at = at.AddSeconds(1);
+            return $"{type}|{at:O}|{text}|\n";
+        }
+        string Fight(string label) => Line("FS", label) + Line("EV", label + "-a") +
+            Line("EV", label + "-b") + Line("33", "00000000|40000002");
+
+        await File.AppendAllTextAsync(path, Fight("startup"));
+        await service.StartLiveAsync(directory, Options with { IncludePreviousFights = true });
+        Assert(await UntilAsync(service, s => s is { LiveFightCount: 2, LiveActive: true }),
+            "Live parser did not finish reading the initial file.");
+        var report = site.Report(service.Status.LiveReportCode!);
+        await Task.Delay(6000);
+        await File.AppendAllTextAsync(path, Line("01", "81|City"));
+        Assert(await UntilAsync(service, s => s.LiveFightCount == 3), "Pending startup fight did not close on exit.");
+
+        // An older segment is available at the timer, but the current one needs the zone line.
+        await File.AppendAllTextAsync(path, Fight("early") + Line("FE", "") + Fight("late"));
+        Assert(await UntilAsync(service, s => s.LiveFightCount == 4), "Timed collection missed a completed fight.");
+        await File.AppendAllTextAsync(path, Line("01", "81|City"));
+        Assert(await UntilAsync(service, s => s.LiveFightCount == 5), "Zone exit did not release the pending fight.");
+        await File.AppendAllTextAsync(path, Fight("next") + Line("01", "81|City"));
+        Assert(await UntilAsync(service, s => s.LiveFightCount == 6), "The next duty required another victory to upload.");
+        await service.StopLiveAsync();
+        Assert(report.Segments.Count == 6 && report.MasterTables == 6 &&
+            new[] { "startup-a", "early-a", "late-a", "next-a" }.All(tag => report.Segments.Count(s => s.Contains(tag, StringComparison.Ordinal)) == 1),
+            "A late duty was lost or uploaded twice.");
     }
 
     private static async Task CancellationAsync(FflogsUploadService service, FakeSite site, SyntheticLog log)
@@ -598,7 +634,7 @@ internal static class FflogsUploadSmokeTests
                       var fields = m.lines[i].split('|');
                       if (fields[0] === 'FS') current = { index: next++, name: fields[2], events: [] };
                       else if (fields[0] === 'EV' && current) current.events.push(relative(m.lines[i]) + '|' + fields[2]);
-                      else if (fields[0] === 'FE' && current) {
+                      else if ((fields[0] === 'FE' || fields[0] === '01') && current) {
                         current.events.push(relative(m.lines[i]) + '|end');
                         scanned.push({ index: current.index, name: current.name });
                         var index = current.index;

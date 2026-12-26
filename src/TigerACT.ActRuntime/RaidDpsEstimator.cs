@@ -1233,7 +1233,7 @@ internal sealed class RaidDpsEstimator
             ? actorId.ToString("X8", CultureInfo.InvariantCulture)
             : string.Empty;
 
-    private static string NormalizePeriodicEffectName(string effectName)
+    internal static string NormalizePeriodicEffectName(string effectName)
     {
         effectName = effectName.Trim();
         foreach (var suffix in new[] { " (*)", " (DoT)" })

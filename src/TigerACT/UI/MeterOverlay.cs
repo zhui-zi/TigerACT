@@ -53,21 +53,27 @@ public sealed partial class Plugin
     private bool meterCollapsed;
     private float meterExpandProgress = 1f;
     private Vector2? meterPosition;
-    private Vector2? resizeStart;
+    private (Vector2 Size, int HeightLimit)? resizeStart;
     private bool meterSizeChanged;
     private MeterDisplayScope previousScope = MeterDisplayScope.Party;
 
     private static uint MeterColor(uint rgb, float alpha) =>
         (rgb >> 16 & 255) | (rgb & 0xff00) | ((rgb & 255) << 16) | ((uint)(255 * alpha) << 24);
 
-    private static uint JobColor(in MeterLine line) => line.Job switch
+    internal static uint JobColor(in MeterLine line) => line.Job switch
     {
-        "SAM" => 0xe79a38, "MNK" => 0xca832c, "NIN" => 0xc94b58, "DRG" => 0x627ce8,
-        "RPR" => 0x9857b5, "VPR" => 0x41aa93, "BRD" => 0x8ebd49, "DNC" => 0xe476a3,
-        "MCH" => 0x54b8cb, "PCT" => 0xdd85ae, "BLM" => 0x9865d5, "SMN" => 0x6aae61,
-        "RDM" => 0xd95777, "PLD" => 0x7798ce, "WAR" => 0xb85446, "DRK" => 0x9766a9,
-        "GNB" => 0x8385be, "WHM" => 0xb4a19a, "AST" => 0xd5ad55, "SCH" => 0x8b81d2,
-        "SGE" => 0x71a1dd, "LB" => 0xd5ab56,
+        "PLD" or "GLA" => 0x559bed, "WAR" or "MRD" => 0x4074d4,
+        "DRK" => 0x616bd2, "GNB" => 0x399ad2,
+
+        "WHM" or "CNJ" => 0x73c98f, "SCH" => 0x48ad58, "AST" => 0x83bc52, "SGE" => 0x32ba79,
+
+        "MNK" or "PGL" => 0xe27247, "DRG" or "LNC" => 0xcf5071, "NIN" or "ROG" => 0xc43845,
+        "SAM" => 0xe45136, "RPR" => 0xad3e60, "VPR" => 0xc35b47,
+        "BRD" or "ARC" => 0xef6252, "MCH" => 0xc84e52, "DNC" => 0xe46587,
+        "BLM" or "THM" => 0xb6424f, "SMN" or "ACN" => 0xde705e, "RDM" => 0xd63459,
+        "PCT" => 0xe68188, "BLU" => 0xbd5871, "BST" => 0xd06038,
+
+        "LB" => 0xd5ab56,
         _ => line.Role switch { 0 => 0x518ace, 2 => 0x43ba87, _ => 0xcb5975 },
     };
 
@@ -96,8 +102,9 @@ public sealed partial class Plugin
         var headings = horizontal ? 0 : MathF.Round(1.52f * size);
         var footer = MathF.Round(1.85f * size);
         var minimumHeight = bar + headings + rowHeight + footer;
-        var desiredHeight = meter.Height == 0 ? bar + headings + rowCount * rowHeight + footer
-            : MathF.Max(minimumHeight, MathF.Round(meter.Height * size / 17f));
+        var contentHeight = bar + headings + rowCount * rowHeight + footer;
+        var desiredHeight = meter.Height == 0 ? contentHeight
+            : Math.Clamp(MathF.Round(meter.Height * size / 17f), minimumHeight, contentHeight);
         var fullHeight = MathF.Min(viewport.WorkSize.Y, desiredHeight);
         var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.05f);
         var targetExpand = meterCollapsed ? 0f : 1f;
@@ -173,9 +180,6 @@ public sealed partial class Plugin
                 canvas.PushClipRect(origin + new Vector2(0, bar), new Vector2(origin.X + width, contentClipBottom), true);
                 try
                 {
-                    if (!collapsed && bodyHeight > rowCount * rowHeight)
-                        canvas.AddRectFilled(body + new Vector2(0, rowCount * rowHeight), body + new Vector2(width, bodyHeight),
-                            meterColors.Row);
                     if (!horizontal)
                     {
                         var top = origin + new Vector2(0, bar);
@@ -265,7 +269,7 @@ public sealed partial class Plugin
 
         if (ImGui.IsItemActivated())
         {
-            resizeStart = dimensions;
+            resizeStart = (dimensions, meter.Height);
             if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
             {
                 resizeStart = null;
@@ -277,11 +281,11 @@ public sealed partial class Plugin
         {
             var delta = ImGui.GetMouseDragDelta(ImGuiMouseButton.Left);
             var viewport = ImGui.GetMainViewport();
-            var pixels = Vector2.Min(initial + delta, viewport.WorkPos + viewport.WorkSize - origin);
+            var pixels = Vector2.Min(initial.Size + delta, viewport.WorkPos + viewport.WorkSize - origin);
             var units = 17f / Em;
             var width = Math.Clamp((int)MathF.Round(pixels.X * units), MeterSettings.MinimumWidth, MeterSettings.MaximumWidth);
-            var height = (int)MathF.Round(MathF.Max(minimumHeight, pixels.Y) * units);
-            if (MathF.Abs(delta.Y) < 2 && meter.Height == 0) height = 0;
+            var height = MathF.Abs(delta.Y) < 2 ? initial.HeightLimit
+                : (int)MathF.Round(MathF.Max(minimumHeight, pixels.Y) * units);
             meterSizeChanged |= width != meter.Width || height != meter.Height;
             meter.Width = width;
             meter.Height = height;
@@ -292,7 +296,7 @@ public sealed partial class Plugin
             if (meterSizeChanged) SaveConfiguration();
             meterSizeChanged = false;
         }
-        if (hovered && !active) Hint("拖动调整大小，双击恢复自动高度。");
+        if (hovered && !active) Hint("拖动调整宽度和高度上限，双击取消上限。");
     }
 
     private static void MeterClip(ImDrawListPtr draw, Vector2 start, float right, string value, uint color)

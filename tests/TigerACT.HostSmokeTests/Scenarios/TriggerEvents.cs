@@ -274,6 +274,11 @@ internal sealed partial class HostScenarios
                     await Task.Delay(settleMilliseconds);
                 }
 
+                // The trigger's refire gate uses event time. Each repeated scenario is a new event.
+                Task EventAsync(string body, int settleMilliseconds = 100)
+                    => LineAsync(FormattableString.Invariant($"[{DateTime.Now:HH:mm:ss.fff}] {body}"), settleMilliseconds);
+
+                Task<HostEnvelope?>? pendingFrame = null;
                 async Task<List<string>> DrawingsAsync(int expected)
                 {
                     var result = new List<string>();
@@ -282,11 +287,14 @@ internal sealed partial class HostScenarios
                     {
                         var remaining = until - DateTimeOffset.UtcNow;
                         if (remaining <= TimeSpan.Zero) break;
-                        using var cancellation = new CancellationTokenSource(remaining);
+                        // A collection window can end between the frame header and payload.
+                        // Keep the read alive for the next window.
+                        pendingFrame ??= HostFrameCodec.ReadAsync(pipe.Reader, CancellationToken.None).AsTask();
                         HostEnvelope? envelope;
-                        try { envelope = await HostFrameCodec.ReadAsync(pipe.Reader, cancellation.Token); }
-                        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { break; }
-                        if (envelope is null) throw new EndOfStreamException("U7b Host closed its pipe.");
+                        try { envelope = await pendingFrame.WaitAsync(remaining); }
+                        catch (TimeoutException) { break; }
+                        pendingFrame = null;
+                        if (envelope is null) throw new EndOfStreamException("Host pipe closed during the U7b probe.");
                         if (envelope.Type == HostMessageTypes.Diagnostic)
                             Assert(!envelope.Payload.GetRawText().Contains("ActorControl initialization observer", StringComparison.Ordinal),
                                 "The initialization observer threw: " + envelope.Payload.GetRawText());
@@ -322,7 +330,7 @@ internal sealed partial class HostScenarios
                     await Task.Delay(200);
                     foreach (var actor in new[] { "40018959", "4001895A" })
                     {
-                        await LineAsync($"[21:40:07.677] 273 111:{actor}:019D:40:80:0:0:");
+                        await EventAsync($"273 111:{actor}:019D:40:80:0:0:");
                         var drawings = await DrawingsAsync(includeUnnamed ? 1 : 0);
                         if (includeUnnamed)
                             Assert(drawings[0].Contains("Tag: U7b12_半场刀") && drawings[0].Contains("Omen: Fan180") &&
@@ -333,10 +341,10 @@ internal sealed partial class HostScenarios
                     foreach (var spread in new[] { true, false })
                     {
                         await LineAsync("DACT_U7B_RESET");
-                        await LineAsync("[21:38:41.638] 273 111:4001895C:019D:1:2:0:0:");
-                        await LineAsync("[21:38:42.000] 263 107:4001895C:BA98:100:100:0:0:");
-                        await LineAsync("[21:38:43.000] 27 1B:4001895C::0:0:02A2:");
-                        await LineAsync($"[21:38:44.000] 27 1B:10001234::0:0:{(spread ? "007F" : "0080") }:");
+                        await EventAsync("273 111:4001895C:019D:1:2:0:0:");
+                        await EventAsync("263 107:4001895C:BA98:100:100:0:0:");
+                        await EventAsync("27 1B:4001895C::0:0:02A2:");
+                        await EventAsync($"27 1B:10001234::0:0:{(spread ? "007F" : "0080")}:");
                         await LineAsync("DACT_U7B_INSPECT");
                         // The original resource emits the eight/two circles plus one personal arrow.
                         var drawings = await DrawingsAsync(includeUnnamed ? (spread ? 9 : 3) : 0);
@@ -362,10 +370,10 @@ internal sealed partial class HostScenarios
                             baseline);
                         await Task.Delay(150);
                         await LineAsync("DACT_U7B_RESET");
-                        await LineAsync($"[21:38:41.638] 273 111:{(spread ? "4001895C" : "4001895c")}:019D:1:2:0:0:", 0);
-                        await LineAsync("[21:38:42.000] 263 107:4001895C:BA98:100:100:0:0:", 0);
-                        await LineAsync("[21:38:43.000] 27 1B:4001895C::0:0:02A2:", 0);
-                        await LineAsync($"[21:38:44.000] 27 1B:10001234::0:0:{(spread ? "007F" : "0080")}:", 0);
+                        await EventAsync($"273 111:{(spread ? "4001895C" : "4001895c")}:019D:1:2:0:0:", 0);
+                        await EventAsync("263 107:4001895C:BA98:100:100:0:0:", 0);
+                        await EventAsync("27 1B:4001895C::0:0:02A2:", 0);
+                        await EventAsync($"27 1B:10001234::0:0:{(spread ? "007F" : "0080")}:", 0);
                         await Task.Delay(50);
                         if (delta)
                             await SendAsync(HostMessageTypes.FfxivEntityDelta, HostMessagePriority.State,
@@ -387,7 +395,8 @@ internal sealed partial class HostScenarios
                 Console.WriteLine($"U7b {(validateOrdering ? "v1.0.5 built-in conversion + late entity/action ordering" : "original Utils")}/phase/8-circle/2-circle/left/right chain passed.");
                 await SendAsync(HostMessageTypes.Shutdown, HostMessagePriority.Control,
                     new HostHealth("stopping", "U7b probe", DateTimeOffset.UtcNow));
-                await ReadUntilAsync(pipe, HostMessageTypes.ShutdownAck, 90);
+                if (pendingFrame is null || (await pendingFrame.WaitAsync(TimeSpan.FromSeconds(3)))?.Type != HostMessageTypes.ShutdownAck)
+                    await ReadUntilAsync(pipe, HostMessageTypes.ShutdownAck, 90);
                 await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
                 if (validateOrdering)
                 {

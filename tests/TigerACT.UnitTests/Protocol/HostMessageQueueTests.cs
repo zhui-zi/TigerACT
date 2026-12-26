@@ -43,6 +43,27 @@ public sealed class HostMessageQueueTests
     }
 
     [Fact]
+    public async Task ContinuousEntityUpdatesDoNotStarveCombatBatches()
+    {
+        using var queue = new BoundedHostMessageQueue();
+        var session = Guid.NewGuid().ToString("N");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 127; i++)
+            queue.TryEnqueue(HostEnvelope.Create(session, i + 1, HostMessageTypes.LogBatch, HostMessagePriority.Data, i));
+        int delivered = 0;
+        for (int i = 0; i < 254; i++)
+        {
+            queue.TryEnqueue(HostEnvelope.Create(session, i + 128, HostMessageTypes.FfxivEntityDelta, HostMessagePriority.State, i));
+            var frame = await queue.DequeueAsync(timeout.Token);
+            if (frame.Type == HostMessageTypes.LogBatch) Assert.Equal(delivered++, frame.Payload.GetInt32());
+            else Assert.Equal(i, frame.Payload.GetInt32());
+        }
+        Assert.Equal(127, delivered);
+        Assert.Equal(0, queue.DroppedDataMessages);
+    }
+
+    [Fact]
     public void LinesDuringCaptureRequireTheFollowingSnapshot()
     {
         var clock = new HostEntityEpochClock();

@@ -397,6 +397,7 @@ public sealed partial class Plugin
         bool localPlayerDead)
     {
         var identities = new Dictionary<string, ActPlayerIdentity>(StringComparer.OrdinalIgnoreCase);
+        ActPlayerIdentity? local = null;
         var localGameObject = objectTable.LocalPlayer;
         if (playerState.IsLoaded && !string.IsNullOrWhiteSpace(playerState.CharacterName))
         {
@@ -404,7 +405,7 @@ public sealed partial class Plugin
                 localGameObject?.Position.X ?? 0,
                 localGameObject?.Position.Y ?? 0,
                 localGameObject?.Position.Z ?? 0);
-            var identity = new ActPlayerIdentity(
+            local = new ActPlayerIdentity(
                 playerState.CharacterName,
                 playerState.HomeWorld.ValueNullable?.Name.ToString() ?? string.Empty,
                 playerState.ClassJob.ValueNullable?.Abbreviation.ToString() ?? string.Empty,
@@ -423,7 +424,6 @@ public sealed partial class Plugin
                 PositionZ = localPosition.Z,
                 Rotation = localGameObject?.Rotation ?? 0,
             };
-            identities[identity.DisplayName] = identity;
         }
 
         foreach (var (member, partyGroup) in PartyRosterReader.Read(partyList))
@@ -442,8 +442,9 @@ public sealed partial class Plugin
                 name,
                 member.World.ValueNullable?.Name.ToString() ?? string.Empty,
                 member.ClassJob.ValueNullable?.Abbreviation.ToString() ?? string.Empty,
-                (member.ContentId != 0 && member.ContentId == playerState.ContentId) ||
-                (member.EntityId != 0 && member.EntityId == playerState.EntityId),
+                member.ContentId != 0 && playerState.ContentId != 0
+                    ? member.ContentId == playerState.ContentId
+                    : member.EntityId is not (0 or 0xE0000000) && member.EntityId == playerState.EntityId,
                 member.MaxHP > 0 && member.CurrentHP == 0)
             {
                 EntityId = member.EntityId,
@@ -465,7 +466,46 @@ public sealed partial class Plugin
             identities[identity.DisplayName] = identity;
         }
 
-        return identities.Values.ToArray();
+        return CompletePartyRoster(local, identities.Values.ToArray());
+    }
+
+    internal static ActPlayerIdentity[] CompletePartyRoster(ActPlayerIdentity? local, ActPlayerIdentity[] members)
+    {
+        if (local is null) return members;
+        var index = Array.FindIndex(members, static member => member.IsLocalPlayer);
+        if (index < 0)
+        {
+            // During a transition only the name may be loaded. Never guess between worlds.
+            for (var i = 0; i < members.Length; i++)
+            {
+                var candidate = members[i];
+                if (!local.Name.Equals(candidate.Name, StringComparison.OrdinalIgnoreCase) ||
+                    (local.ContentId != 0 && candidate.ContentId != 0 && local.ContentId != candidate.ContentId) ||
+                    (local.EntityId is not (0 or 0xE0000000) && candidate.EntityId is not (0 or 0xE0000000) &&
+                     local.EntityId != candidate.EntityId) ||
+                    (local.WorldId != 0 && candidate.WorldId != 0 && local.WorldId != candidate.WorldId) ||
+                    (!string.IsNullOrWhiteSpace(local.World) && !string.IsNullOrWhiteSpace(candidate.World) &&
+                     !local.World.Equals(candidate.World, StringComparison.OrdinalIgnoreCase))) continue;
+                if (index >= 0) return members;
+                index = i;
+            }
+        }
+        if (index < 0) return [local, .. members];
+        var member = members[index];
+        if (index != 0) Array.Copy(members, 0, members, 1, index);
+        members[0] = member.IsLocalPlayer && !string.IsNullOrWhiteSpace(member.World) &&
+            !string.IsNullOrWhiteSpace(member.Job) && member.EntityId is not (0 or 0xE0000000) &&
+            member.ContentId != 0 ? member : member with
+        {
+            IsLocalPlayer = true,
+            World = string.IsNullOrWhiteSpace(member.World) ? local.World : member.World,
+            WorldId = member.WorldId == 0 ? local.WorldId : member.WorldId,
+            Job = string.IsNullOrWhiteSpace(member.Job) ? local.Job : member.Job,
+            JobId = member.JobId == 0 ? local.JobId : member.JobId,
+            EntityId = member.EntityId is 0 or 0xE0000000 ? local.EntityId : member.EntityId,
+            ContentId = member.ContentId == 0 ? local.ContentId : member.ContentId,
+        };
+        return members;
     }
 
     internal static IReadOnlyList<ActPlayerIdentity> BuildObservedPlayerIdentities(IObjectTable objectTable)

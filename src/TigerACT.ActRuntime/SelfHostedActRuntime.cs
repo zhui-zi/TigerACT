@@ -3533,7 +3533,8 @@ public sealed class SelfHostedActRuntime : IDisposable
                         effectiveDamageLedger.PrepareFinalSnapshot();
                         ObserveCommittedDamageEvents(identities);
                     }
-                    var resolved = ResolveEncounterCombatants(encounter, identities, cachedIdentities, activeEncounterPartyCapacity);
+                    var resolved = ResolveEncounterCombatants(encounter, identities, cachedIdentities,
+                        activeEncounterPartyCapacity, activeEncounterMode);
                     // Without action IDs the ledger may assign an ACT Limit Break to the caster as well.
                     // Keep both rosters and skill details on the same damage source for this snapshot.
                     var useActAttribution = limitBreakActionIds.Count == 0 &&
@@ -3736,31 +3737,24 @@ public sealed class SelfHostedActRuntime : IDisposable
         }
 
         static IReadOnlyList<ActCombatantSnapshot> MergeRows(IReadOnlyList<ActCombatantSnapshot> primaryRows,
-            IReadOnlyList<ActCombatantSnapshot> fallbackRows)
+            IReadOnlyList<ActCombatantSnapshot> fallbackRows, IReadOnlyList<ActCombatantSnapshot>? parsed = null)
         {
             var merged = primaryRows.ToList();
-            foreach (var fallbackCombatant in fallbackRows.Where(static combatant =>
+            foreach (var raw in fallbackRows.Where(static combatant =>
                          combatant.TotalDamage > 0))
             {
                 var index = merged.FindIndex(primaryCombatant =>
-                    string.Equals(
-                        primaryCombatant.Id,
-                        fallbackCombatant.Id,
-                        StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(
-                        primaryCombatant.Name,
-                        fallbackCombatant.Name,
-                        StringComparison.OrdinalIgnoreCase));
+                    string.Equals(primaryCombatant.Id, raw.Id, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(primaryCombatant.Name, raw.Name, StringComparison.OrdinalIgnoreCase));
+                if (index >= 0 && merged[index].TotalDamage > 0) continue;
+
+                // A missing ally can still have a complete ACT row, including healing
+                // and incoming damage. Only project players already in the fallback party.
+                var fallbackCombatant = parsed?.FirstOrDefault(row =>
+                    string.Equals(row.Id, raw.Id, StringComparison.OrdinalIgnoreCase)) ?? raw;
                 if (index < 0)
                 {
                     merged.Add(fallbackCombatant);
-                    continue;
-                }
-
-                if (merged[index].TotalDamage > 0)
-                {
-                    // ACT remains authoritative whenever it produced damage. Adding both
-                    // sources would double-count every normal action line.
                     continue;
                 }
 
@@ -3795,13 +3789,14 @@ public sealed class SelfHostedActRuntime : IDisposable
                 ? primary.EndTime
                 : fallback.EndTime;
         var mergedSummaries = MergeActions(primary.ActionSummaries, fallback.ActionSummaries);
+        var parsedPlayers = primary.ParsedPlayers is null && fallback.ParsedPlayers is null ? null
+            : MergeRows(primary.ParsedPlayers ?? primary.Combatants, fallback.ParsedPlayers ?? fallback.Combatants);
         return primary with
         {
             StartTime = startTime,
             EndTime = endTime,
-            Combatants = MergeRows(primary.Combatants, fallback.Combatants),
-            ParsedPlayers = primary.ParsedPlayers is null && fallback.ParsedPlayers is null ? null
-                : MergeRows(primary.ParsedPlayers ?? primary.Combatants, fallback.ParsedPlayers ?? fallback.Combatants),
+            Combatants = MergeRows(primary.Combatants, fallback.Combatants, parsedPlayers),
+            ParsedPlayers = parsedPlayers,
             ActionSummaries = mergedSummaries,
             DeathEvents = primary.DeathEvents.Count > 0 ? primary.DeathEvents : fallback.DeathEvents,
         };
@@ -3998,25 +3993,26 @@ public sealed class SelfHostedActRuntime : IDisposable
             EncounterData encounter,
             IReadOnlyList<ActPlayerIdentity> liveIdentities,
             IReadOnlyList<ActPlayerIdentity> cachedIdentities,
-            int partyCapacity)
+            int partyCapacity,
+            EncounterMode mode = EncounterMode.OpenWorld)
     {
         var partyIdentities = ResolvePartyIdentities(
             liveIdentities,
             cachedIdentities,
             partyCapacity);
-        var allies = encounter.GetAllies();
-        if (allies.Count == 0)
-        {
-            allies = encounter.Items.Values.ToList();
-        }
-
-        // ACT's relationship-based ally graph can contain pets and friendly NPCs. Dalamud's
-        // live and encounter-scoped party identities are the authoritative player whitelist.
-        // Limit Break remains a separate synthetic team-damage row for compatibility.
-        return allies
+        // Duty segments need all party slots even when ACT's ally graph is incomplete.
+        // Open-world pulls keep ACT's relationship filter.
+        var lookup = new ActPlayerIdentityResolver.Lookup(partyIdentities);
+        var duty = EncounterModePolicy.AccumulatesSegments(mode);
+        var combatants = duty && encounter.Items.Count > 0 ? encounter.Items.Values : encounter.GetAllies();
+        if (combatants.Count == 0) combatants = encounter.Items.Values;
+        return combatants
             .Select(combatant =>
             {
-                var identity = ActPlayerIdentityResolver.Resolve(partyIdentities, combatant.Name);
+                var identity = lookup.Resolve(combatant.Name);
+                if (duty && identity is not null && !string.IsNullOrWhiteSpace(identity.World) &&
+                    combatant.Name.Contains('@') && !combatant.Name.Equals(identity.DisplayName, StringComparison.OrdinalIgnoreCase))
+                    identity = null;
                 return (Combatant: combatant, Identity: identity);
             })
             .Where(item =>
@@ -4088,6 +4084,11 @@ public sealed class SelfHostedActRuntime : IDisposable
         for (var index = counter.ProcessedSwings; index < itemCount; index++)
         {
             var swing = allDamage.Items[index];
+            // Use one prefix for every rate, even if ACT's aggregate caches are stale.
+            var damage = (long)swing.Damage;
+            if (damage < 0 || (damage == 0 && !ActGlobals.blockIsHit)) continue;
+            counter.Hits++;
+            if (swing.Critical) counter.CriticalHits++;
             var isDirectHit = swing.Tags.TryGetValue("DirectHit", out var directHit) &&
                               string.Equals(directHit?.ToString(), "True", StringComparison.Ordinal);
             if (isDirectHit)
@@ -4102,7 +4103,6 @@ public sealed class SelfHostedActRuntime : IDisposable
             // Same rule as GetHighestDamageHit (the first of equal hits wins), continued from
             // the swings already seen. Rescanning every combatant's whole history for each
             // snapshot made a long fight slower the longer it ran.
-            var damage = (long)swing.Damage;
             if (damage > counter.HighestDamage)
             {
                 counter.HighestDamage = damage;
@@ -4115,8 +4115,8 @@ public sealed class SelfHostedActRuntime : IDisposable
         highestDamage = new HighestDamageHit(counter.HighestDamageAction, counter.HighestDamage);
 
         return new CombatantHitCounts(
-            Math.Max(0, combatant.Hits),
-            Math.Max(0, combatant.CritHits),
+            counter.Hits,
+            counter.CriticalHits,
             counter.DirectHits,
             counter.CriticalDirectHits);
     }
@@ -4199,6 +4199,10 @@ public sealed class SelfHostedActRuntime : IDisposable
         public AttackType Source { get; } = source;
 
         public int ProcessedSwings { get; set; }
+
+        public int Hits { get; set; }
+
+        public int CriticalHits { get; set; }
 
         public int DirectHits { get; set; }
 

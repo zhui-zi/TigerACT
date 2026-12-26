@@ -19,6 +19,7 @@ internal static class AllianceRosterSmokeTests
     internal static unsafe void Run()
     {
         ActGlobals.Init();
+        CheckPartialAllies();
         var memory = (GroupManager*)NativeMemory.AllocZeroed((nuint)sizeof(GroupManager));
         try
         {
@@ -104,6 +105,25 @@ internal static class AllianceRosterSmokeTests
             Console.WriteLine("Alliance roster: real eight-entry indexer contract, 24-player pipeline, A/B/C, 0/1/4/8 parties, vacancies, duplicates and small-group isolation passed.");
         }
         finally { NativeMemory.Free(memory); }
+    }
+
+    private static void CheckPartialAllies()
+    {
+        var local = new ActPlayerIdentity("Local", "Home", "BLM", true, false) { EntityId = 0x10000001 };
+        var healer = new ActPlayerIdentity("Healer", "Home", "SGE", false, false) { EntityId = 0x10000002 };
+        var encounter = new EncounterData(local.DisplayName, "Party fixture", false, null!);
+        foreach (var name in new[] { local.DisplayName, healer.DisplayName, "Healer@Other", "Outside@Other", "Pet", "Limit Break" })
+            encounter.Items.Add(name, new CombatantData(name, encounter));
+        encounter.SetAllies([encounter.Items[local.DisplayName]]);
+        var rows = SelfHostedActRuntime.ResolveEncounterCombatants(encounter, [local], [local, healer], 2,
+            EncounterMode.DutyAttempt);
+        Check(rows.Count == 3 && rows.Any(row => row.Identity == healer) &&
+              rows.Count(row => row.Identity is null) == 1, "Partial allies dropped a cached party member or Limit Break.");
+        var replacement = healer with { Name = "Outside", World = "Other", EntityId = 0x10000003 };
+        rows = SelfHostedActRuntime.ResolveEncounterCombatants(encounter, [local, replacement], [local, healer], 2,
+            EncounterMode.DutyAttempt);
+        Check(rows.Count == 3 && rows.Any(row => row.Identity == replacement) && rows.All(row => row.Identity != healer),
+            "A full party retained a departed player.");
     }
 
     private static IPartyMember Member(int id) => EntityServiceProxy.Create<IPartyMember>(new()

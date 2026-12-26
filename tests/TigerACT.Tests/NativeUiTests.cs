@@ -591,6 +591,7 @@ internal static class NativeUiTests
             for (var i = 0; i < 12; i++) { ImGui.NewFrame(); Draw("DrawMeter"); ImGui.Render(); }
             if ((float)Field("meterExpandProgress").GetValue(plugin)! != 0f) throw new Exception("Fold animation did not finish");
             Render("meter-folded", 0, true);
+            config.Meter.Height = 400;
             ClickMeter(452, 110);
             if ((bool)Field("meterCollapsed").GetValue(plugin)!) throw new Exception("Unfold failed");
             Render("meter-expanding", 0, true);
@@ -599,7 +600,21 @@ internal static class NativeUiTests
             for (var i = 0; i < 12; i++) { ImGui.NewFrame(); Draw("DrawMeter"); ImGui.Render(); }
             if ((float)Field("meterExpandProgress").GetValue(plugin)! != 1f) throw new Exception("Unfold animation did not finish");
             ClickMeter(50, 379);
-            if (config.Meter.SortMode != MeterSortMode.Dps) throw new Exception("DPS tab failed");
+            if (config.Meter.SortMode != MeterSortMode.Dps) throw new Exception("The expanded footer did not follow the eighth row.");
+            store.ResetCurrent();
+            Render("meter-waiting", 0, true);
+            ClickMeter(115, 196);
+            if (config.Meter.SortMode != MeterSortMode.Taken) throw new Exception("The empty meter did not fit the waiting message.");
+            string[] partyJobs = ["PLD", "BRD", "RDM", "SGE"];
+            store.UpdateCurrent(sample with
+            {
+                Combatants = sample.Combatants.Take(4).Select((c, i) => c with { Job = partyJobs[i] }).ToArray(),
+            });
+            Render("meter-four", 0, true);
+            ClickMeter(50, 275);
+            if (config.Meter.SortMode != MeterSortMode.Dps) throw new Exception("The meter did not grow to four rows.");
+            store.UpdateCurrent(sample);
+            config.Meter.Height = 0;
             ClickMeter(452, 110);
             for (var i = 0; i < 12; i++) { ImGui.NewFrame(); Draw("DrawMeter"); ImGui.Render(); }
             if ((float)Field("meterExpandProgress").GetValue(plugin)! != 0f) throw new Exception("DPS fold animation did not finish");
@@ -630,11 +645,18 @@ internal static class NativeUiTests
             if (config.Meter.Width != 565 || config.Meter.Height != 200) throw new Exception("Locked meter resized");
             config.Meter.IsLocked = false;
             config.Meter.ClickThroughWhenLocked = true;
+            config.Meter.DisplayScope = MeterDisplayScope.Self;
+            Render("meter-self", 0, true);
+            var selfCorner = initialPosition + new Vector2(559, 112);
+            DragMeter(selfCorner, selfCorner - new Vector2(85, 0));
+            if (config.Meter.Width != 480 || config.Meter.Height != 200)
+                throw new Exception("The one-row meter did not preserve its height limit during a width-only drag.");
+            config.Meter.DisplayScope = MeterDisplayScope.Party;
+            corner = initialPosition + new Vector2(474, 194);
             Render("meter-unlocked", 0, true);
             ClickMeter(corner.X, corner.Y);
             ClickMeter(corner.X, corner.Y);
             if (config.Meter.Height != 0) throw new Exception("Automatic height was not restored");
-            config.Meter.Width = 480;
             Render("meter-auto", 0, true);
             Console.WriteLine("PASS  Native meter corner drag, scroll, lock, single save and automatic height");
             var alliance = sample with
@@ -691,6 +713,7 @@ internal static class NativeUiTests
             Render("settings-scaled", 0, display: new(1380, 1080));
             io.FontGlobalScale = 1f;
             config.Meter.Layout = MeterLayout.Horizontal;
+            config.Meter.Height = 400;
             Render("horizontal", 0, true);
             config.Meter.BlurNames = true;
             io.AddMousePosEvent(110, 50);

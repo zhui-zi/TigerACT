@@ -12,9 +12,7 @@ namespace TigerACT.Infrastructure.Ipc;
 
 public sealed class HostIpcClient : IAsyncDisposable
 {
-    // The Host reader also replays startup-buffered events and runs plugin callbacks, so a
-    // busy but healthy reader may hold a frame for a while. Match the Host's own 15 s plugin
-    // startup limit and fault only a reader that is genuinely stuck.
+    // A full Host inbox can backpressure writes during plugin startup.
     private static readonly TimeSpan ReaderStallLimit = TimeSpan.FromSeconds(15);
     private readonly PluginLogger logger;
     private readonly Func<HostPermissionSnapshot> permissionSnapshot;
@@ -352,9 +350,8 @@ public sealed class HostIpcClient : IAsyncDisposable
             {
                 Sequence = Interlocked.Increment(ref sendSequence),
             };
-            // The pipes have no buffer, so a write completes only when the Host reads it.
-            // While its reader is stuck in a plugin callback, this write stays pending and
-            // the acknowledged sequence keeps matching the written one; time the write itself.
+            // When the Host stops reading, a pending write can stall before its sequence
+            // appears in the acknowledgement gap.
             Volatile.Write(ref pendingWriteStartedTicks, DateTimeOffset.UtcNow.UtcTicks);
             try
             {
@@ -737,6 +734,7 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
     private readonly Queue<HostEnvelope> silverDasherData = new();
     private readonly Dictionary<string, HostEnvelope> silverDasherState = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim available = new(0);
+    private bool stateSent;
     private long droppedDataMessages;
     private long droppedSilverDasherMessages;
     private bool disposed;
@@ -859,7 +857,7 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
             await available.WaitAsync(cancellationToken).ConfigureAwait(false);
             lock (syncRoot)
             {
-                while (TryTakeLocked(out var envelope))
+                if (TryTakeLocked(out var envelope))
                 {
                     // Discard stale messages here, where they are counted, instead of letting
                     // the writer skip them invisibly after a stalled Host read.
@@ -882,10 +880,12 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
             return true;
         }
 
-        if (state.Count > 0)
+        // A continuously refreshed entity snapshot must not starve the ordered log lane.
+        if (state.Count > 0 && (!stateSent || data.Count == 0))
         {
             var pair = state.First();
             state.Remove(pair.Key);
+            stateSent = true;
             envelope = pair.Value;
             return true;
         }
@@ -893,6 +893,7 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
         if (data.First is { } next)
         {
             data.RemoveFirst();
+            stateSent = false;
             envelope = next.Value;
             return true;
         }
@@ -968,6 +969,7 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
             control.Clear();
             data.Clear();
             state.Clear();
+            stateSent = false;
             silverDasherData.Clear();
             silverDasherState.Clear();
             while (available.Wait(0))

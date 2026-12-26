@@ -31,7 +31,7 @@ public sealed partial class Plugin
                     if (PrimaryButton("返回实时统计")) ReturnToLive();
                 }
                 ImGui.Dummy(new Vector2(0, 1f * UiScale));
-                Note("拖动悬浮窗标题栏可移动位置，拖动右下角调整尺寸，双击右下角恢复自动高度。");
+                Note("拖动标题栏移动悬浮窗。拖动右下角调整宽度和高度上限，双击右下角取消上限。");
             }
         }
 
