@@ -91,21 +91,19 @@ internal static class FflogsPhases
         return false;
     }
 
-    // Next for a live pull, which also knows the boss's HP and so can tell a Refilled phase.
-    // `lowestHp` is the caller's state for the pull (1 at the start): the least HP, as a fraction,
-    // the current phase's bosses have shown.
     internal static int Next(uint territory, int current, uint nameId, double hpFraction, ref double lowestHp)
     {
-        var next = Next(territory, current, id => id == nameId);
-        if (next != current)
+        if (!Fights.TryGetValue(territory, out var steps) || current <= 0 || current > steps.Length)
+            return current;
+
+        if (!steps[current - 1].Bosses.Contains(nameId))
         {
-            lowestHp = hpFraction;
+            var next = Advance(territory, current, nameId);
+            if (next != current) lowestHp = hpFraction;
             return next;
         }
 
-        if (!Fights.TryGetValue(territory, out var phases) || current < 1 || current > phases.Length ||
-            !phases[current - 1].Bosses.Contains(nameId)) return current;
-        if (current < phases.Length && phases[current].Refilled && phases[current].Bosses.Contains(nameId) &&
+        if (current < steps.Length && steps[current].Refilled && steps[current].Bosses.Contains(nameId) &&
             hpFraction - lowestHp >= RefillRise)
         {
             lowestHp = hpFraction;
@@ -116,24 +114,28 @@ internal static class FflogsPhases
         return current;
     }
 
-    // Pulls recorded before a fight had its table only kept the main boss names in order.
-    // Replaying them through the same rule, with the names this client gives those ids, recovers
-    // FFLogs' phase, except that names cannot show a Refilled phase (such a pull reads the phase
-    // before it). A pull none of whose names match (recorded in another client language) keeps
-    // its old count.
+    private static int Advance(uint territory, int current, uint nameId)
+        => Next(territory, current, candidate => candidate == nameId);
+
+    // Legacy records only contain localized boss names. Keep the count if none match.
     internal static ProgressionPull Restore(ProgressionPull pull, Func<uint, string?> bossName)
     {
-        if (pull.FflogsPhase > 0 || !Fights.TryGetValue(pull.TerritoryId, out var phases)) return pull;
+        if (pull.FflogsPhase > 0 || !Fights.ContainsKey(pull.TerritoryId)) return pull;
+
         var phase = 1;
-        var matched = false;
-        foreach (var boss in pull.Bosses)
+        var recognized = false;
+        foreach (var observed in pull.Bosses)
         {
-            bool IsBoss(uint id) => string.Equals(bossName(id)?.Trim(), boss.Trim(), StringComparison.OrdinalIgnoreCase);
-            // A P1 boss counts as a match too: a P1 wipe whose adds were each counted as a phase
-            // goes back to P1 instead of keeping that count.
-            matched = matched || phases.Any(candidate => candidate.Bosses.Any(IsBoss));
-            phase = Next(pull.TerritoryId, phase, IsBoss);
+            var name = observed.Trim();
+            phase = Next(pull.TerritoryId, phase, id =>
+            {
+                if (!string.Equals(bossName(id)?.Trim(), name, StringComparison.OrdinalIgnoreCase)) return false;
+                recognized = true;
+                return true;
+            });
         }
-        return matched || pull.Bosses.Count <= 1 ? pull with { FflogsPhase = phase } : pull;
+
+        if (!recognized && pull.Bosses.Count > 1) return pull;
+        return pull with { FflogsPhase = phase };
     }
 }

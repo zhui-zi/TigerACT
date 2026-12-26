@@ -31,9 +31,6 @@ internal static class TriggerEventOrderingSmokeTests
         await Case("combat-follows-earlier-logs", () => CombatFollowsEarlierLogsAsync(testRoot));
         await Case("combat-cycle-is-not-coalesced", () => CombatCycleIsNotCoalescedAsync(testRoot));
         await Case("noisy-combat-keeps-both-edges", () => NoisyCombatKeepsBothEdgesAsync(testRoot));
-        await Case("ordered-state-survives-data-overflow", OrderedStateSurvivesDataOverflowAsync);
-        await Case("expired-messages-are-counted", ExpiredMessagesAreCountedAsync);
-        await Case("entity-epochs-order-captures-after-lines", () => { EntityEpochsOrderCapturesAfterLines(); return Task.CompletedTask; });
         await Case("log-lines-name-the-next-entity-capture", () => LogLinesNameTheNextEntityCaptureAsync(testRoot));
         return failures;
     }
@@ -125,60 +122,6 @@ internal static class TriggerEventOrderingSmokeTests
         {
             await StopAsync(running);
         }
-    }
-
-    private static async Task OrderedStateSurvivesDataOverflowAsync()
-    {
-        using var queue = new BoundedHostMessageQueue();
-        var session = Guid.NewGuid().ToString("N");
-        queue.TryEnqueue(HostEnvelope.Create(session, 1, HostMessageTypes.ZoneChanged, HostMessagePriority.Data,
-            new HostZoneEvent(1238, "Kept", DateTimeOffset.UtcNow)));
-        for (var index = 0; index < HostProtocol.DataQueueCapacity + 16; index++)
-        {
-            queue.TryEnqueue(HostEnvelope.Create(session, index + 2, HostMessageTypes.LogBatch, HostMessagePriority.Data, new { index }));
-        }
-
-        var sent = await DrainAsync(queue);
-        Require(sent.Count(envelope => envelope.Type == HostMessageTypes.ZoneChanged) == 1,
-            "data back-pressure discarded an ordered zone change");
-    }
-
-    private static async Task ExpiredMessagesAreCountedAsync()
-    {
-        using var queue = new BoundedHostMessageQueue();
-        var session = Guid.NewGuid().ToString("N");
-        queue.TryEnqueue(HostEnvelope.Create(session, 1, HostMessageTypes.LogBatch, HostMessagePriority.Data,
-            new { value = "expired" }, deadline: DateTimeOffset.UtcNow.AddSeconds(-1)));
-        queue.TryEnqueue(HostEnvelope.Create(session, 2, HostMessageTypes.LogBatch, HostMessagePriority.Data,
-            new { value = "fresh" }));
-        var first = (await DrainAsync(queue)).FirstOrDefault();
-        Require(first?.Payload.GetProperty("value").GetString() == "fresh",
-            "an expired message was handed to the writer instead of being discarded by the queue");
-        Require(queue.DroppedDataMessages == 1,
-            $"an expired message was discarded without being counted (dropped={queue.DroppedDataMessages})");
-    }
-
-    // Player report: Triggernometry read a tether source's position before the capture that
-    // carried it had arrived. The clock is what lets the Host tell which capture a line needs.
-    private static void EntityEpochsOrderCapturesAfterLines()
-    {
-        var clock = new HostEntityEpochClock();
-        Require(!clock.IsCaptureAwaited, "a capture is awaited before any line was forwarded");
-        var first = clock.BeginCapture();
-        clock.MarkPublished(first);
-        var line = clock.RequireNextCapture();
-        Require(line == first + 1, "a line produced after a capture began must wait for the next one");
-        Require(clock.RequireNextCapture() == line, "lines produced between two captures share the next capture");
-        Require(clock.IsCaptureAwaited, "an unchanged object table would not be published for a waiting line");
-        var second = clock.BeginCapture();
-        Require(second == line, "the capture after the line does not carry the epoch the line waits for");
-        // A line produced while that capture is being read cannot be covered by it.
-        var during = clock.RequireNextCapture();
-        Require(during == second + 1, "a line produced during a capture was promised that same capture");
-        clock.MarkPublished(second);
-        Require(clock.IsCaptureAwaited, "the line produced during the capture lost its pending capture");
-        clock.MarkPublished(clock.BeginCapture());
-        Require(!clock.IsCaptureAwaited, "idle captures keep being published after every line was satisfied");
     }
 
     private static async Task LogLinesNameTheNextEntityCaptureAsync(string root)

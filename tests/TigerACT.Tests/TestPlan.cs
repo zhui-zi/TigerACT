@@ -8,9 +8,12 @@ internal sealed class TestPlan
     private sealed record Check(string Name, Func<Task> Run, string? Requires);
     private readonly List<Check> checks = [];
 
+    private static readonly string[] UnitGroups =
+        ["profile", "stats", "replay", "policy", "runtime", "audio", "runtime-compat", "plugins"];
+
     private static readonly Dictionary<string, string[]> Suites = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["quick"] = ["runner", "profile", "stats", "replay", "downloads", "policy"],
+        ["quick"] = ["runner", "unit", "profile", "stats", "replay", "downloads", "policy"],
         ["integration"] = ["audio", "ui", "upload", "raidboss", "host", "recovery", "simulant", "compat"],
         ["package"] = ["load", "downloads", "assets", "policy", "scanner"],
         ["release"] = ["quick", "runtime", "package", "integration"],
@@ -30,7 +33,7 @@ internal sealed class TestPlan
         Console.WriteLine("Groups: " + string.Join(' ', Catalog("").Select(c => c.Group).Distinct()));
     }
 
-    private static IEnumerable<(string Group, Check Test)> Catalog(string root)
+    private static IEnumerable<(string Group, Check Test)> Catalog(string root, IReadOnlySet<string>? groups = null)
     {
         var tests = new List<(string, Check)>();
         void Add(string group, string name, Func<Task> run, string? requires = null)
@@ -38,11 +41,13 @@ internal sealed class TestPlan
         void Sync(string group, string name, Action run)
             => Add(group, name, () => { run(); return Task.CompletedTask; });
 
+        var extensions = Environment.GetEnvironmentVariable("TIGERACT_TEST_EXTENSIONS") ?? Path.Combine(root, "extensions");
+        var child = new TestProcess(root, extensions);
         Sync("runner", "runner.selection", VerifySelection);
+        Add("unit", "unit.xunit", () => child.RunUnitAsync(UnitGroups, groups ?? new HashSet<string>()));
         Sync("profile", "profile.migration", () => ProfileTests.Run(root));
         Add("unload", "load.isolation", () => PackagedLoadTests.RunAsync(root));
         Sync("stats", "stats.incremental", () => IncrementalSnapshotTests.Run());
-        Sync("stats", "stats.meter", MeterPresentationTests.Run);
         Sync("stats", "stats.drilldown", CombatDrilldownSmokeTests.Run);
         Add("replay", "replay.roundtrip", () => LogReplayAndExportSmokeTests.RunAsync(root));
         Add("downloads", "downloads.integrity", () => RuntimeDownloadTests.RunAsync(root,
@@ -54,7 +59,6 @@ internal sealed class TestPlan
         Sync("runtime", "runtime.alliance", AllianceRosterSmokeTests.Run);
         Sync("runtime", "runtime.worker", CombatFrameWorkerTests.Run);
         Sync("runtime", "runtime.crowded", () => CrowdedEncounterSmokeTests.Run());
-        Sync("runtime", "runtime.reentry", EncounterTargetReentrySmokeTests.Run);
         Sync("runtime", "runtime.fallback", FallbackCombatEventSmokeTests.Run);
         Sync("runtime", "runtime.missing-status", MissingStatusManagerSmokeTests.Run);
         Sync("runtime", "runtime.reset", EncounterResetSmokeTests.Run);
@@ -68,13 +72,11 @@ internal sealed class TestPlan
         });
         Sync("sustained", "stress.30000-actions", () => CrowdedEncounterSmokeTests.Run(30000));
 
-        Sync("audio", "audio.routing", NativeAudioSmokeTests.Run);
+        Sync("audio", "audio.wasapi", NativeAudioSmokeTests.Run);
         Sync("ui", "ui.native", () => NativeUiTests.Run(root));
         Add("upload", "upload.local", () => FflogsUploadSmokeTests.RunAsync(root));
         Add("raidboss", "raidboss.webview", () => RaidbossTests.Run(root));
 
-        var extensions = Environment.GetEnvironmentVariable("TIGERACT_TEST_EXTENSIONS") ?? Path.Combine(root, "extensions");
-        var child = new TestProcess(root, extensions);
         var simulant = Path.Combine(extensions, "simulant", "Simulant.dll");
         string[] hostArguments = [];
         Add("assets", "package.assets", async () => hostArguments = await PackageTests.Run(root, extensions));
@@ -94,11 +96,13 @@ internal sealed class TestPlan
 
     internal static TestPlan Create(string[] args, string root)
     {
-        var catalog = Catalog(root).ToArray();
+        var groups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var catalog = Catalog(root, groups).ToArray();
         var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Select(string group)
         {
+            if (!groups.Add(group)) return;
             if (Suites.TryGetValue(group, out var members))
             {
                 foreach (var member in members) Select(member);
@@ -123,6 +127,7 @@ internal sealed class TestPlan
             else Select(arg);
         }
 
+        if (groups.Overlaps(UnitGroups)) selected.Add("unit.xunit");
         var plan = new TestPlan();
         plan.checks.AddRange(catalog.Select(c => c.Test).Where(c => selected.Contains(c.Name)));
         foreach (var path in files)
@@ -143,6 +148,10 @@ internal sealed class TestPlan
         if (quick.Count != Create(["quick", "stats", "QUICK"], "").checks.Count ||
             quick.Any(c => c.Name.StartsWith("host.") || c.Name.StartsWith("package.")))
             throw new InvalidOperationException("Default selection or deduplication failed.");
+        if (Create(["unit"], "").checks is not [{ Name: "unit.xunit" }] ||
+            Create(["stats", "replay"], "").checks.Count(c => c.Name == "unit.xunit") != 1 ||
+            Create(["ui"], "").checks.Any(c => c.Name == "unit.xunit"))
+            throw new InvalidOperationException("Invalid xUnit selection.");
         var all = Create(["all"], "").checks;
         var release = Create(["release"], "").checks;
         if (all.Select(c => c.Name).Distinct().Count() != Catalog("").Count() ||

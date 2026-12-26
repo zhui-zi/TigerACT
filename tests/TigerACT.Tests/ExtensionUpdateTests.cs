@@ -8,6 +8,7 @@ using Dalamud.Plugin.Services;
 using TigerACT.Compatibility.Cactbot;
 using TigerACT.Compatibility.PluginHost;
 using TigerACT.Infrastructure.Logging;
+using TigerACT.Infrastructure.Processes;
 using TigerACT.Infrastructure.Resources;
 using TigerACT.Infrastructure.Storage;
 using TigerACT.Plugin;
@@ -45,7 +46,7 @@ internal static class ExtensionUpdateTests
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
-    internal static async Task Run(string root, string files, PluginLogger logger)
+    internal static async Task Run(string root, string files, PluginLogger logger, ParserResources parser)
     {
         var paths = new PluginPaths(Path.Combine(root, "updater"));
         var server = new PublicationServer();
@@ -127,10 +128,11 @@ internal static class ExtensionUpdateTests
         var localized = Path.Combine(Installed(tn.Id).InstallDirectory, "zh-CN.triglations.xml");
         if (change == null || !File.ReadAllBytes(localized).SequenceEqual(translationUpdate) || !catalog.IsAllowedToLoad(Installed(tn.Id)))
             throw new Exception("Translation refresh failed");
-        await catalog.RestoreAsync(change, default);
+        config.BundledPluginDisclosureKeys[tn.Id] = await VerifyAutomaticRecoveryAsync(
+            paths, parser, change, config.BundledPluginDisclosureKeys[tn.Id], localized);
         if (!File.ReadAllBytes(localized).SequenceEqual(translation) || !catalog.IsAllowedToLoad(Installed(tn.Id)) ||
             config.BundledPluginDisclosureKeys[tn.Id] != oldKey) throw new Exception("Release rollback failed");
-        Console.WriteLine("PASS  Translation-only update, staged validation and rollback with original approval");
+        Console.WriteLine("PASS  Translation update, automatic rollback, original approval and Host restart");
 
         var sim = catalog.Plugins.Single(p => p.Id == "simulant");
         server.Publish("MnFeN/Simulant", "v99.0.0.0", "Simulant.dll", [1]);
@@ -167,4 +169,27 @@ internal static class ExtensionUpdateTests
         catch (OperationCanceledException) { }
     }
 
+    private static async Task<string> VerifyAutomaticRecoveryAsync(PluginPaths paths, ParserResources parser,
+        ExtensionBackup backup, string approval, string localized)
+    {
+        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var profile = new PluginConfiguration { EnableParsing = false, AutoStartParser = false };
+        var services = new UiFixtureServices(new DirectoryInfo(paths.ConfigDirectory), profile);
+        var constructor = typeof(Plugin).GetConstructors().Single();
+        using var plugin = (Plugin)constructor.Invoke(constructor.GetParameters()
+            .Select(p => services.Get(p.ParameterType)).ToArray());
+        FieldInfo Field(string name) => typeof(Plugin).GetField(name, fields)!;
+        await ((Task)Field("startup").GetValue(plugin)!).WaitAsync(TimeSpan.FromSeconds(10));
+        Field("parserResources").SetValue(plugin, parser);
+        profile.BundledPluginDisclosureKeys[backup.Id] = approval;
+        File.Delete(localized);
+        var operation = new ExtensionOperation();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var start = typeof(Plugin).GetMethod("StartUpdatedExtensionsAsync", fields)!;
+        await (Task)start.Invoke(plugin, [new[] { backup }, timeout.Token, operation])!;
+        var host = (ActHostSupervisor?)Field("hostSupervisor").GetValue(plugin);
+        if (host?.Snapshot.StartupStage(backup.Id)?.State != "success" || operation.UpdateWarning == null)
+            throw new Exception("Extension did not restart after automatic rollback");
+        return profile.BundledPluginDisclosureKeys[backup.Id];
+    }
 }

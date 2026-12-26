@@ -1,131 +1,19 @@
 using System.Text;
 using TigerACT.ActRuntime;
-using TigerACT.Core.Models;
-using TigerACT.Core.State;
-using TigerACT.Meter;
 using TigerACT.Parser;
-using TigerACT.Plugin;
-using TigerACT.UI;
+using TigerACT.Protocol;
 
-// Verifies encounter text export, chat command sanitization & UTF-8 splitting,
-// MeterService quick history switching + auto-return-to-live, offline ACT Network_*.log
-// importing/splitting/trimming, and LogReplayController playback & live-combat guard.
 internal static class LogReplayAndExportSmokeTests
 {
     private static readonly DateTimeOffset BaseTime = new(2026, 12, 5, 14, 0, 0, TimeSpan.FromHours(8));
 
     internal static async Task RunAsync(string testRoot)
     {
-        VerifyTextExporterAndChatSafety();
-        VerifyMeterQuickHistorySwitching();
         VerifyOwnership();
+        await VerifyIdentityAndInterruptionAsync(testRoot);
         await VerifyLogImporterAndSinglePullExportAsync(testRoot);
         await VerifyLogReplayControllerAsync(testRoot);
-        Console.WriteLine("Log import/replay & meter export/history-switch: exporter presets, privacy masking, chat UTF-8 split, quick history switch, offline Network_*.log import/trim and replay passed.");
-    }
-
-    private static void VerifyTextExporterAndChatSafety()
-    {
-        var config = new PluginConfiguration();
-        var text = new UiText();
-        var encounter = NativeUiTests.Sample();
-
-        var summary = EncounterTextExporter.Format(encounter, config.Meter, text, preset: EncounterExportPreset.PartySummary);
-        Check(summary.Contains('[') && summary.Contains(" | "), "Party summary should contain header and player separators.");
-        Check(!summary.Contains('\n'), "Party summary must be single-line.");
-
-        var multiline = EncounterTextExporter.Format(encounter, config.Meter, text, preset: EncounterExportPreset.PartyMultiline);
-        Check(multiline.Contains('\n'), "Party multiline export should span multiple lines.");
-
-        var self = EncounterTextExporter.Format(encounter, config.Meter, text, preset: EncounterExportPreset.SelfOnly);
-        Check(self.Contains("死亡", StringComparison.Ordinal), "Self summary should include KO count.");
-
-        var healer = EncounterTextExporter.Format(encounter, config.Meter, text, preset: EncounterExportPreset.HealerSummary);
-        Check(healer.Contains("HPS", StringComparison.Ordinal), "Healer summary should include HPS label.");
-
-        var custom = EncounterTextExporter.Format(
-            encounter,
-            config.Meter,
-            text,
-            preset: EncounterExportPreset.Custom,
-            customTemplate: "CUSTOM {title} ({duration}): {rows}",
-            customRowTemplate: "{rank}:{job}={rate}");
-        Check(custom.StartsWith("CUSTOM ", StringComparison.Ordinal) && custom.Contains('='), "Custom template failed to expand.");
-
-        // Privacy masking must hide original player names in exported output.
-        var originalNonLocal = encounter.Combatants.First(static c => !c.IsLocalPlayer && !MeterService.IsLimitBreak(c)).Name;
-        config.Meter.PlayerIdentityMode = PlayerIdentityMode.Anonymous;
-        var masked = EncounterTextExporter.Format(encounter, config.Meter, text, preset: EncounterExportPreset.PartySummary);
-        Check(!masked.Contains(originalNonLocal, StringComparison.OrdinalIgnoreCase),
-            "Anonymous identity mode leaked a real player name during export.");
-        config.Meter.PlayerIdentityMode = PlayerIdentityMode.Original;
-
-        // Chat command splitting must enforce UTF-8 byte budget and whitelisted prefixes.
-        var chatLines = EncounterTextExporter.BuildChatCommands(
-            encounter,
-            config.Meter,
-            text,
-            GameChatChannel.Echo,
-            preset: EncounterExportPreset.PartySummary,
-            maxUtf8Bytes: 150);
-        Check(chatLines.Count is >= 1 and <= EncounterTextExporter.MaximumChatLinesPerExport,
-            $"Expected 1..{EncounterTextExporter.MaximumChatLinesPerExport} chat lines, got {chatLines.Count}.");
-        foreach (var line in chatLines)
-        {
-            Check(line.StartsWith("/e ", StringComparison.Ordinal), $"Unexpected chat prefix: {line}");
-            Check(EncounterTextExporter.IsAllowedChatCommand(line), $"Generated chat command failed whitelist check: {line}");
-            Check(Encoding.UTF8.GetByteCount(line) <= 150, $"Chat command exceeded byte budget: {Encoding.UTF8.GetByteCount(line)}");
-        }
-
-        Check(!EncounterTextExporter.IsAllowedChatCommand("/shutdown now"), "Non-chat command must be rejected.");
-        Check(!EncounterTextExporter.IsAllowedChatCommand("/e hello\n/logout"), "Multiline injection must be rejected.");
-        // Combat numbers are never posted where other players read them.
-        foreach (var shared in new[] { "/p 1. PLD 10k", "/a 1. PLD 10k", "/fc 1. PLD 10k", "/cwls1 1. PLD 10k" })
-            Check(!EncounterTextExporter.IsAllowedChatCommand(shared), $"Export must not post to a shared channel: {shared}");
-    }
-
-    private static void VerifyMeterQuickHistorySwitching()
-    {
-        var store = new EncounterStateStore();
-        var settings = new MeterSettings { AutoReturnToLiveOnCombat = true };
-        var meter = new MeterService(store, () => settings);
-
-        var pull1 = CreateSimpleEncounter("Boss A", BaseTime.AddMinutes(-10), active: false, damage: 100_000);
-        var pull2 = CreateSimpleEncounter("Boss A", BaseTime.AddMinutes(-5), active: false, damage: 200_000);
-        var folder = pull2 with { Id = Guid.NewGuid(), SegmentRecords = [pull1, pull2] };
-        var openWorld = CreateSimpleEncounter("Striking Dummy", BaseTime.AddMinutes(-2), active: false, damage: 50_000);
-        store.Replace(openWorld, [folder, openWorld]);
-
-        var options = meter.GetQuickHistoryOptions();
-        Check(options.Count == 3, $"Expected 3 flattened quick history options, got {options.Count}.");
-        Check(options[0].EncounterId == pull2.Id && options[1].EncounterId == pull1.Id && options[2].EncounterId == openWorld.Id,
-            "Quick history options should list duty folder pulls newest-first followed by subsequent entries.");
-
-        Check(meter.SelectHistoryEncounter(pull1.Id), "Selecting pull1 from history failed.");
-        Check(meter.IsViewingHistory && meter.DisplayEncounter?.Id == pull1.Id,
-            "MeterService should display the pinned historical pull.");
-
-        // Auto-return to live when a new active pull begins.
-        var livePull = CreateSimpleEncounter("Boss B", BaseTime, active: true, damage: 15_000);
-        store.UpdateCurrent(livePull);
-        Check(meter.DisplayEncounter?.Id == livePull.Id && !meter.IsViewingHistory,
-            "MeterService should auto-return to live when a new active combat starts.");
-
-        // Pin external replay encounter and verify clearing it returns to live.
-        meter.PinExternalEncounter(pull2, isReplay: true);
-        Check(meter.IsViewingReplay && meter.DisplayEncounter?.Id == pull2.Id,
-            "MeterService should display pinned replay encounter.");
-        meter.ClearReplayEncounter();
-        Check(!meter.IsViewingReplay && meter.DisplayEncounter?.Id == livePull.Id,
-            "Clearing replay should restore the live encounter.");
-
-        // When AutoReturnToLiveOnCombat is false, a new combat should not override pinned history.
-        settings.AutoReturnToLiveOnCombat = false;
-        meter.SelectHistoryEncounter(pull1.Id);
-        var livePull2 = CreateSimpleEncounter("Boss C", BaseTime.AddMinutes(1), active: true, damage: 25_000);
-        store.UpdateCurrent(livePull2);
-        Check(meter.DisplayEncounter?.Id == pull1.Id && meter.IsViewingHistory,
-            "AutoReturnToLiveOnCombat=false should preserve historical selection.");
+        Console.WriteLine("PASS  Log import, pet and limit break attribution, single-pull export, and replay");
     }
 
     private static async Task VerifyLogImporterAndSinglePullExportAsync(string testRoot)
@@ -206,18 +94,8 @@ internal static class LogReplayAndExportSmokeTests
         Check(overlayDispatchEnded == 1,
             $"A replay that fed overlays must hand them the live zone and player back once (got {overlayDispatchEnded}).");
 
-        // Only zone and primary-player lines keep their type when replayed into OverlayPlugin;
-        // director wipes, combat state and the rest go out as plain lines, so OverlayPlugin
-        // cannot end the live ACT encounter on an old fight's wipe.
-        Check(SelfHostedActRuntime.ReplayDetectedType($"01|{BaseTime:O}|04D6|Futures Rewritten (Ultimate)|x") == 1 &&
-              SelfHostedActRuntime.ReplayDetectedType($"02|{BaseTime:O}|10000001|Alice|x") == 2,
-            "Replayed zone and primary-player lines must keep their type.");
         Check(SelfHostedActRuntime.CanDispatchReplayToOverlayPlugin,
             "Replay reaches OverlayPlugin through FormActMain's two log-event delegates; they must be readable.");
-        foreach (var plain in new[] { "00", "21", "33", "260", "261", "abc" })
-            Check(SelfHostedActRuntime.ReplayDetectedType($"{plain}|{BaseTime:O}|40000010|x") == 0,
-                $"Replayed line type {plain} must reach OverlayPlugin as a plain line.");
-
         // Verify timestamp rebasing produced recent timestamps rather than the synthetic log's timestamp.
         var lastLine = dispatched[^1].Line;
         Check(NetworkLogImporter.TryParseLogLineHeader(lastLine, out _, out var rebasedTime, out _),
@@ -231,6 +109,85 @@ internal static class LogReplayAndExportSmokeTests
         controller.NotifyLiveCombatStarted();
         Check(controller.Status.State == LogReplayState.Stopped, "Live combat start must stop active replay when StopOnLiveCombat=true.");
         Check(clearedCount >= 1, "Stopping replay on live combat should invoke onReplayCleared.");
+    }
+
+    private static async Task VerifyIdentityAndInterruptionAsync(string root)
+    {
+        var lines = BuildSyntheticTwoPullLog().Select(line => line.Replace("Bob", "Alice", StringComparison.Ordinal)
+            .Replace("Alice|18|64|00000000|00|Carbuncle", "Alice|18|64|00000000|00|Tonberry", StringComparison.Ordinal)).ToList();
+        var pull = NetworkLogImporter.ImportLines(lines).Encounters[0];
+        var record = ActEncounterMapper.Map(pull.Snapshot);
+        Check(record.TerritoryId == 1238 && record.Combatants.Count == 2, "Lost imported territory or a same-name player.");
+        var sam = record.Combatants.Single(c => c.Name == "Alice@Carbuncle");
+        var whm = record.Combatants.Single(c => c.Name == "Alice@Tonberry");
+        Check(sam.TotalDamage == 95000 && sam.TotalHealing == 0 && whm.TotalDamage == 0 && whm.TotalHealing == 50000,
+            "Cross-world damage or healing merged.");
+        Check(record.ActionSummaries.Any(a => a.CombatantId == sam.Id) &&
+            record.ActionSummaries.Any(a => a.CombatantId == whm.Id), "Same-name skill rows merged.");
+
+        var late = lines.ToList();
+        var headers = late.GetRange(2, 2);
+        late.RemoveRange(2, 2);
+        late.InsertRange(8, headers);
+        var latePull = NetworkLogImporter.ImportLines(late).Encounters[0];
+        VerifyLateIdentity(latePull.Snapshot);
+        ActEncounterSnapshot? lastPreview = null;
+        using (var player = new LogReplayController((_, _, _, _) => { }, view => lastPreview = view))
+        {
+            player.StartFromLines(late, latePull, new LogReplayOptions(Speed: 0));
+            await player.WaitForCompletionAsync();
+            VerifyLateIdentity(lastPreview ?? throw new Exception("No final replay snapshot."));
+        }
+
+        static void VerifyLateIdentity(ActEncounterSnapshot snapshot)
+        {
+            var sam = snapshot.Combatants.Single(c => c.Name == "Alice@Carbuncle");
+            var whm = snapshot.Combatants.Single(c => c.Name == "Alice@Tonberry");
+            Check(sam.TotalDamageTaken == 180000 && sam.TotalDamage == 95000 && sam.Job == "SAM" &&
+                whm.TotalHealing == 50000 && whm.Job == "WHM", "Late player headers split combat totals.");
+            var death = snapshot.DeathEvents.Single();
+            Check(death.CombatantId == sam.Id && death.RecapEvents!.Any(row => row.SourceId == whm.Id) &&
+                snapshot.ActionSummaries.All(row => row.CombatantId == sam.Id || row.CombatantId == whm.Id),
+                "Late player headers split death recaps or skills.");
+        }
+
+        var pet = lines.Select(line => line.StartsWith("25|", StringComparison.Ordinal)
+            ? line.Replace("10000001|Alice", "40002000|Pet", StringComparison.Ordinal) : line).ToList();
+        pet.Insert(4, lines[2].Replace("10000001|Alice|22|64|00000000", "40002000|Pet|00|64|10000001", StringComparison.Ordinal));
+        var mapped = ActEncounterMapper.Map(NetworkLogImporter.ImportLines(pet).Encounters[0].Snapshot);
+        Check(mapped.TotalDeaths == 0 && mapped.DeathEvents.Count == 0, "A pet death was counted as a player death.");
+
+        var marker = $"251|{BaseTime:O}|{FflogsCaptureGuard.FormatLogMarkerMessage("Fallback", null, false)}|hash";
+        var source = Path.Combine(root, "capture.log");
+        var target = Path.Combine(root, "selection.log");
+        foreach (var input in new[] { lines.Append(marker), lines.Prepend(marker) })
+        {
+            await File.WriteAllLinesAsync(source, input);
+            var selected = (await NetworkLogImporter.ImportFileAsync(source)).Encounters[0];
+            await NetworkLogImporter.ExportEncounterLogAsync(source, selected, target);
+            Check(FflogsCaptureGuard.ContainsNonOpcodeCaptureMarker(target), "Single-fight export lost the capture restriction.");
+            File.Delete(target);
+        }
+
+        var hostEnded = 0;
+        ActEncounterSnapshot? preview = null;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var replay = new LogReplayController((_, line, _, _) =>
+        {
+            if (!line.StartsWith("24|", StringComparison.Ordinal)) return;
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        }, view => preview = view, onHostDispatchEnded: () => hostEnded++);
+        replay.StartFromLines(lines, pull, new LogReplayOptions(Speed: 0, DispatchToExternalHosts: true));
+        Check(entered.Wait(TimeSpan.FromSeconds(5)), "Replay did not reach its first damage tick.");
+        replay.NotifyLiveCombatStarted();
+        release.Set();
+        await replay.WaitForCompletionAsync();
+        Check(hostEnded == 1 && !replay.IsDispatchingToHosts, "Live takeover did not retire the replay session.");
+        Check(!replay.IsRunning && replay.Status.State == LogReplayState.Stopped, "A late line reactivated the stopped replay.");
+        Check(preview is not null && ActEncounterMapper.Map(preview).Duration == preview.CombatDuration,
+            "A historical preview used wall time.");
     }
 
     private static void VerifyOwnership()
@@ -305,32 +262,6 @@ internal static class LogReplayAndExportSmokeTests
         => $"{type}|{time:O}|{sourceId}|{sourceName}|{actionIdHex}|{actionName}|{targetId}|{targetName}|" +
            $"{flagsHex}|{valueHex}|0|0|0|0|0|0|0|0|0|0|0|0|0|0|" +
            $"{targetHp}|{targetMaxHp}|10000|10000|||0|0|0|0|100000|100000|10000|10000|||0|0|0|0|{packetId}|0|1|deadbeef";
-
-    private static Encounter CreateSimpleEncounter(string enemyName, DateTimeOffset startTime, bool active, long damage)
-    {
-        var combatant = new Combatant(
-            "Alice",
-            "Alice",
-            "SAM",
-            IsLocalPlayer: true,
-            TotalDamage: damage,
-            TotalHealing: 0,
-            Deaths: 0,
-            Dps: damage / 60.0,
-            Rdps: damage / 60.0);
-        return new Encounter(
-            Guid.NewGuid(),
-            startTime,
-            active ? null : startTime.AddMinutes(1),
-            "Test Zone",
-            enemyName,
-            [combatant],
-            [],
-            [])
-        {
-            CombatDuration = TimeSpan.FromMinutes(1),
-        };
-    }
 
     private static void Check(bool condition, string message)
     {

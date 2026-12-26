@@ -23,6 +23,7 @@ public sealed class FflogsUploadService : IDisposable
     private readonly CancellationTokenSource lifetime = new();
     private readonly object sync = new();
     private FflogsUploadStatus status = SignedOut;
+    private long statusRevision;
     private FflogsUploadEngine? engine;
     private Task? statusPoll;
     private long lastStatusPoll;
@@ -36,6 +37,10 @@ public sealed class FflogsUploadService : IDisposable
     private string? markerScanPath;
     private long markerScanOffset;
     private bool markerScanFound;
+    private DateTime markerFileCreated;
+    private DateTime markerFileWritten;
+    private long markerFileLength;
+    private readonly byte[] markerTail = new byte[128];
 
     // resolveEngine fetches the verified V8 runtime and reports download progress in percent.
     public FflogsUploadService(
@@ -99,7 +104,11 @@ public sealed class FflogsUploadService : IDisposable
     {
         if (helper.ProcessId == 0)
         {
-            lock (sync) status = SignedOut;
+            lock (sync)
+            {
+                status = SignedOut;
+                statusRevision++;
+            }
             return;
         }
 
@@ -198,6 +207,22 @@ public sealed class FflogsUploadService : IDisposable
             }, token).ConfigureAwait(false), options);
         }, cancellationToken);
 
+    public Task<IReadOnlyList<FflogsUploadFight>> PrepareEncounterAsync(string directory, DateTimeOffset start,
+        DateTimeOffset end, CancellationToken cancellationToken = default)
+        => RunAsync(async token =>
+        {
+            EnsureActiveCaptureAllowsUpload();
+            var answer = await SendAsync(new FflogsUploadRequest
+            {
+                Operation = FflogsUploadProtocol.PrepareEncounter,
+                LogDirectory = directory,
+                EncounterStartUnixMs = start.ToUnixTimeMilliseconds(),
+                EncounterEndUnixMs = end.ToUnixTimeMilliseconds(),
+                Engine = await EnsureEngineAsync(token).ConfigureAwait(false),
+            }, token).ConfigureAwait(false);
+            return answer.Fights ?? [];
+        }, cancellationToken);
+
     public Task<FflogsUploadResult> UploadEncounterAsync(
         string logDirectory,
         DateTimeOffset encounterStart,
@@ -259,14 +284,21 @@ public sealed class FflogsUploadService : IDisposable
         }
     }
 
-    // The newest log is polled every few seconds while the FFLogs page is open and keeps growing
-    // all evening (hundreds of MB after a long night). Remember how far it was read and scan only
-    // the lines added since; a marker, once seen, stays, because the log is only appended to.
-    private bool ScanNewestLogForMarker(string path)
+    // A log rotation may reuse the same path. Resume only on an append to the known file.
+    internal bool ScanNewestLogForMarker(string path)
     {
         lock (markerScanLock)
         {
-            if (!string.Equals(markerScanPath, path, StringComparison.OrdinalIgnoreCase))
+            var file = new FileInfo(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1);
+            // Windows can reuse creation times when a file is rotated under the same name.
+            var count = (int)Math.Min(markerScanOffset, markerTail.Length);
+            Span<byte> tail = stackalloc byte[count];
+            if (!string.Equals(markerScanPath, path, StringComparison.OrdinalIgnoreCase) ||
+                file.CreationTimeUtc != markerFileCreated || file.Length < markerFileLength ||
+                file.LastWriteTimeUtc != markerFileWritten && (markerScanFound || file.Length == markerFileLength) ||
+                count > 0 && (RandomAccess.Read(stream.SafeFileHandle, tail, markerScanOffset - count) != count ||
+                    !tail.SequenceEqual(markerTail.AsSpan(0, count))))
             {
                 markerScanPath = path;
                 markerScanOffset = 0;
@@ -275,9 +307,15 @@ public sealed class FflogsUploadService : IDisposable
 
             if (!markerScanFound)
             {
-                markerScanFound = FflogsCaptureGuard.ContainsNonOpcodeCaptureMarkerSince(path, ref markerScanOffset);
+                markerScanFound = FflogsCaptureGuard.ContainsNonOpcodeCaptureMarkerSince(stream, ref markerScanOffset);
+                count = (int)Math.Min(markerScanOffset, markerTail.Length);
+                stream.Position = markerScanOffset - count;
+                stream.ReadExactly(markerTail.AsSpan(0, count));
             }
 
+            markerFileCreated = file.CreationTimeUtc;
+            markerFileWritten = file.LastWriteTimeUtc;
+            markerFileLength = file.Length;
             return markerScanFound;
         }
     }
@@ -289,13 +327,31 @@ public sealed class FflogsUploadService : IDisposable
         => RunAsync(async token =>
         {
             EnsureActiveCaptureAllowsUpload();
-            await SendAsync(new FflogsUploadRequest
+            var engine = await EnsureEngineAsync(token).ConfigureAwait(false);
+            var session = Guid.NewGuid();
+            try
             {
-                Operation = FflogsUploadProtocol.LiveStart,
-                LogDirectory = logDirectory,
-                Options = options,
-                Engine = await EnsureEngineAsync(token).ConfigureAwait(false),
-            }, token).ConfigureAwait(false);
+                await SendAsync(new FflogsUploadRequest
+                {
+                    Operation = FflogsUploadProtocol.LiveStart,
+                    LiveSessionId = session,
+                    LogDirectory = logDirectory,
+                    Options = options,
+                    Engine = engine,
+                }, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested && !lifetime.IsCancellationRequested)
+            {
+                // The helper may have committed the start immediately before the pipe closed.
+                if (helper.ProcessId != 0)
+                    await SendAsync(new FflogsUploadRequest
+                    {
+                        Operation = FflogsUploadProtocol.LiveStop,
+                        LiveSessionId = session,
+                    }, lifetime.Token).ConfigureAwait(false);
+                throw;
+            }
             return true;
         }, cancellationToken);
 
@@ -359,6 +415,9 @@ public sealed class FflogsUploadService : IDisposable
     private async Task<FflogsUploadResponse> SendAsync(FflogsUploadRequest request, CancellationToken cancellationToken)
     {
         FflogsUploadResponse? answer;
+        var polling = request.Operation == FflogsUploadProtocol.Status;
+        long revision;
+        lock (sync) revision = statusRevision;
         var pipe = await helper.ConnectAsync(cancellationToken).ConfigureAwait(false);
         await using (pipe.ConfigureAwait(false))
         {
@@ -383,13 +442,19 @@ public sealed class FflogsUploadService : IDisposable
             }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (answer is null)
         {
             throw new FflogsUploadException(FflogsUploadProtocol.Failed,
                 "The FFLogs upload helper closed the connection without an answer.");
         }
 
-        lock (sync) status = answer.Status;
+        lock (sync)
+        {
+            // A poll started before login or stop may arrive after that operation completes.
+            if (!polling || revision == statusRevision) status = answer.Status;
+            if (!polling) statusRevision++;
+        }
         if (answer.ErrorCode is not null)
             throw new FflogsUploadException(answer.ErrorCode, answer.ErrorMessage ?? answer.ErrorCode);
         return answer;

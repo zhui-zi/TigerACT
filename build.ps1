@@ -4,6 +4,7 @@ param(
     [string]$DalamudPath = $env:DALAMUD_HOME,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'dist'),
     [switch]$Test,
+    [switch]$Coverage,
     [ValidateNotNullOrEmpty()][string[]]$TestGroup,
     [switch]$Source
 )
@@ -66,9 +67,28 @@ function Restore-ParserReferences {
     finally { $client.Dispose() }
 }
 
+function Invoke-UnitCoverage([string]$ResultsDirectory) {
+    $unitProject = 'tests\TigerACT.UnitTests\TigerACT.UnitTests.csproj'
+    $settings = 'tests\TigerACT.UnitTests\coverlet.runsettings'
+    Invoke-CheckedProgram 'dotnet' @('test', $unitProject, '-c', 'Debug', '--nologo',
+        "-p:DalamudLibPath=$env:DALAMUD_HOME\", '--settings', $settings,
+        '--collect', 'XPlat Code Coverage', '--results-directory', $ResultsDirectory)
+    $reports = @(Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -Filter 'coverage.cobertura.xml')
+    if ($reports.Count -ne 1) { throw 'Expected one Cobertura report.' }
+    $reportData = ([xml](Get-Content -LiteralPath $reports[0].FullName -Raw)).coverage
+    foreach ($name in 'TigerACT','TigerACT.ActRuntime','TigerACT.Protocol','TigerACT.Host') {
+        if ($name -notin $reportData.packages.package.name) { throw "Missing coverage for $name" }
+    }
+    if ([int]$reportData.'lines-covered' -le 0) { throw 'No lines covered.' }
+    $folder = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'artifacts\coverage'))
+    Copy-Item -LiteralPath $reports[0].FullName -Destination $folder.FullName -Force
+    Write-Output "Unit coverage: $($reportData.'lines-covered')/$($reportData.'lines-valid') lines, $($reportData.'branches-covered')/$($reportData.'branches-valid') branches"
+    Write-Output (Join-Path $folder.FullName 'coverage.cobertura.xml')
+}
+
 function New-SourceArchive([string]$Destination) {
     $source = Get-ChildItem -LiteralPath 'src','vendor','tests','assets','scripts' -Force -File -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { [IO.Path]::GetRelativePath($PSScriptRoot, $_.FullName) -notmatch '(^|[\\/])(bin|obj|\.git|\.vs|node_modules|external_dependencies)[\\/]|(\.suo|\.user|\.log)$' }
+        Where-Object { [IO.Path]::GetRelativePath($PSScriptRoot, $_.FullName) -notmatch '(^|[\\/])(bin|obj|TestResults|\.git|\.vs|node_modules|external_dependencies)[\\/]|(\.suo|\.user|\.log)$' }
     $rootFiles = Get-Item -LiteralPath '.gitignore','TigerACT.slnx','build.ps1','Directory.Build.props','global.json','LICENSE','README.md'
     $zip = [IO.Compression.ZipFile]::Open($Destination, 'Create')
     try {
@@ -80,6 +100,7 @@ function New-SourceArchive([string]$Destination) {
     finally { $zip.Dispose() }
 }
 
+if ($Coverage -and ($TestGroup -or $Test -or $Source)) { throw '-Coverage runs unit coverage separately.' }
 if ($TestGroup -and ($Test -or $Source)) { throw '-TestGroup runs selected checks only. Use -Test for a release build.' }
 if (-not $IsWindows) { throw 'Windows x64 is required.' }
 if (-not $DalamudPath) {
@@ -100,12 +121,16 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $env:DALAMUD_HOME = (Resolve-Path -LiteralPath $DalamudPath).Path.TrimEnd('\')
     Restore-ParserReferences
-    $project = if ($Test -or $TestGroup) { 'TigerACT.slnx' } else { 'src\TigerACT\TigerACT.csproj' }
-    $buildArgs = @('build', $project, '-c', 'Release', '--nologo', "-p:DalamudLibPath=$env:DALAMUD_HOME\", '-clp:ErrorsOnly;Summary')
-    Invoke-CheckedProgram 'dotnet' $buildArgs
-
     $stage = [IO.Directory]::CreateTempSubdirectory('TigerACT-build-')
     try {
+        if ($Coverage) {
+            Invoke-UnitCoverage $stage.FullName
+            return
+        }
+        $project = if ($Test -or $TestGroup) { 'TigerACT.slnx' } else { 'src\TigerACT\TigerACT.csproj' }
+        $buildArgs = @('build', $project, '-c', 'Release', '--nologo', "-p:DalamudLibPath=$env:DALAMUD_HOME\", '-clp:ErrorsOnly;Summary')
+        Invoke-CheckedProgram 'dotnet' $buildArgs
+
         $package = Join-Path $stage.FullName 'TigerACT'
         $inputZip = Join-Path $PSScriptRoot 'src\TigerACT\bin\Release\TigerACT\latest.zip'
         [IO.Compression.ZipFile]::ExtractToDirectory($inputZip, $package)

@@ -64,6 +64,22 @@ internal sealed class ZoneNameLocalizer(
         return territories;
     }
 
+    internal bool IsDuty(uint territoryId)
+    {
+        if (territoryId == 0) return false;
+        try
+        {
+            return dataManager.GetExcelSheet<TerritoryType>().GetRowOrDefault(territoryId) is { } territory &&
+                (territory.ContentFinderCondition.RowId != 0 ||
+                 Parser.EncounterModeStateProvider.IsExplorationIntendedUse(territory.TerritoryIntendedUse.RowId));
+        }
+        catch (Exception ex)
+        {
+            log.Warning($"Duty classification was unavailable: {ex.Message}");
+            return false;
+        }
+    }
+
     public string Localize(uint? territoryId, string zoneName)
     {
         try

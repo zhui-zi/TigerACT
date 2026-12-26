@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using TigerACT.Protocol;
 
 namespace TigerACT.ActRuntime;
 
@@ -141,32 +142,38 @@ public static class NetworkLogImporter
                 Directory.CreateDirectory(destDir);
             }
 
-            using var reader = new NetworkLogReader(sourceFilePath);
-            using var output = new FileStream(destinationFilePath, FileMode.CreateNew, FileAccess.Write);
-            using var writer = new StreamWriter(output, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-            foreach (var header in encounter.ContextHeaderLines)
+            var staging = $"{destinationFilePath}.{Guid.NewGuid():N}.part";
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                writer.WriteLine(header);
-            }
-
-            var lineIndex = 0;
-            string? line;
-            while ((line = reader.ReadLine()) is not null)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (lineIndex >= encounter.StartLineNumber && lineIndex <= encounter.EndLineNumber)
+                using var reader = new NetworkLogReader(sourceFilePath);
+                using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write))
+                using (var writer = new StreamWriter(output, new UTF8Encoding(false)))
                 {
-                    writer.WriteLine(line);
-                }
+                    foreach (var header in encounter.ContextHeaderLines)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        writer.WriteLine(header);
+                    }
 
-                lineIndex++;
-                if (lineIndex > encounter.EndLineNumber)
-                {
-                    break;
+                    // Capture eligibility belongs to the entire file, including markers after a pull.
+                    var marked = false;
+                    var index = 0;
+                    while (reader.ReadLine() is { } line)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var marker = !marked && FflogsCaptureGuard.IsNonOpcodeMarkerLine(line);
+                        marked |= marker;
+                        if (marker || index >= encounter.StartLineNumber && index <= encounter.EndLineNumber)
+                            writer.WriteLine(line);
+                        index++;
+                        if (marked && index > encounter.EndLineNumber) break;
+                    }
+                    if (index <= encounter.EndLineNumber) throw new InvalidDataException("日志已变更，请重新导入。");
                 }
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(staging, destinationFilePath);
             }
+            finally { File.Delete(staging); }
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -216,15 +223,11 @@ public static class NetworkLogImporter
         private uint currentTerritoryId;
         private string currentZoneName = string.Empty;
         private string? lastZoneLine;
-        private string primaryPlayerId = string.Empty;
-        private string primaryPlayerName = string.Empty;
         private string? lastPrimaryPlayerLine;
         private string? lastPartyListLine;
-        private readonly HashSet<string> partyMemberIds = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, ActorInfo> actorsById = new(StringComparer.OrdinalIgnoreCase);
+        private readonly LogActors roster = new();
+        private readonly PeriodicHealingTracker prePullRegens = new();
         private readonly Dictionary<string, string> actorAddLineById = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> ownerByActorId = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> actorNameById = new(StringComparer.OrdinalIgnoreCase);
 
         // Active fight builder
         private ActiveEncounterBuilder? active;
@@ -256,38 +259,37 @@ public static class NetworkLogImporter
             {
                 case "01":
                     FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown);
+                    prePullRegens.Clear();
                     if (fields.Length >= 4)
                     {
                         uint.TryParse(fields[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out currentTerritoryId);
                         currentZoneName = fields[3].Trim();
                     }
                     lastZoneLine = rawLine;
-                    actorsById.Clear();
+                    roster.ResetZone();
                     actorAddLineById.Clear();
-                    ownerByActorId.Clear();
                     break;
 
                 case "02":
-                    if (fields.Length >= 4)
-                    {
-                        primaryPlayerId = NormalizeActorId(fields[2]);
-                        primaryPlayerName = fields[3].Trim();
-                        if (!string.IsNullOrEmpty(primaryPlayerId) && !string.IsNullOrEmpty(primaryPlayerName))
-                        {
-                            actorNameById[primaryPlayerId] = primaryPlayerName;
-                        }
-                    }
+                    roster.Observe(type, fields);
                     lastPrimaryPlayerLine = rawLine;
                     identitiesChanged = true;
                     break;
 
                 case "03":
-                    ObserveAddCombatant(fields, rawLine);
+                    if (roster.Observe(type, fields) is { } actorId)
+                    {
+                        if (active is not null) includedActors.Add(actorId);
+                        actorAddLineById[actorId] = rawLine;
+                        identitiesChanged |= IsPlayerActorId(actorId);
+                    }
                     active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
                     break;
 
                 case "11":
-                    ObservePartyList(fields, rawLine);
+                    roster.Observe(type, fields);
+                    lastPartyListLine = rawLine;
+                    identitiesChanged = true;
                     active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
                     break;
 
@@ -295,6 +297,8 @@ public static class NetworkLogImporter
                     if (fields.Length >= 4)
                     {
                         var command = fields[3].Trim();
+                        if (command is "40000003" or "40000005" or "40000010" or "40000006")
+                            prePullRegens.Clear();
                         if (string.Equals(command, "40000003", StringComparison.OrdinalIgnoreCase))
                         {
                             active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
@@ -370,6 +374,7 @@ public static class NetworkLogImporter
             {
                 if (!startsFight)
                 {
+                    if (type is "26" or "30" or "25") prePullRegens.Observe(timestamp, fields, rawLine);
                     return;
                 }
 
@@ -380,17 +385,15 @@ public static class NetworkLogImporter
                     currentZoneName,
                     timestamp,
                     lineNumber,
-                    CaptureContextHeaderLines(),
-                    BuildPlayerIdentities(),
-                    ownerByActorId,
-                    actorNameById,
-                    actorsById,
+                    CaptureContextHeaderLines(timestamp),
+                    roster,
                     resolveStatusName, isLimitBreakAction);
+                prePullRegens.Clear();
             }
 
             else if (identitiesChanged)
             {
-                active.RefreshContext(BuildPlayerIdentities(), ownerByActorId, actorNameById, actorsById);
+                active.RefreshContext();
             }
 
             identitiesChanged = false;
@@ -452,7 +455,7 @@ public static class NetworkLogImporter
                 return true;
             }
 
-            if (ownerByActorId.TryGetValue(actorId, out var ownerId) && IsPlayerActorId(ownerId))
+            if (roster.Owners.TryGetValue(actorId, out var ownerId) && IsPlayerActorId(ownerId))
             {
                 return true;
             }
@@ -460,132 +463,7 @@ public static class NetworkLogImporter
             return false;
         }
 
-        private void ObserveAddCombatant(string[] fields, string rawLine)
-        {
-            if (fields.Length < 7)
-            {
-                return;
-            }
-
-            var actorId = NormalizeActorId(fields[2]);
-            if (string.IsNullOrEmpty(actorId))
-            {
-                return;
-            }
-
-            var name = fields[3].Trim();
-            byte.TryParse(fields[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var jobId);
-            var ownerId = NormalizeActorId(fields[6]);
-            if (!string.IsNullOrEmpty(ownerId) && ownerId != "0" && ownerId != "00000000")
-            {
-                ownerByActorId[actorId] = ownerId;
-            }
-
-            else
-            {
-                ownerByActorId.Remove(actorId);
-            }
-            if (!string.IsNullOrEmpty(name))
-            {
-                actorNameById[actorId] = name;
-            }
-
-            var jobCode = JobCodesById.GetValueOrDefault(jobId, string.Empty);
-            actorsById[actorId] = new ActorInfo(actorId, name, jobId, jobCode, ownerId);
-            if (active is not null) includedActors.Add(actorId);
-            actorAddLineById[actorId] = rawLine;
-            identitiesChanged |= IsPlayerActorId(actorId);
-        }
-
-        private void ObservePartyList(string[] fields, string rawLine)
-        {
-            lastPartyListLine = rawLine;
-            identitiesChanged = true;
-            partyMemberIds.Clear();
-            if (fields.Length < 4)
-            {
-                return;
-            }
-
-            if (!int.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var count) || count <= 0)
-            {
-                return;
-            }
-
-            for (var i = 0; i < count && i + 3 < fields.Length; i++)
-            {
-                var id = NormalizeActorId(fields[i + 3]);
-                if (!string.IsNullOrEmpty(id))
-                {
-                    partyMemberIds.Add(id);
-                }
-            }
-        }
-
-        private IReadOnlyList<ActPlayerIdentity> BuildPlayerIdentities()
-        {
-            var result = new List<ActPlayerIdentity>();
-            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            void TryAdd(string actorId)
-            {
-                if (string.IsNullOrEmpty(actorId) || !IsPlayerActorId(actorId) || !added.Add(actorId))
-                {
-                    return;
-                }
-
-                if (!uint.TryParse(actorId, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var entityId))
-                {
-                    return;
-                }
-
-                actorsById.TryGetValue(actorId, out var info);
-                var name = info?.Name;
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    actorNameById.TryGetValue(actorId, out name);
-                }
-                if (string.IsNullOrWhiteSpace(name) && string.Equals(actorId, primaryPlayerId, StringComparison.OrdinalIgnoreCase))
-                {
-                    name = primaryPlayerName;
-                }
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    name = actorId;
-                }
-
-                var isLocal = string.Equals(actorId, primaryPlayerId, StringComparison.OrdinalIgnoreCase);
-                result.Add(new ActPlayerIdentity(
-                    name,
-                    string.Empty,
-                    info?.JobCode ?? string.Empty,
-                    isLocal,
-                    IsDead: false)
-                {
-                    EntityId = entityId,
-                    PartyGroup = partyMemberIds.Contains(actorId) ? 1 : 0,
-                });
-            }
-
-            if (!string.IsNullOrEmpty(primaryPlayerId))
-            {
-                TryAdd(primaryPlayerId);
-            }
-
-            foreach (var partyId in partyMemberIds)
-            {
-                TryAdd(partyId);
-            }
-
-            foreach (var actorId in actorsById.Keys)
-            {
-                TryAdd(actorId);
-            }
-
-            return result;
-        }
-
-        private IReadOnlyList<string> CaptureContextHeaderLines()
+        private IReadOnlyList<string> CaptureContextHeaderLines(DateTimeOffset timestamp)
         {
             headers = [];
             includedActors.Clear();
@@ -598,13 +476,13 @@ public static class NetworkLogImporter
                 headers.Add(lastPrimaryPlayerLine);
             }
 
-            if (!string.IsNullOrEmpty(primaryPlayerId) && actorAddLineById.TryGetValue(primaryPlayerId, out var selfLine))
+            if (!string.IsNullOrEmpty(roster.PrimaryId) && actorAddLineById.TryGetValue(roster.PrimaryId, out var selfLine))
             {
                 headers.Add(selfLine);
-                includedActors.Add(primaryPlayerId);
+                includedActors.Add(roster.PrimaryId);
             }
 
-            foreach (var memberId in partyMemberIds)
+            foreach (var memberId in roster.Party)
             {
                 if (includedActors.Add(memberId) && actorAddLineById.TryGetValue(memberId, out var line))
                 {
@@ -617,6 +495,11 @@ public static class NetworkLogImporter
                 headers.Add(lastPartyListLine);
             }
 
+            foreach (var header in prePullRegens.Headers(timestamp))
+            {
+                CaptureParticipants("26", ParsedLogLine.Split(header));
+                headers.Add(header);
+            }
             return headers;
         }
 
@@ -624,7 +507,11 @@ public static class NetworkLogImporter
         // cutoff can drop the newest pets after several hundred despawns in one zone.
         private void CaptureParticipants(string type, string[] fields)
         {
-            if (fields.Length > 2) IncludeActor(fields[2]);
+            if (type is "26" or "30")
+            {
+                if (fields.Length > 5) IncludeActor(fields[5]);
+            }
+            else if (fields.Length > 2) IncludeActor(fields[2]);
             var other = type switch
             {
                 "21" or "22" or "20" => 6,
@@ -640,7 +527,7 @@ public static class NetworkLogImporter
         {
             var id = rawId.Length == 8 ? rawId : NormalizeActorId(rawId);
             if (!includedActors.Add(id)) return;
-            if (ownerByActorId.TryGetValue(id, out var owner)) IncludeActor(owner);
+            if (roster.Owners.TryGetValue(id, out var owner)) IncludeActor(owner);
             if (actorAddLineById.TryGetValue(id, out var header)) headers.Add(header);
         }
 
@@ -651,6 +538,7 @@ public static class NetworkLogImporter
                 return;
             }
 
+            if (identitiesChanged) active.RefreshContext();
             var built = active.Build(endTime, Math.Max(active.StartLineNumber, endLineNumber), outcome);
             active = null;
             if (built is not null)
@@ -658,6 +546,84 @@ public static class NetworkLogImporter
                 completed.Add(built);
                 nextEncounterIndex++;
             }
+        }
+    }
+
+    internal sealed class LogActors
+    {
+        internal string PrimaryId { get; private set; } = string.Empty;
+        internal readonly Dictionary<string, ActorInfo> Actors = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, string> Owners = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, string> Names = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly HashSet<string> Party = new(StringComparer.OrdinalIgnoreCase);
+
+        internal void ResetZone()
+        {
+            Actors.Clear();
+            Owners.Clear();
+            var local = Names.GetValueOrDefault(PrimaryId);
+            Names.Clear();
+            if (local is not null) Names[PrimaryId] = local;
+        }
+
+        internal string? Observe(string type, string[] fields)
+        {
+            if (type == "11")
+            {
+                Party.Clear();
+                if (fields.Length >= 4 && int.TryParse(fields[2], CultureInfo.InvariantCulture, out var count))
+                    for (var i = 0; i < count && i + 3 < fields.Length; i++)
+                        if (NormalizeActorId(fields[i + 3]) is { Length: > 0 } member) Party.Add(member);
+                return null;
+            }
+
+            if (fields.Length < 4 || type is not ("02" or "03")) return null;
+            var id = NormalizeActorId(fields[2]);
+            if (id.Length == 0) return null;
+            var name = fields[3].Trim();
+            if (name.Length > 0) Names[id] = name;
+            if (type == "02") PrimaryId = id;
+            else if (fields.Length >= 7)
+            {
+                byte.TryParse(fields[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var job);
+                var owner = NormalizeActorId(fields[6]);
+                if (owner is "" or "0" or "00000000") Owners.Remove(id);
+                else Owners[id] = owner;
+                var world = fields.Length > 8 ? fields[8].Trim() : string.Empty;
+                Actors[id] = new(JobCodesById.GetValueOrDefault(job, string.Empty), world);
+            }
+            return id;
+        }
+
+        internal bool LearnPlayer(string[] fields, int index)
+        {
+            if (index + 1 >= fields.Length || !IsPlayerActorId(fields[index])) return false;
+            var id = fields[index].Length == 8 ? fields[index] : NormalizeActorId(fields[index]);
+            var name = fields[index + 1].Trim();
+            if (name.Length == 0 || !Names.TryAdd(id, name)) return false;
+            Actors.TryAdd(id, new ActorInfo(string.Empty, string.Empty));
+            return true;
+        }
+
+        internal List<ActPlayerIdentity> Identities()
+        {
+            var result = new List<ActPlayerIdentity>();
+            var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var id in Party.Prepend(PrimaryId).Concat(Actors.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!IsPlayerActorId(id)) continue;
+                var actor = Actors.GetValueOrDefault(id);
+                var player = new ActPlayerIdentity(Names.GetValueOrDefault(id, id), actor?.World ?? string.Empty,
+                    actor?.JobCode ?? string.Empty, id == PrimaryId, IsDead: false)
+                {
+                    LogActorId = id.ToUpperInvariant(),
+                    EntityId = uint.Parse(id, NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                    PartyGroup = Party.Contains(id) ? 1 : 0,
+                };
+                if (!labels.Add(player.DisplayName)) player = player with { World = id };
+                result.Add(player);
+            }
+            return result;
         }
     }
 
@@ -676,11 +642,9 @@ public static class NetworkLogImporter
         private readonly Dictionary<string, PlayerAccumulator> players = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> enemyDamageReceived = new(StringComparer.OrdinalIgnoreCase);
         private IReadOnlyList<ActPlayerIdentity> identities;
-        private IReadOnlyDictionary<string, string> ownerByActorId;
-        private IReadOnlyDictionary<string, string> actorNameById;
-        private IReadOnlyDictionary<string, ActorInfo> actorsById;
+        private readonly LogActors roster;
         private readonly Dictionary<string, ActPlayerIdentity> identityByActorId = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, ActPlayerIdentity> identityByName = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ActPlayerIdentity?> identityByName = new(StringComparer.OrdinalIgnoreCase);
         private DateTimeOffset firstCombatTime;
         private DateTimeOffset lastCombatTime;
         private int lastCombatLineNumber;
@@ -695,10 +659,7 @@ public static class NetworkLogImporter
             DateTimeOffset startTime,
             int startLineNumber,
             IReadOnlyList<string> contextHeaderLines,
-            IReadOnlyList<ActPlayerIdentity> initialIdentities,
-            IReadOnlyDictionary<string, string> ownerByActorId,
-            IReadOnlyDictionary<string, string> actorNameById,
-            IReadOnlyDictionary<string, ActorInfo> actorsById,
+            LogActors roster,
             Func<uint, string?>? resolveStatusName,
             Func<uint, string, bool>? isLimitBreakAction = null)
         {
@@ -714,16 +675,18 @@ public static class NetworkLogImporter
             lastCombatLineNumber = startLineNumber;
             lastLineNumber = startLineNumber;
             this.contextHeaderLines = contextHeaderLines;
-            identities = initialIdentities;
-            this.ownerByActorId = ownerByActorId;
-            this.actorNameById = actorNameById;
-            this.actorsById = actorsById;
+            this.roster = roster;
+            identities = roster.Identities();
             RebuildIdentityLookup();
 
-            detailTracker = new EncounterDetailTracker(resolveStatusName: resolveStatusName);
-            detailTracker.StartEncounter(identities);
+            detailTracker = new EncounterDetailTracker(resolveStatusName: resolveStatusName, isLimitBreakAction: isLimitBreakAction);
+            detailTracker.StartEncounter(identities, roster.Owners);
             raidDpsEstimator = new RaidDpsEstimator();
             raidDpsEstimator.StartEncounter(startTime);
+            foreach (var header in contextHeaderLines)
+                if (header.StartsWith("26|", StringComparison.Ordinal) &&
+                    TryParseLogLineHeader(header, out _, out var applied, out var fields))
+                    ObserveRawLine(applied, header, fields, startLineNumber);
         }
 
         public int StartLineNumber => startLineNumber;
@@ -732,16 +695,9 @@ public static class NetworkLogImporter
         public int LastLineNumber => lastLineNumber;
         public bool HasMeaningfulCombat => hasMeaningfulCombat;
 
-        public void RefreshContext(
-            IReadOnlyList<ActPlayerIdentity> updatedIdentities,
-            IReadOnlyDictionary<string, string> updatedOwners,
-            IReadOnlyDictionary<string, string> updatedNames,
-            IReadOnlyDictionary<string, ActorInfo> updatedActors)
+        public void RefreshContext()
         {
-            identities = updatedIdentities;
-            ownerByActorId = updatedOwners;
-            actorNameById = updatedNames;
-            actorsById = updatedActors;
+            identities = roster.Identities();
             RebuildIdentityLookup();
         }
 
@@ -760,9 +716,28 @@ public static class NetworkLogImporter
                 lastLineNumber = lineNumber;
             }
 
+            if (fields.Length >= 2 && fields[0] is "21" or "22" or "24" or "25")
+            {
+                var learned = roster.LearnPlayer(fields, 2);
+                if (fields[0] != "25") learned |= roster.LearnPlayer(fields, fields[0] == "24" ? 17 : 6);
+                if (learned) RefreshContext();
+            }
+            else if (fields.Length >= 9 && fields[0] == "26")
+            {
+                if (roster.LearnPlayer(fields, 5) | roster.LearnPlayer(fields, 7)) RefreshContext();
+            }
             var line = new ParsedLogLine(timestamp, fields);
-            detailTracker.Observe(line, identities);
-            raidDpsEstimator.Observe(line);
+            // Keep healing in exported pulls without extending the damage window.
+            if (detailTracker.Observe(line, identities)) lastCombatLineNumber = lineNumber;
+            // The estimator normalizes player names, so use actor IDs for the offline ledger.
+            if (fields.Length >= 9 && fields[0] is "26" or "30")
+            {
+                var status = (string[])fields.Clone();
+                if (IsPlayerActorId(status[5])) status[6] = NormalizeActorId(status[5]);
+                if (IsPlayerActorId(status[7])) status[8] = NormalizeActorId(status[7]);
+                raidDpsEstimator.Observe(new ParsedLogLine(timestamp, status));
+            }
+            else raidDpsEstimator.Observe(line);
 
             if (fields.Length < 2)
             {
@@ -777,7 +752,7 @@ public static class NetworkLogImporter
                     ObserveAbility(timestamp, fields, lineNumber);
                     break;
                 case "24":
-                    ObservePeriodic(timestamp, fields, lineNumber);
+                    ObservePeriodicDamage(timestamp, fields, lineNumber);
                     break;
                 case "25":
                     ObserveDeath(timestamp, fields, lineNumber);
@@ -828,8 +803,7 @@ public static class NetworkLogImporter
                     if ((owner is not null || isLimitBreak) && IsHostile(owner, targetPlayer))
                     {
                         MarkCombatActivity(timestamp, lineNumber);
-                        var key = isLimitBreak ? ChineseCombatChatContext.LimitBreakActorName : owner!.DisplayName;
-                        var acc = GetOrCreatePlayer(key, isLimitBreak ? null : owner, isLimitBreak);
+                        var acc = GetOrCreatePlayer(isLimitBreak ? null : owner);
                         acc.TotalDamage += amount;
                         acc.DamageHits++;
                         if (crit) acc.CriticalHits++;
@@ -861,39 +835,31 @@ public static class NetworkLogImporter
                                 DirectHit: dh,
                                 IsPeriodic: false);
                             detailTracker.ObserveEffectiveDamage(effective, owner);
-                            raidDpsEstimator.ObserveEffectiveDamage(effective, owner.DisplayName);
+                            raidDpsEstimator.ObserveEffectiveDamage(effective, FormatActorId(owner.EntityId));
                         }
                         else
                         {
-                            detailTracker.ObserveFallbackDamage(key, actionName, amount, crit, dh);
+                            detailTracker.ObserveFallbackDamage(ChineseCombatChatContext.LimitBreakActorName, actionName, amount, crit, dh);
                         }
                     }
                     else if (targetPlayer is not null && owner is null)
                     {
                         MarkCombatActivity(timestamp, lineNumber);
-                        GetOrCreatePlayer(targetPlayer.DisplayName, targetPlayer, false);
+                        GetOrCreatePlayer(targetPlayer);
                     }
-                }
-                else if (FfxivActionEffectDecoder.TryDecodeHealing(flagsText, valueText, out var healAmount, out _) &&
-                         healAmount > 0 && owner is not null && !isLimitBreak)
-                {
-                    MarkCombatActivity(timestamp, lineNumber);
-                    var acc = GetOrCreatePlayer(owner.DisplayName, owner, false);
-                    acc.TotalHealing += healAmount;
                 }
             }
         }
 
-        private void ObservePeriodic(DateTimeOffset timestamp, string[] fields, int lineNumber)
+        private void ObservePeriodicDamage(DateTimeOffset timestamp, string[] fields, int lineNumber)
         {
-            if (fields.Length < 19)
+            if (fields.Length < 19 || !string.Equals(fields[4].Trim(), "DoT", StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
 
             var targetId = NormalizeActorId(fields[2]);
             var targetName = fields[3].Trim();
-            var kind = fields[4].Trim();
             if (!long.TryParse(fields[6], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var amount) || amount <= 0)
             {
                 return;
@@ -904,41 +870,28 @@ public static class NetworkLogImporter
             var owner = ResolvePlayerOwner(sourceId, sourceName);
             var targetPlayer = ResolvePlayerOwner(targetId, targetName);
 
-            if (string.Equals(kind, "DoT", StringComparison.OrdinalIgnoreCase))
-            {
-                if (owner is not null && IsHostile(owner, targetPlayer))
-                {
-                    MarkCombatActivity(timestamp, lineNumber);
-                    var acc = GetOrCreatePlayer(owner.DisplayName, owner, false);
-                    acc.TotalDamage += amount;
-                    acc.DamageHits++;
-                    if (!string.IsNullOrWhiteSpace(targetName) && !IsPlayerActorId(targetId))
-                    {
-                        enemyDamageReceived[targetName] = enemyDamageReceived.GetValueOrDefault(targetName) + amount;
-                    }
+            if (owner is null || !IsHostile(owner, targetPlayer)) return;
+            MarkCombatActivity(timestamp, lineNumber);
+            var acc = GetOrCreatePlayer(owner);
+            acc.TotalDamage += amount;
+            acc.DamageHits++;
+            if (!string.IsNullOrWhiteSpace(targetName) && !IsPlayerActorId(targetId))
+                enemyDamageReceived[targetName] = enemyDamageReceived.GetValueOrDefault(targetName) + amount;
 
-                    var effective = new EffectiveDamageEvent(
-                        timestamp,
-                        sourceId,
-                        string.IsNullOrWhiteSpace(sourceName) ? owner.DisplayName : sourceName,
-                        FormatActorId(owner.EntityId),
-                        targetId,
-                        targetName,
-                        "DoT",
-                        amount,
-                        Critical: false,
-                        DirectHit: false,
-                        IsPeriodic: true);
-                    detailTracker.ObserveEffectiveDamage(effective, owner);
-                    raidDpsEstimator.ObserveEffectiveDamage(effective, owner.DisplayName);
-                }
-            }
-            else if (string.Equals(kind, "HoT", StringComparison.OrdinalIgnoreCase) && owner is not null)
-            {
-                MarkCombatActivity(timestamp, lineNumber);
-                var acc = GetOrCreatePlayer(owner.DisplayName, owner, false);
-                acc.TotalHealing += amount;
-            }
+            var effective = new EffectiveDamageEvent(
+                timestamp,
+                sourceId,
+                string.IsNullOrWhiteSpace(sourceName) ? owner.DisplayName : sourceName,
+                FormatActorId(owner.EntityId),
+                targetId,
+                targetName,
+                "DoT",
+                amount,
+                Critical: false,
+                DirectHit: false,
+                IsPeriodic: true);
+            detailTracker.ObserveEffectiveDamage(effective, owner);
+            raidDpsEstimator.ObserveEffectiveDamage(effective, FormatActorId(owner.EntityId));
         }
 
         private void ObserveDeath(DateTimeOffset timestamp, string[] fields, int lineNumber)
@@ -950,6 +903,7 @@ public static class NetworkLogImporter
 
             var victimId = NormalizeActorId(fields[2]);
             var victimName = fields[3].Trim();
+            if (victimId.Length > 0 && !IsPlayerActorId(victimId)) return;
             var victim = ResolvePlayerOwner(victimId, victimName);
             if (victim is null)
             {
@@ -957,7 +911,7 @@ public static class NetworkLogImporter
             }
 
             MarkCombatActivity(timestamp, lineNumber);
-            var acc = GetOrCreatePlayer(victim.DisplayName, victim, false);
+            var acc = GetOrCreatePlayer(victim);
             acc.Deaths++;
         }
 
@@ -999,34 +953,30 @@ public static class NetworkLogImporter
             var seconds = duration.TotalSeconds;
             var detail = detailTracker.BuildSnapshot(EncounterMode.DutyAttempt);
             var statsByPlayer = detail.TotalsByCombatant;
+            foreach (var (id, stats) in statsByPlayer)
+                if ((stats.TotalHealing > 0 || stats.TotalHealingTaken > 0) &&
+                    identityByActorId.TryGetValue(id, out var identity))
+                    GetOrCreatePlayer(identity);
 
+            var duplicateNames = players.Values.Where(p => p.Identity is not null)
+                .GroupBy(p => p.Identity!.Name, StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var combatants = new List<ActCombatantSnapshot>(players.Count);
-            foreach (var acc in players.Values)
+            foreach (var (id, acc) in players)
             {
+                var player = acc.Identity;
                 var dps = acc.TotalDamage / seconds;
-                var rdps = acc.IsLimitBreak
+                var rdps = player is null
                     ? dps
-                    : raidDpsEstimator.ResolveRate(acc.DisplayName, acc.TotalDamage, seconds) is > 0 and var estimatedRdps
+                    : raidDpsEstimator.ResolveRate(id, acc.TotalDamage, seconds) is > 0 and var estimatedRdps
                         ? estimatedRdps
                         : dps;
-                statsByPlayer.TryGetValue(acc.DisplayName, out var extraStats);
-                var totalHealing = acc.TotalHealing;
-                var totalOverheal = extraStats.TotalOverheal;
-                var totalDamageTaken = extraStats.TotalDamageTaken;
-                var totalHealingTaken = extraStats.TotalHealingTaken;
-                var job = !string.IsNullOrWhiteSpace(acc.Job)
-                    ? acc.Job
-                    : acc.Identity is not null && actorsById.TryGetValue(FormatActorId(acc.Identity.EntityId), out var actor)
-                        ? actor.JobCode
-                        : string.Empty;
-
+                statsByPlayer.TryGetValue(id, out var extraStats);
+                var name = player is null ? id : duplicateNames.Contains(player.Name) ? player.DisplayName : player.Name;
                 combatants.Add(new ActCombatantSnapshot(
-                    acc.DisplayName,
-                    acc.DisplayName,
-                    acc.IsLimitBreak ? string.Empty : job,
-                    acc.IsLocalPlayer,
+                    id, name, player?.Job ?? string.Empty, player?.IsLocalPlayer == true,
                     acc.TotalDamage,
-                    totalHealing,
+                    extraStats.TotalHealing,
                     acc.Deaths,
                     Dps: dps,
                     EncDps: dps,
@@ -1038,10 +988,10 @@ public static class NetworkLogImporter
                     DirectHits: acc.DirectHits,
                     HighestDamageAction: acc.HighestDamageAction,
                     HighestDamage: acc.HighestDamage,
-                    PartyGroup: acc.PartyGroup,
-                    TotalDamageTaken: totalDamageTaken,
-                    TotalHealingTaken: totalHealingTaken,
-                    TotalOverheal: totalOverheal,
+                    PartyGroup: player?.PartyGroup ?? 0,
+                    TotalDamageTaken: extraStats.TotalDamageTaken,
+                    TotalHealingTaken: extraStats.TotalHealingTaken,
+                    TotalOverheal: extraStats.TotalOverheal,
                     HealHits: extraStats.HealHits,
                     CriticalHeals: extraStats.CriticalHeals));
             }
@@ -1059,6 +1009,7 @@ public static class NetworkLogImporter
                 enemyName,
                 combatants)
             {
+                TimeAnchor = isActive ? EncounterTimeAnchor.Frozen(firstCombatTime + duration) : null,
                 CombatDuration = duration,
                 EncounterMode = territoryId > 0 ? EncounterMode.DutyAttempt : EncounterMode.OpenWorld,
                 TerritoryId = territoryId,
@@ -1085,31 +1036,17 @@ public static class NetworkLogImporter
             }
         }
 
-        private PlayerAccumulator GetOrCreatePlayer(string key, ActPlayerIdentity? identity, bool isLimitBreak)
+        private PlayerAccumulator GetOrCreatePlayer(ActPlayerIdentity? player)
         {
-            if (!players.TryGetValue(key, out var acc))
-            {
-                acc = new PlayerAccumulator(
-                    key,
-                    identity,
-                    isLimitBreak ? string.Empty : identity?.Job ?? string.Empty,
-                    identity?.IsLocalPlayer == true,
-                    identity?.PartyGroup ?? 0,
-                    isLimitBreak);
-                players[key] = acc;
-            }
-            else if (string.IsNullOrEmpty(acc.Job) && !string.IsNullOrEmpty(identity?.Job))
-            {
-                acc.Job = identity.Job;
-            }
-
+            var id = player?.CombatantId ?? ChineseCombatChatContext.LimitBreakActorName;
+            if (!players.TryGetValue(id, out var acc)) players[id] = acc = new(player);
             return acc;
         }
 
         private ActPlayerIdentity? ResolvePlayerOwner(string actorId, string actorName)
         {
             var resolvedId = actorId;
-            if (!string.IsNullOrEmpty(actorId) && ownerByActorId.TryGetValue(actorId, out var ownerId) && !string.IsNullOrEmpty(ownerId))
+            if (!string.IsNullOrEmpty(actorId) && roster.Owners.TryGetValue(actorId, out var ownerId) && !string.IsNullOrEmpty(ownerId))
             {
                 resolvedId = ownerId;
             }
@@ -1124,14 +1061,15 @@ public static class NetworkLogImporter
             {
                 var name = !string.IsNullOrWhiteSpace(actorName)
                     ? actorName
-                    : actorNameById.GetValueOrDefault(resolvedId, resolvedId);
-                var job = actorsById.TryGetValue(resolvedId, out var info) ? info.JobCode : string.Empty;
-                var synthetic = new ActPlayerIdentity(name, string.Empty, job, IsLocalPlayer: false, IsDead: false)
+                    : roster.Names.GetValueOrDefault(resolvedId, resolvedId);
+                var job = roster.Actors.TryGetValue(resolvedId, out var info) ? info.JobCode : string.Empty;
+                var synthetic = new ActPlayerIdentity(name, resolvedId, job, IsLocalPlayer: false, IsDead: false)
                 {
                     EntityId = entityId,
+                    LogActorId = resolvedId,
                 };
                 identityByActorId[resolvedId] = synthetic;
-                identityByName.TryAdd(name, synthetic);
+                RegisterName(name, synthetic);
                 return synthetic;
             }
 
@@ -1149,38 +1087,28 @@ public static class NetworkLogImporter
             identityByName.Clear();
             foreach (var identity in identities)
             {
-                var hexId = FormatActorId(identity.EntityId);
+                var hexId = identity.CombatantId;
                 identityByActorId[hexId] = identity;
-                if (!string.IsNullOrWhiteSpace(identity.DisplayName))
-                {
-                    identityByName[identity.DisplayName] = identity;
-                }
-                if (!string.IsNullOrWhiteSpace(identity.Name))
-                {
-                    identityByName[identity.Name] = identity;
-                }
+                if (players.TryGetValue(hexId, out var player)) player.Identity = identity;
+                RegisterName(identity.Name, identity);
+                if (identity.World.Length != 0) RegisterName(identity.DisplayName, identity);
             }
+        }
+
+        private void RegisterName(string name, ActPlayerIdentity identity)
+        {
+            // A name shared by several players cannot resolve an event with no actor ID.
+            if (!identityByName.TryAdd(name, identity) && identityByName[name]?.EntityId != identity.EntityId)
+                identityByName[name] = null;
         }
     }
 
-    internal sealed record ActorInfo(string Id, string Name, byte JobId, string JobCode, string OwnerId);
+    internal sealed record ActorInfo(string JobCode, string World);
 
-    private sealed class PlayerAccumulator(
-        string displayName,
-        ActPlayerIdentity? identity,
-        string job,
-        bool isLocalPlayer,
-        int partyGroup,
-        bool isLimitBreak)
+    private sealed class PlayerAccumulator(ActPlayerIdentity? identity)
     {
-        public string DisplayName { get; } = displayName;
-        public ActPlayerIdentity? Identity { get; } = identity;
-        public string Job { get; set; } = job;
-        public bool IsLocalPlayer { get; } = isLocalPlayer;
-        public int PartyGroup { get; } = partyGroup;
-        public bool IsLimitBreak { get; } = isLimitBreak;
+        public ActPlayerIdentity? Identity { get; set; } = identity;
         public long TotalDamage { get; set; }
-        public long TotalHealing { get; set; }
         public int DamageHits { get; set; }
         public int CriticalHits { get; set; }
         public int DirectHits { get; set; }

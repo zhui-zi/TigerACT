@@ -19,6 +19,12 @@ public enum OverlayConnectionState
 
 public sealed class HtmlOverlayWindowSettings
 {
+    internal const int MinimumZoomPercent = 50;
+    internal const int MaximumZoomPercent = 250;
+
+    internal static float ClampZoom(float value)
+        => float.IsFinite(value) ? Math.Clamp(value, MinimumZoomPercent / 100f, MaximumZoomPercent / 100f) : 1f;
+
     [System.Text.Json.Serialization.JsonIgnore]
     [Newtonsoft.Json.JsonIgnore]
     public bool IsVisible { get; internal set; }

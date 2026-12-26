@@ -7,6 +7,7 @@
   <Project Path="tests/TigerACT.RuntimeSmokeTests/TigerACT.RuntimeSmokeTests.csproj" />
   <Project Path="tests/TigerACT.ScannerSmokeTests/TigerACT.ScannerSmokeTests.csproj" />
   <Project Path="tests/TigerACT.Tests/TigerACT.Tests.csproj" />
+  <Project Path="tests/TigerACT.UnitTests/TigerACT.UnitTests.csproj" />
   <Folder Name="/IINACT/">
     <Project Path="vendor/IINACT/FetchDependencies/FetchDependencies.csproj" />
     <Project Path="vendor/IINACT/IINACT/IINACT.csproj" />

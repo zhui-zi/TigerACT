@@ -23,6 +23,7 @@ internal static class FfxivActionEffectDecoder
                 out var type,
                 out _,
                 out var param0,
+                out _,
                 out amount) ||
             !DamageEffectTypes.Contains(type))
         {
@@ -39,16 +40,19 @@ internal static class FfxivActionEffectDecoder
         string flagsText,
         string valueText,
         out long amount,
-        out bool critical)
+        out bool critical,
+        out bool appliesToSource)
     {
         amount = 0;
         critical = false;
+        appliesToSource = false;
         if (!TryDecodeEffect(
                 flagsText,
                 valueText,
                 out var type,
                 out var param1,
                 out _,
+                out var flags2,
                 out amount) ||
             type != HealingEffectType)
         {
@@ -57,6 +61,7 @@ internal static class FfxivActionEffectDecoder
         }
 
         critical = (param1 & 0x20) != 0;
+        appliesToSource = (flags2 & 0x80) != 0;
         return true;
     }
 
@@ -66,11 +71,13 @@ internal static class FfxivActionEffectDecoder
         out byte type,
         out byte param1,
         out byte param0,
+        out byte flags2,
         out long amount)
     {
         type = 0;
         param1 = 0;
         param0 = 0;
+        flags2 = 0;
         amount = 0;
         var flags = flagsText.PadLeft(8, '0');
         var value = valueText.PadLeft(8, '0');
@@ -79,7 +86,7 @@ internal static class FfxivActionEffectDecoder
             !byte.TryParse(flags.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out param1) ||
             !byte.TryParse(flags.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out param0) ||
             !ushort.TryParse(value.AsSpan(0, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var baseAmount) ||
-            !byte.TryParse(value.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var flags2) ||
+            !byte.TryParse(value.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out flags2) ||
             !byte.TryParse(value.AsSpan(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var flags1))
         {
             return false;

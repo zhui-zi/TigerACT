@@ -25,6 +25,17 @@ internal static class NativeUiTests
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
+    private static unsafe bool ContainsColor(ImDrawDataPtr data, uint color)
+    {
+        for (var i = 0; i < data.CmdListsCount; i++)
+        {
+            var vertices = new ImDrawListPtr(data.CmdLists[i]).VtxBuffer;
+            for (var j = 0; j < vertices.Size; j++)
+                if (vertices[j].Col == color) return true;
+        }
+        return false;
+    }
+
     private static unsafe NativeUiRasterizer SetupFonts()
     {
         var io = ImGui.GetIO();
@@ -135,19 +146,34 @@ internal static class NativeUiTests
             services.Commands["/tigeract"].Handler("/tigeract", "overlays");
             if (Field("page").GetValue(plugin)?.ToString() != "Overlays") throw new Exception("Overlays command failed");
             var index = 0;
-            void Render(string name, int page, bool meter = false, bool small = false, Vector2? display = null)
+            void Render(string name, int page, bool meter = false, bool small = false, Vector2? display = null,
+                uint? expectedAccent = null, Vector2? click = null)
             {
                 Set("page", Enum.ToObject(Field("page").FieldType, page));
                 var size = display ?? (meter ? new Vector2(680, 500) : small ? new Vector2(626, 430) : new Vector2(930, 730));
-                for (var frame = 0; frame < 3; frame++)
+                var style = ImGui.GetStyle();
+                var colors = style.Colors.ToArray();
+                var layout = (style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing);
+                var finalFrame = click.HasValue ? 4 : 2;
+                for (var frame = 0; frame <= finalFrame; frame++)
                 {
                     io.DisplaySize = size;
+                    if (click is { } point)
+                    {
+                        io.AddMousePosEvent(point.X, point.Y);
+                        io.AddMouseButtonEvent(0, frame == 1);
+                    }
                     ImGui.NewFrame();
                     ImGui.SetNextWindowPos(new Vector2(15));
                     if (meter) Draw("DrawMeter");
                     else
                     {
                         main.PreDraw();
+                        if (style.Colors[(int)ImGuiCol.WindowBg] != colors[(int)ImGuiCol.WindowBg] ||
+                            style.Colors[(int)ImGuiCol.Text] != colors[(int)ImGuiCol.Text] ||
+                            style.Colors[(int)ImGuiCol.Button] != colors[(int)ImGuiCol.Button] ||
+                            layout != (style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing))
+                            throw new Exception(name + " overrode the host theme");
                         ImGui.SetNextWindowSize(size - new Vector2(30));
                         var open = true;
                         var visible = ImGui.Begin(main.WindowName, ref open, main.Flags);
@@ -155,16 +181,95 @@ internal static class NativeUiTests
                         finally { ImGui.End(); }
                         main.PostDraw();
                     }
+                    if (!style.Colors.SequenceEqual(colors) ||
+                        layout != (style.FrameRounding, style.FramePadding, style.WindowPadding, style.ItemSpacing))
+                        throw new Exception(name + " leaked style changes");
                     ImGui.Render();
                     var data = ImGui.GetDrawData();
-                    if (frame != 2) continue;
+                    if (expectedAccent is { } accent && !ContainsColor(data, accent))
+                        throw new Exception($"{name} missed the active theme accent on frame {frame}");
+                    if (frame != finalFrame) continue;
                     if (data.TotalVtxCount < 100) throw new Exception(name + " returned an empty native frame");
                     if (output != null) raster.Save(data, Path.Combine(output, name + ".png"));
                     index++;
                 }
+                if (click.HasValue) io.AddMousePosEvent(-1, -1);
             }
             string[] names = ["settings-meter", "history", "upload", "speech", "extensions", "settings", "cactbot", "overlays"];
             for (var i = 0; i < names.Length; i++) Render(names[i], i);
+
+            var run = sample with
+            {
+                Id = Guid.NewGuid(),
+                Combatants = sample.Combatants.Select((c, i) => c with { IsLocalPlayer = i == 0 }).ToArray(),
+                SegmentRecords = [sample with { ActionSummaries = [] }, sample with { Id = Guid.NewGuid(), ActionSummaries = [] }],
+            };
+            store.Replace(sample, [run]);
+            Render("history-summary", 1);
+            Render("history-summary-detail", 1, click: new(356, 260));
+            if (Field("detail").GetValue(plugin) is not Encounter summary || summary.Id != run.Id || summary.ActionSummaries.Count == 0)
+                throw new Exception("Field summary did not open the parent skill rows.");
+            Set("detail", null);
+
+            var toggleEstimates = typeof(Plugin).GetMethod("SetFflogsEstimatesEnabled", Private)!;
+            var scored = sample with
+            {
+                Id = Guid.NewGuid(),
+                Combatants = sample.Combatants.Select((c, i) => c with
+                {
+                    FflogsMetric = "DPS", FflogsPercentile = 99 - 10 * i, FflogsEncounterName = "Raid",
+                    FflogsDataUpdatedAt = DateTimeOffset.UnixEpoch, FflogsDataStale = i == 0,
+                }).ToArray(),
+            };
+            store.Replace(scored, [scored]);
+            toggleEstimates.Invoke(plugin, [true]);
+            Render("estimate-settings", 0, display: new(930, 940));
+            Render("estimate-meter", 0, meter: true);
+            if (Field("meterFrame").GetValue(plugin) is not MeterFrame { ScoreColumn: >= 0 })
+                throw new Exception("The meter did not show saved scores.");
+            config.Meter.Layout = MeterLayout.Horizontal;
+            Render("estimate-horizontal", 0, meter: true);
+            config.Meter.Layout = MeterLayout.ByRole;
+            config.Meter.Width = 280;
+            Render("estimate-narrow", 0, meter: true);
+            config.Meter.Layout = MeterLayout.List;
+            config.Meter.Width = MeterSettings.DefaultWidth;
+            Render("estimate-history", 1);
+            Set("detail", scored);
+            Render("estimate-detail", 1);
+            Set("detail", null);
+            toggleEstimates.Invoke(plugin, [false]);
+            Render("estimate-disabled", 0, meter: true);
+            if (Field("meterFrame").GetValue(plugin) is not MeterFrame { ScoreColumn: -1 })
+                throw new Exception("The disabled score column remained visible.");
+            store.Replace(sample, [sample, sample with { Id = Guid.NewGuid(), EnemyName = "测试目标" }]);
+
+            var style = ImGui.GetStyle();
+            var darkColors = style.Colors.ToArray();
+            ImGui.StyleColorsLight();
+            style.Colors[(int)ImGuiCol.CheckMark] = new Vector4(0.48f, 0.05f, 0.36f, 1);
+            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 7f);
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(8, 5));
+            try
+            {
+                var accent = ImGui.GetColorU32(ImGuiCol.CheckMark);
+                main.IsOpen = false;
+                Render("meter-light", 0, meter: true, expectedAccent: accent);
+                config.Meter.BlurNames = true;
+                Render("meter-npc-light", 0, meter: true, expectedAccent: accent);
+                config.Meter.BlurNames = false;
+                main.IsOpen = true;
+                Render("history-light", 1, expectedAccent: accent);
+                Render("settings-light", 5, small: true);
+                Render("overlays-light", 7);
+            }
+            finally
+            {
+                ImGui.PopStyleVar(2);
+                darkColors.AsSpan().CopyTo(style.Colors);
+            }
+            Render("history-dark", 1, expectedAccent: ImGui.GetColorU32(ImGuiCol.CheckMark));
+            Console.WriteLine("PASS  Live theme changes and native style isolation");
 
             // Verify built-in custom templates, URL normalization, adding/removing custom overlays, and UI rendering.
             var builtInTemplates = SelfHostedActRuntime.BuiltInCustomTemplates;
@@ -345,9 +450,25 @@ internal static class NativeUiTests
             var status = uploader.GetType().GetField("status", Private)!;
             var previous = status.GetValue(uploader);
             status.SetValue(uploader, new FflogsUploadStatus(true, true, "Tiger Test", [], false, 0, null, null));
-            FflogsUploadFight[] choices = [new(0, "暗之巫女", 1704038400000), new(1, "测试目标", 1704038600000)];
+            var begin = sample.StartTime.ToUnixTimeMilliseconds();
+            var end = (sample.StartTime + sample.Duration).ToUnixTimeMilliseconds();
+            FflogsUploadFight[] choices = [
+                new(0, sample.EnemyName, end, begin, "Network_Test.log"),
+                new(1, "测试目标", end - 15000, begin + 30000, "Network_Previous.log"),
+            ];
             Set("preparedFights", Activator.CreateInstance(Field("preparedFights").FieldType, "Network_Test.zip", choices));
             Render("upload-fights", 2);
+            Set("singleUpload", sample);
+            Set("preparedFights", Activator.CreateInstance(Field("preparedFights").FieldType, "匹配结果", choices));
+            Render("upload-confirm", 2);
+            var selections = (HashSet<int>)Field("selectedFights").GetValue(plugin)!;
+            if (selections.Count != 0) throw new Exception("An ambiguous match was preselected.");
+            Render("upload-first", 2, click: new(243, 397));
+            if (!selections.SetEquals([0])) throw new Exception("First match did not select.");
+            Render("upload-second", 2, click: new(243, 446));
+            if (!selections.SetEquals([1])) throw new Exception("Matching uploads must be mutually exclusive.");
+            selections.Clear();
+            Set("singleUpload", null);
             Set("preparedFights", null);
             status.SetValue(uploader, previous);
 
@@ -398,14 +519,24 @@ internal static class NativeUiTests
                 throw new Exception("History button failed");
             ClickMeter(485, 110);
             if ((int)Field("page").GetValue(plugin)! != 0) throw new Exception("Meter options button failed");
-            var blurSaves = services.Saves;
+            MeterLine[] MeterLines() => ((MeterFrame)Field("meterFrame").GetValue(plugin)!).Lines;
+            var originalNames = MeterLines().ToDictionary(line => line.Id, line => line.Player);
+            var privacySaves = services.Saves;
             ClickMeter(416, 110);
-            if (!config.Meter.BlurNames || services.Saves != blurSaves + 1)
-                throw new Exception("Blur ID button failed");
-            Render("meter-blurred", 0, true);
+            if (!config.Meter.BlurNames || services.Saves != privacySaves + 1 ||
+                MeterLines().Any(line => originalNames.ContainsValue(line.Player)))
+                throw new Exception("The privacy button did not replace all player names.");
+            Render("meter-npc-names", 0, true);
+            var aliases = MeterLines().ToDictionary(line => line.Id, line => line.Player);
+            config.Meter.Width = MeterSettings.MinimumWidth;
+            Render("meter-npc-narrow", 0, true);
+            config.Meter.Width = MeterSettings.DefaultWidth;
+            if (MeterLines().Any(line => line.Player != aliases[line.Id]))
+                throw new Exception("Resizing changed the NPC names.");
             ClickMeter(416, 110);
-            if (config.Meter.BlurNames || services.Saves != blurSaves + 2)
-                throw new Exception("Unblur ID button failed");
+            if (config.Meter.BlurNames || services.Saves != privacySaves + 2 ||
+                MeterLines().Any(line => line.Player != originalNames[line.Id]))
+                throw new Exception("The privacy button did not restore player names.");
             ClickMeter(115, 379);
             if (config.Meter.SortMode != MeterSortMode.Taken) throw new Exception("DTPS tab failed");
             Render("meter-taken", 0, true);
@@ -522,12 +653,17 @@ internal static class NativeUiTests
             config.Meter.Width = 480;
             config.Meter.Height = 0;
             Render("meter-scaled", 0, true, display: new(1000, 680));
+            config.Meter.BlurNames = true;
+            Render("meter-npc-scaled", 0, true, display: new(1000, 680));
+            config.Meter.BlurNames = false;
             Render("settings-scaled", 0, display: new(1380, 1080));
             io.FontGlobalScale = 1f;
             config.Meter.Layout = MeterLayout.Horizontal;
             Render("horizontal", 0, true);
             config.Meter.BlurNames = true;
-            Render("horizontal-blurred", 0, true);
+            io.AddMousePosEvent(110, 50);
+            Render("horizontal-npc-names", 0, true);
+            io.AddMousePosEvent(-1, -1);
             config.Meter.BlurNames = false;
             Set("meterCollapsed", true);
             Set("meterExpandProgress", 0f);
@@ -559,27 +695,7 @@ internal static class NativeUiTests
         return shared;
     }
 
-    internal static Encounter Sample()
-    {
-        string[] names = ["星河旅人", "Tiger Test", "山吹", "夜空下的冒险者", "流星", "月光", "闪电", "海边的风"];
-        string[] jobs = ["SAM", "PCT", "VPR", "BRD", "DRK", "WAR", "AST", "WHM"];
-        var members = names.Select((name, i) =>
-        {
-            var damage = 8323100 - 856900 * i;
-            var dps = damage / 315.0;
-            return new Combatant((0x10000001 + i).ToString("X"), name, jobs[i], i == 1, damage,
-                i > 5 ? 3278000 - i * 165000 : i == 5 ? 145500 : 0, i == 5 ? 1 : 0,
-                dps, dps, dps, 324, 126 - i * 7, 17, Rdps: dps - 120,
-                DirectHits: 110 - 9 * i, HighestDamage: 236970 - i * 21200, PartyGroup: 1,
-                TotalDamageTaken: 332740 + i * 7130 + (i is 4 or 5 ? 410000 : 0),
-                TotalHealingTaken: 279000 + i * 12220, TotalOverheal: i > 5 ? 720000 - 45600 * i : 0,
-                HealHits: i > 5 ? 211 : 0, CriticalHeals: i > 5 ? 79 - 2 * i : 0);
-        }).ToArray();
-        var now = DateTimeOffset.Now;
-        return new Encounter(Guid.NewGuid(), now.AddSeconds(-315), now, "伊甸希望乐园", "暗之巫女", members, [],
-            [new(members[0].Id, "纷乱雪月花", 3392000, 0, 17, 7, 3), new(members[0].Id, "剑气", 1876000, 0, 23, 4, 5)])
-            { CombatDuration = TimeSpan.FromSeconds(315), PartyCapacity = 8 };
-    }
+    internal static Encounter Sample() => SampleEncounterFactory.CreateMeter(DateTimeOffset.Now);
 }
 
 internal sealed class UiFixtureServices(DirectoryInfo directory, PluginConfiguration config)

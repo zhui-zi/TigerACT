@@ -71,7 +71,7 @@ public sealed class HostIpcClient : IAsyncDisposable
 
     public event EventHandler<HostCommandInvocation>? CommandRequested;
 
-    public event EventHandler<HostPostNamazuHeading>? PostNamazuHeadingRequested;
+    public event EventHandler<HostHeadingInvocation>? PostNamazuHeadingRequested;
 
     public event EventHandler<HostSilverDasherNotification>? SilverDasherNotificationRequested;
 
@@ -116,9 +116,13 @@ public sealed class HostIpcClient : IAsyncDisposable
     public IReadOnlyList<HostPluginStage> PluginStages
         => Volatile.Read(ref pluginStages);
 
-    public async Task ConnectAsync(
+    public Task ConnectAsync(string pipeName, string expectedSessionId, CancellationToken cancellationToken)
+        => ConnectAsync(pipeName, expectedSessionId, null, cancellationToken);
+
+    internal async Task ConnectAsync(
         string pipeName,
         string expectedSessionId,
+        int? hostProcessId,
         CancellationToken cancellationToken)
     {
         await lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -156,6 +160,9 @@ public sealed class HostIpcClient : IAsyncDisposable
                     bridgeInput.ConnectAsync(TimeSpan.FromSeconds(10), cancellationToken),
                     bridgeOutput.ConnectAsync(TimeSpan.FromSeconds(10), cancellationToken))
                 .ConfigureAwait(false);
+            // Both directions must belong to one Host before publishing any session data.
+            var serverId = PipePeer.VerifyServer(bridgeInput, hostProcessId);
+            PipePeer.VerifyServer(bridgeOutput, serverId);
             sessionCancellation = new CancellationTokenSource();
             // A quick stop/reconnect may replace the fields before Task.Run starts.
             // Each loop must retain the stream and token of its own session.
@@ -414,7 +421,7 @@ public sealed class HostIpcClient : IAsyncDisposable
                     continue;
                 }
 
-                ApplyMessage(envelope);
+                ApplyMessage(envelope, cancellationToken);
             }
         }
         catch (Exception) when (cancellationToken.IsCancellationRequested)
@@ -533,7 +540,7 @@ public sealed class HostIpcClient : IAsyncDisposable
         }
     }
 
-    private void ApplyMessage(HostEnvelope envelope)
+    private void ApplyMessage(HostEnvelope envelope, CancellationToken sessionToken)
     {
         switch (envelope.Type)
         {
@@ -598,8 +605,10 @@ public sealed class HostIpcClient : IAsyncDisposable
                 var health = envelope.Payload.Deserialize<HostHealth>();
                 if (health is not null)
                 {
-                    hostHealthState = health.State;
+                    // Publish the startup result before waking the supervisor.
+                    if (health.Stages != null) Volatile.Write(ref pluginStages, health.Stages);
                     hostHealthDetail = health.Detail;
+                    hostHealthState = health.State;
                     logger.Information(
                         $"ACT Host health changed to {health.State}: {health.Detail}");
                 }
@@ -629,7 +638,7 @@ public sealed class HostIpcClient : IAsyncDisposable
 
                 CommandRequested?.Invoke(
                     this,
-                    new HostCommandInvocation(envelope.CorrelationId, request));
+                    new HostCommandInvocation(envelope.CorrelationId, request, HostActionContext.From(envelope, sessionToken)));
                 break;
             case HostMessageTypes.PostNamazuSetHeading:
                 var heading = envelope.Payload.Deserialize<HostPostNamazuHeading>();
@@ -644,7 +653,7 @@ public sealed class HostIpcClient : IAsyncDisposable
                     break;
                 }
 
-                PostNamazuHeadingRequested?.Invoke(this, heading);
+                PostNamazuHeadingRequested?.Invoke(this, new HostHeadingInvocation(heading, HostActionContext.From(envelope, sessionToken)));
                 break;
             case HostMessageTypes.SilverDasherNotification:
                 var notification = envelope.Payload.Deserialize<HostSilverDasherNotification>();
@@ -695,9 +704,20 @@ public sealed record HostResourceSample(
     long AvailablePhysicalMemoryBytes,
     int ThreadCount);
 
-public sealed record HostCommandInvocation(
-    string CorrelationId,
-    HostCommandRequest Request);
+public readonly record struct HostActionContext(string SessionId, DateTimeOffset Deadline, CancellationToken SessionToken)
+{
+    internal static HostActionContext From(HostEnvelope message, CancellationToken token)
+    {
+        var limit = message.CreatedAt.AddSeconds(2);
+        return new(message.SessionId, message.Deadline is { } deadline && deadline < limit ? deadline : limit, token);
+    }
+
+    public bool IsCurrent(string sessionId, DateTimeOffset now)
+        => !SessionToken.IsCancellationRequested && SessionId == sessionId && now < Deadline;
+}
+
+public sealed record HostCommandInvocation(string CorrelationId, HostCommandRequest Request, HostActionContext Context);
+public sealed record HostHeadingInvocation(HostPostNamazuHeading Heading, HostActionContext Context);
 
 public enum HostConnectionStatus
 {

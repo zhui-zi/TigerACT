@@ -85,7 +85,7 @@ public sealed partial class Plugin
                     if (audio.QueuePolicy == TtsQueuePolicy.Queue)
                     {
                         ImGui.TableNextColumn();
-                        Slider("队列长度", audio.MaxQueueLength, 1, 32, v => audio.MaxQueueLength = v, "%d 条");
+                        Slider("队列长度", audio.MaxQueueLength, 1, AudioSettings.QueueCapacity, v => audio.MaxQueueLength = v, "%d 条");
                     }
                     ImGui.EndTable();
                 }

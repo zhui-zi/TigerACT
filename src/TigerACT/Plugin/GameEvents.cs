@@ -39,18 +39,33 @@ public sealed partial class Plugin
             return;
         }
 
-        // Triggers fire on these lines with their delays, so the broker keeps refusing actions
-        // others can see for a while after the last replayed line (see HandleHostCommandAsync).
-        Volatile.Write(ref replayHostGuardUntil, Environment.TickCount64 + 30_000);
-        hostSupervisor?.PublishLog(timestamp, rawLine, actLine, isImport: false);
+        hostSupervisor?.PublishReplayLog(timestamp, rawLine, actLine);
     }
 
-    // Host commands that reach other players or press keys in the game. While a replay feeds
-    // the Hosts, triggers reacting to an old fight must not run them in the real one; local
-    // speech and drawings stay allowed so the replay can still be checked.
-    private static bool IsReplayBlockedHostCommand(string command)
-        => command is "postnamazu.chat" or "postnamazu.mark" or "postnamazu.place" or
-            "postnamazu.preset" or "postnamazu.sendkey";
+    private void OnHostReplayEnded()
+    {
+        var host = hostSupervisor;
+        if (!IsSessionActive() || host?.ReplaySession is not { } session) return;
+        StartBackgroundOperation(async () =>
+        {
+            await changes.WaitAsync(shutdown.Token).ConfigureAwait(false);
+            try
+            {
+                if (!IsSessionActive() || !ReferenceEquals(host, hostSupervisor) ||
+                    host.ReplaySession != session || logReplayController.IsDispatchingToHosts) return;
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(45));
+                if (await host.RestartAsync(timeout.Token, session).ConfigureAwait(false))
+                    await host.WaitForPluginStartupAsync(timeout.Token).ConfigureAwait(false);
+            }
+            finally { changes.Release(); }
+        });
+    }
+
+    // Only local speech and drawings may survive a replayed trigger.
+    internal static bool IsReplayBlockedHostCommand(string command)
+        => command is not ("tts" or "postnamazu.pictoact" or "postnamazu.hint" or
+            "postnamazu.warn" or "postnamazu.lockon");
 
     private void SendEncounterSummaryToChat(
         Encounter encounter,
@@ -84,6 +99,32 @@ public sealed partial class Plugin
         hostSupervisor?.PublishLog(timestamp, rawLine, actLine, isImport);
     }
 
+    private void StartFflogsEstimates()
+    {
+        actRuntime.PhaseActionObserved += OnPhaseAction;
+        // Enabling inside a duty does not produce a parser zone change.
+        _ = services.Framework.RunOnFrameworkThread(() =>
+        {
+            if (!IsSessionActive() || !configuration.Fflogs.Enabled) return;
+            var territory = services.ClientState.TerritoryType;
+            estimates.Value.NotifyTerritoryChanged(territory, zoneNameLocalizer.Localize(territory, ""));
+        });
+    }
+
+    private void SetFflogsEstimatesEnabled(bool enabled)
+    {
+        if (configuration.Fflogs.Enabled == enabled) return;
+        configuration.Fflogs.Enabled = enabled;
+        if (enabled)
+            StartFflogsEstimates();
+        else
+        {
+            actRuntime.PhaseActionObserved -= OnPhaseAction;
+            if (estimates.IsValueCreated) estimates.Value.NotifyCredentialsChanged();
+        }
+        meterService.Invalidate();
+    }
+
     private void OnPhaseAction(uint action)
     {
         if (IsSessionActive() && configuration.Fflogs.Enabled) estimates.Value.ObserveAction(action);
@@ -99,14 +140,17 @@ public sealed partial class Plugin
         // the old territory can never be valid after a zone transition.
         triggernometryNativeBridge?.Clear();
         pictoActOverlay?.Clear();
-        if (hostSupervisor is null && !configuration.Fflogs.Enabled) return;
         var localizedZoneName = zoneNameLocalizer.Localize(territoryId, zoneName);
         if (configuration.Fflogs.Enabled) estimates.Value.NotifyTerritoryChanged(
             territoryId,
             localizedZoneName);
         // ACT exposes the client-language zone name. Trigger packs commonly compare _zone
         // with that localized value, even when the network parser reports an English name.
-        hostSupervisor?.PublishZone(territoryId, localizedZoneName);
+        lock (hostStateLock)
+        {
+            hostZone = new HostZoneEvent(territoryId, localizedZoneName, DateTimeOffset.UtcNow);
+            hostSupervisor?.PublishZone(territoryId, localizedZoneName);
+        }
     }
 
     private void OnNetworkReceivedForHost(string connection, long epoch, byte[] message)
@@ -132,7 +176,11 @@ public sealed partial class Plugin
         {
             return;
         }
-        hostSupervisor?.PublishEncounter(finished);
+        lock (hostStateLock)
+        {
+            hostCombatFinished = finished;
+            hostSupervisor?.PublishEncounter(finished);
+        }
     }
 
     private long nextUploadStatusPoll;

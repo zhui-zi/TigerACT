@@ -65,17 +65,8 @@ namespace TigerACT.Host.FflogsUpload
             _cacheDirectory = cacheDirectory;
         }
 
-        public sealed class FightUpload
-        {
-            public string MasterTable;
-            public FightData Fight;
-            public long FightStartTime;
-            public long FightEndTime;
-            public FightUpload(string masterTable, FightData fight, long start, long end)
-            {
-                MasterTable = masterTable; Fight = fight; FightStartTime = start; FightEndTime = end;
-            }
-        }
+        public sealed record FightUpload(string MasterTable, FightData Fight, long ReportStartTime,
+            long FirstEventTime, long FightEndTime);
 
         public sealed class IncrementalUploadResult
         {
@@ -322,9 +313,6 @@ namespace TigerACT.Host.FflogsUpload
                 throw new InvalidOperationException("Parser engine is not running");
 
             var json = JsonSerializer.Serialize(message);
-            if (!json.StartsWith("{\"message\":\"parse-lines\""))
-                UploadLog.Debug($"[Parser] Sending: {json.Substring(0, Math.Min(200, json.Length))}...");
-
             _engine.Execute($"__dispatchMessage({JsonSerializer.Serialize(json)})");
         }
 
@@ -461,31 +449,7 @@ namespace TigerACT.Host.FflogsUpload
                         continue;
                     }
 
-                    var fr = fightsResult.Value;
-                    long globalStartTime = fr.TryGetProperty("startTime", out var st) ? st.GetInt64() : 0;
-                    var logVer = fr.TryGetProperty("logVersion", out var lvProp) ? lvProp.GetInt32() : 72;
-                    var gameVer = fr.TryGetProperty("gameVersion", out var gvProp) ? gvProp.GetInt32() : 1;
-
-                    var perFightMaster = BuildMasterTableString(fightsResult, masterResult.Value);
-
-                    foreach (var fight in fightsArray.EnumerateArray())
-                    {
-                        var eventsStr = fight.TryGetProperty("eventsString", out var ev) ? ev.GetString() ?? "" : "";
-                        if (!TryGetLastEventRelativeTime(eventsStr, out long lastRel)) continue;
-
-                        long fightEndTime = globalStartTime + lastRel;
-                        var fd = new FightData
-                        {
-                            Name = fight.TryGetProperty("name", out var n) ? n.GetString() ?? "Unknown" : "Unknown",
-                            StartTime = fight.TryGetProperty("startTime", out var s) ? s.GetInt64() : 0,
-                            EndTime = fight.TryGetProperty("endTime", out var e) ? e.GetInt64() : 0,
-                            EventsString = eventsStr,
-                            EventCount = fight.TryGetProperty("eventCount", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : 0,
-                            LogVersion = logVer,
-                            GameVersion = gameVer
-                        };
-                        uploads.Add(new FightUpload(perFightMaster, fd, globalStartTime, fightEndTime));
-                    }
+                    uploads.AddRange(ConvertFights(fightsResult.Value, fightsArray, masterResult.Value));
                 }
 
                 UploadLog.Info($"[Parser] Prepared {uploads.Count} fight upload(s)");
@@ -607,9 +571,34 @@ namespace TigerACT.Host.FflogsUpload
             return result;
         }
 
-        private static bool TryGetLastEventRelativeTime(string eventsString, out long lastRelativeMs)
+        private IEnumerable<FightUpload> ConvertFights(JsonElement result, JsonElement fights, JsonElement master)
         {
-            lastRelativeMs = 0;
+            var origin = result.TryGetProperty("startTime", out var start) ? start.GetInt64() : 0;
+            var logVersion = result.TryGetProperty("logVersion", out var lv) ? lv.GetInt32() : 72;
+            var gameVersion = result.TryGetProperty("gameVersion", out var gv) ? gv.GetInt32() : 1;
+            var table = BuildMasterTableString(result, master);
+            foreach (var fight in fights.EnumerateArray())
+            {
+                var events = fight.TryGetProperty("eventsString", out var value) ? value.GetString() ?? "" : "";
+                if (!TryGetEventRange(events, out var first, out var last)) continue;
+                var data = new FightData
+                {
+                    Name = fight.TryGetProperty("name", out var name) ? name.GetString() ?? "Unknown" : "Unknown",
+                    StartTime = fight.TryGetProperty("startTime", out var s) ? s.GetInt64() : 0,
+                    EndTime = fight.TryGetProperty("endTime", out var e) ? e.GetInt64() : 0,
+                    EventsString = events,
+                    EventCount = fight.TryGetProperty("eventCount", out var count) && count.ValueKind == JsonValueKind.Number ? count.GetInt32() : 0,
+                    LogVersion = logVersion,
+                    GameVersion = gameVersion,
+                };
+                // The segment transport requires the report origin, not the pull's first event.
+                yield return new FightUpload(table, data, origin, checked(origin + first), checked(origin + last));
+            }
+        }
+
+        private static bool TryGetEventRange(string eventsString, out long firstRelativeMs, out long lastRelativeMs)
+        {
+            firstRelativeMs = lastRelativeMs = 0;
             if (string.IsNullOrEmpty(eventsString)) return false;
 
             int end = eventsString.Length;
@@ -624,7 +613,14 @@ namespace TigerACT.Host.FflogsUpload
             int secondNewline = firstNewline >= 0 ? eventsString.IndexOf('\n', firstNewline + 1) : -1;
             if (secondNewline < 0 || lineStart <= secondNewline) return false;
 
-            return long.TryParse(eventsString.Substring(lineStart, pipe - lineStart), out lastRelativeMs);
+            if (!long.TryParse(eventsString.AsSpan(lineStart, pipe - lineStart), out lastRelativeMs)) return false;
+            foreach (var line in eventsString.AsSpan().EnumerateLines())
+            {
+                var separator = line.IndexOf('|');
+                if (separator > 0 && long.TryParse(line[..separator], out firstRelativeMs))
+                    return firstRelativeMs <= lastRelativeMs;
+            }
+            return false;
         }
 
         private async Task ParseFileInBatchesAsync(string logPath, string regionCode, bool scanning, object raidsToUpload,
@@ -811,7 +807,7 @@ namespace TigerACT.Host.FflogsUpload
                 if (files.Length == 0) throw new Exception("No log files found in directory");
 
                 string logPath = files.OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
-                EnsureUploadableLogFile(logPath);
+                EnsureUploadableLogFile(logPath, cancellationToken);
                 UploadLog.Info($"[LiveLog] Monitoring: {Path.GetFileName(logPath)}");
 
                 int nextSegmentId = 1;
@@ -913,7 +909,7 @@ namespace TigerACT.Host.FflogsUpload
                                         null,
                                         cancellationToken).ConfigureAwait(false);
                                     UploadLog.Info($"[LiveLog] Switching to newer log file: {Path.GetFileName(newestFile)}");
-                                    EnsureUploadableLogFile(newestFile);
+                                    EnsureUploadableLogFile(newestFile, cancellationToken);
                                     logPath = newestFile;
                                     lastPosition = 0;
                                     livePhaseReady = false;
@@ -944,7 +940,7 @@ namespace TigerACT.Host.FflogsUpload
                             : null;
                         if (!string.IsNullOrEmpty(replacement))
                         {
-                            EnsureUploadableLogFile(replacement);
+                            EnsureUploadableLogFile(replacement, cancellationToken);
                             logPath = replacement;
                             lastPosition = 0;
                             livePhaseReady = false;
@@ -979,9 +975,9 @@ namespace TigerACT.Host.FflogsUpload
             }
         }
 
-        private static void EnsureUploadableLogFile(string logPath)
+        private static void EnsureUploadableLogFile(string logPath, CancellationToken token)
         {
-            if (TigerACT.Protocol.FflogsCaptureGuard.ContainsNonOpcodeCaptureMarker(logPath, failClosedOnError: true))
+            if (TigerACT.Protocol.FflogsCaptureGuard.ContainsNonOpcodeCaptureMarker(logPath, failClosedOnError: true, token))
             {
                 throw new FflogsUploadFailure(
                     TigerACT.Protocol.FflogsUploadProtocol.UnsupportedCapture,
@@ -1057,35 +1053,11 @@ namespace TigerACT.Host.FflogsUpload
 
                     if (masterResult.HasValue)
                     {
-                        var fr = fightsResult.Value;
-                        long globalStartTime = fr.TryGetProperty("startTime", out var gst) ? gst.GetInt64() : 0;
-                        var logVer = fr.TryGetProperty("logVersion", out var lvProp) ? lvProp.GetInt32() : 72;
-                        var gameVer = fr.TryGetProperty("gameVersion", out var gvProp) ? gvProp.GetInt32() : 1;
-                        var masterStr = BuildMasterTableString(fightsResult, masterResult.Value);
-
-                        foreach (var fight in fightsArray.EnumerateArray())
+                        foreach (var upload in ConvertFights(fightsResult.Value, fightsArray, masterResult.Value))
                         {
-                            var eventsStr = fight.TryGetProperty("eventsString", out var ev) ? ev.GetString() ?? "" : "";
-                            if (!TryGetLastEventRelativeTime(eventsStr, out long lastRel))
-                            {
-                                UploadLog.Warn($"[{context}] Skipping a fight with no valid final event time");
-                                continue;
-                            }
-
-                            long fightEndTime = globalStartTime + lastRel;
-                            var fightData = new FightData
-                            {
-                                Name = fight.TryGetProperty("name", out var n) ? n.GetString() ?? "Unknown" : "Unknown",
-                                StartTime = fight.TryGetProperty("startTime", out var s) ? s.GetInt64() : 0,
-                                EndTime = fight.TryGetProperty("endTime", out var e) ? e.GetInt64() : 0,
-                                EventsString = eventsStr,
-                                EventCount = fight.TryGetProperty("eventCount", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : 0,
-                                LogVersion = logVer,
-                                GameVersion = gameVer
-                            };
-                            UploadLog.Info($"[{context}] Uploading: {fightData.Name} (segment {nextSegmentId})");
-                            await onFightComplete(
-                                masterStr, fightData, nextSegmentId, globalStartTime, fightEndTime).ConfigureAwait(false);
+                            UploadLog.Info($"[{context}] Uploading segment {nextSegmentId}");
+                            await onFightComplete(upload.MasterTable, upload.Fight, nextSegmentId,
+                                upload.ReportStartTime, upload.FightEndTime).ConfigureAwait(false);
                             nextSegmentId++;
                         }
 
@@ -1113,7 +1085,7 @@ namespace TigerACT.Host.FflogsUpload
                     var doc = JsonDocument.Parse(json);
                     lock (_svc._ipcLock) { _svc._ipcMessages.Add(doc.RootElement.Clone()); }
                 }
-                catch (Exception ex) { UploadLog.Debug($"IPC parse error: {ex.Message}"); }
+                catch (Exception ex) { UploadLog.Debug($"IPC parse error: {ex.GetType().Name}"); }
             }
         }
     }

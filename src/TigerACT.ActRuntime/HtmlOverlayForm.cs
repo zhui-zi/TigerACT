@@ -1572,7 +1572,7 @@ internal sealed class HtmlOverlayForm : IHtmlOverlayHost
             }
             if (overlayMode && settings is not null)
             {
-                webView.ZoomFactor = Math.Clamp(settings.ZoomFactor, 0.25f, 5.0f);
+                webView.ZoomFactor = HtmlOverlayWindowSettings.ClampZoom(settings.ZoomFactor);
             }
             if (overlayMode)
             {
@@ -2723,7 +2723,7 @@ internal sealed class HtmlOverlayForm : IHtmlOverlayHost
 
             if (webView is not null)
             {
-                webView.ZoomFactor = Math.Clamp(zoomFactor, 0.25f, 5.0f);
+                webView.ZoomFactor = HtmlOverlayWindowSettings.ClampZoom(zoomFactor);
                 // Native cursor polling owns drag and resize independently of WebView2.
                 // Keeping WebView2 enabled while editing lets a click without a drag
                 // continue to activate controls in the overlay page.

@@ -1884,6 +1884,7 @@ public static partial class LegacyAssemblyRewriter
         WrapTriggernometryLogOrdering(module);
         UseTriggernometryEventTime(module);
         UseFallbackDnsForTriggernometry(module);
+        BindTriggernometryStartupReads(module);
         ObserveTriggernometryDrawingPipeline(module);
 
         var repositoryUpdate = module.Types

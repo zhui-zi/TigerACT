@@ -36,6 +36,7 @@ public static class FflogsUploadProtocol
     public const string DiscardPrepared = "discard-prepared";
     public const string UploadPrepared = "upload-prepared";
     public const string UploadLatest = "upload-latest";
+    public const string PrepareEncounter = "prepare-encounter";
     public const string UploadEncounter = "upload-encounter";
     public const string LiveStart = "live-start";
     public const string LiveStop = "live-stop";
@@ -118,6 +119,8 @@ public sealed class FflogsUploadRequest
     // Indexes into the fight list the last "prepare" answered with.
     public IReadOnlyList<int>? FightIndices { get; init; }
 
+    public Guid LiveSessionId { get; init; }
+
     public long EncounterStartUnixMs { get; init; }
 
     public long EncounterEndUnixMs { get; init; }
@@ -128,14 +131,20 @@ public sealed record FflogsUploadOptions(
     int Region,
     string GuildId,
     string Description,
-    bool IncludePreviousFights = false);
+    bool IncludePreviousFights = false)
+{
+    public static int NormalizeVisibility(int value) => value is >= 0 and <= 2 ? value : 1;
+
+    [System.Text.Json.Serialization.JsonRequired]
+    public int Visibility { get; init => field = NormalizeVisibility(value); } = NormalizeVisibility(Visibility);
+}
 
 // Where the game side placed the verified V8 runtime; the helper ships without one.
 public sealed record FflogsUploadEngine(string NativeDirectory, string IcuDataAssembly);
 
 public sealed record FflogsUploadGuild(string Id, string Name);
 
-public sealed record FflogsUploadFight(int Index, string Name, long EndUnixMs);
+public sealed record FflogsUploadFight(int Index, string Name, long EndUnixMs, long StartUnixMs = 0, string? Source = null);
 
 public sealed record FflogsUploadStatus(
     bool LoggedIn,

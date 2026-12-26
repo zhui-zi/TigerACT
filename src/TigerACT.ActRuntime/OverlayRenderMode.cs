@@ -26,7 +26,15 @@ public sealed class GameUiFusionSettings
 
     public bool ApplyFusionToCombatMeter { get; set; } = true;
 
-    public int OffscreenOverlayTargetFps { get; set; } = 30;
+    public const int DefaultTargetFps = 30;
+    public int OffscreenOverlayTargetFps { get; set; } = DefaultTargetFps;
+
+    public static int NormalizeFps(int fps) => fps switch
+    {
+        <= 15 => 15,
+        <= DefaultTargetFps => DefaultTargetFps,
+        _ => 60,
+    };
 
     public bool Normalize()
     {
@@ -37,12 +45,7 @@ public sealed class GameUiFusionSettings
             changed = true;
         }
 
-        var normalizedFps = OffscreenOverlayTargetFps switch
-        {
-            <= 15 => 15,
-            <= 30 => 30,
-            _ => 60,
-        };
+        var normalizedFps = NormalizeFps(OffscreenOverlayTargetFps);
         if (OffscreenOverlayTargetFps != normalizedFps)
         {
             OffscreenOverlayTargetFps = normalizedFps;

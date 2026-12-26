@@ -33,6 +33,8 @@ public sealed class PluginConfiguration : IPluginConfiguration
 
     public bool DebugMode { get; set; }
 
+    internal const int MaximumHistoryLimit = 200;
+    internal const int MaximumDelaySeconds = 120;
     public int HistoryLimit { get; set; } = 20;
 
     public HistoryFilter HistoryFilter { get; set; } = HistoryFilter.All;
@@ -111,22 +113,24 @@ public sealed class PluginConfiguration : IPluginConfiguration
         Fflogs ??= new();
         Audio.Normalize();
         EmbeddedPlugins ??= new();
-        HistoryLimit = Math.Clamp(HistoryLimit, 1, 500);
-        EncounterResetSeconds = Math.Clamp(EncounterResetSeconds, 0, 120);
+        HistoryLimit = Math.Clamp(HistoryLimit, 1, MaximumHistoryLimit);
+        EncounterResetSeconds = Math.Clamp(EncounterResetSeconds, 0, MaximumDelaySeconds);
         if (!Enum.IsDefined(EncounterResetMode)) EncounterResetMode = EncounterResetMode.DactDefault;
         Meter.Width = Math.Clamp(Meter.Width, MeterSettings.MinimumWidth, MeterSettings.MaximumWidth);
         Meter.Height = Math.Max(0, Meter.Height);
-        Meter.AutoHideDelaySeconds = Math.Clamp(Meter.AutoHideDelaySeconds, 0, 120);
+        Meter.AutoHideDelaySeconds = Math.Clamp(Meter.AutoHideDelaySeconds, 0, MaximumDelaySeconds);
         if (!Enum.IsDefined(Meter.DisplayScope)) Meter.DisplayScope = MeterDisplayScope.Party;
-        Meter.RefreshIntervalMs = Math.Clamp(Meter.RefreshIntervalMs, 50, 1000);
+        Meter.RefreshIntervalMs = Math.Clamp(Meter.RefreshIntervalMs, MeterSettings.MinimumRefreshMs, MeterSettings.MaximumRefreshMs);
         Meter.SortMode = MeterSortModeOptions.Normalize(Meter.SortMode);
-        Meter.BackgroundOpacity = Math.Clamp(Meter.BackgroundOpacity, 0.05f, 1f);
-        Meter.FontScale = Math.Clamp(Meter.FontScale, 0.7f, 2f);
+        Meter.BackgroundOpacity = float.IsFinite(Meter.BackgroundOpacity)
+            ? Math.Clamp(Meter.BackgroundOpacity, MeterSettings.MinimumOpacityPercent / 100f, 1f) : MeterSettings.DefaultOpacity;
+        Meter.FontScale = float.IsFinite(Meter.FontScale)
+            ? Math.Clamp(Meter.FontScale, MeterSettings.MinimumFontPercent / 100f, MeterSettings.MaximumFontPercent / 100f) : 1f;
         OverlayWindows = new(OverlayWindows ?? [], StringComparer.OrdinalIgnoreCase);
         foreach (var window in OverlayWindows.Values)
         {
-            window.ZoomFactor = Math.Clamp(window.ZoomFactor, 0.5f, 2.5f);
-            window.AutoHideDelaySeconds = Math.Clamp(window.AutoHideDelaySeconds, 0, 120);
+            window.ZoomFactor = HtmlOverlayWindowSettings.ClampZoom(window.ZoomFactor);
+            window.AutoHideDelaySeconds = Math.Clamp(window.AutoHideDelaySeconds, 0, MaximumDelaySeconds);
             if (!Enum.IsDefined(window.ConnectionMode)) window.ConnectionMode = OverlayConnectionMode.Auto;
         }
         DisabledActPluginIds = new(DisabledActPluginIds ?? [], StringComparer.OrdinalIgnoreCase);

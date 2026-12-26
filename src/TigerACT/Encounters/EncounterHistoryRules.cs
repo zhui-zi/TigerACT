@@ -2,8 +2,6 @@ using TigerACT.Core.Models;
 
 namespace TigerACT.Encounters;
 
-// Which saved fights the recent fight list shows. Saved with the configuration so the list reopens
-// the way the player left it.
 public enum HistoryFilter
 {
     All,
@@ -11,126 +9,118 @@ public enum HistoryFilter
     OpenWorld,
 }
 
-// One row of the recent fight list. Entry is a saved record or, for a run of open-world fights, a
-// folder that exists only for display; its SegmentRecords are the rows shown under it when open.
-// A single open-world record saved under the after-combat reset lists its fights too and is
-// shown as such a folder without being rebuilt.
 internal sealed record HistoryRow(Encounter Entry, bool OpenWorld)
 {
+    internal IReadOnlyList<Encounter> Summaries { get; init; } = [];
     public bool IsOpenWorldRun => OpenWorld && Entry.SegmentRecords.Count > 0;
 }
 
 internal static class EncounterHistoryRules
 {
-    // Open-world fights in one map with no longer pause than this read as one outing: a FATE
-    // chain, a hunt mark, a few goes at a striking dummy. A longer pause starts a new folder,
-    // so yesterday's practice does not merge with today's.
     internal static readonly TimeSpan OpenWorldRunGap = TimeSpan.FromMinutes(30);
 
-    // A duty (and a large-scale field duty) is always saved as one folder that only holds its
-    // pulls: the folder has no totals of its own. Everything else is an open-world fight.
-    // Having children is not enough to tell them apart: with the encounter split mode set to reset after
-    // combat, the open-world fights of one countdown are saved as a single record that carries
-    // their combined totals and lists them, and those records were filed under duties.
-    // This holds for top-level history entries only: the pulls inside a folder are leaves.
-    internal static bool IsOpenWorld(Encounter entry)
-        => entry.SegmentRecords.Count == 0 || entry.Combatants.Count > 0 || entry.ParsedPlayers is { Count: > 0 };
+    // A duty folder only contains pulls. Field sessions can also have children but keep their own totals.
+    internal static bool IsOpenWorld(Encounter entry) => !entry.IsImportedDuty && entry is
+        { SegmentRecords.Count: 0 } or { Combatants.Count: > 0 } or { ParsedPlayers.Count: > 0 };
 
-    // Duties and open-world fights each keep their own newest "limit" entries. With one shared
-    // allowance an evening of FATEs or hunt marks pushed every raid record out of history.
+    internal static Encounter DisplayRecord(Encounter entry)
+        => entry.SegmentRecords.Count > 0 && !IsOpenWorld(entry) ? entry.SegmentRecords[^1] : entry;
+
     internal static IReadOnlyList<Encounter> Retain(IEnumerable<Encounter> newestFirst, int limit)
     {
-        var kept = new List<Encounter>();
+        if (limit < 1) return [];
+
         var duties = 0;
-        var openWorld = 0;
-        foreach (var entry in newestFirst)
+        var fights = 0;
+        var result = new List<Encounter>();
+        foreach (var item in newestFirst)
         {
-            var count = IsOpenWorld(entry) ? ++openWorld : ++duties;
-            if (count <= limit) kept.Add(entry);
+            var count = IsOpenWorld(item) ? ++fights : ++duties;
+            if (count > limit) continue;
+            result.Add(item);
+            if (duties >= limit && fights >= limit) break;
         }
 
-        return kept;
+        return result;
     }
 
     internal static IReadOnlyList<HistoryRow> BuildRows(IReadOnlyList<Encounter> newestFirst, HistoryFilter filter)
     {
-        // Runs are formed on the whole list before filtering, so a duty between two fights
-        // splits them in every view and a folder holds the same fights whichever filter is on.
         var rows = new List<HistoryRow>();
-        var run = new List<Encounter>();
-        foreach (var entry in newestFirst)
+        var cursor = 0;
+        while (cursor < newestFirst.Count)
         {
-            if (!IsOpenWorld(entry))
+            var start = cursor++;
+            var first = newestFirst[start];
+            if (!IsOpenWorld(first))
             {
-                FlushRun(rows, run);
-                rows.Add(new HistoryRow(entry, false));
+                if (filter != HistoryFilter.OpenWorld) rows.Add(new(first, false));
                 continue;
             }
 
-            if (run.Count > 0 && !ContinuesRun(run[^1], entry)) FlushRun(rows, run);
-            run.Add(entry);
+            // Find run boundaries in the unfiltered list so a hidden duty still separates outings.
+            while (cursor < newestFirst.Count && BelongsToRun(newestFirst[cursor - 1], newestFirst[cursor]))
+                cursor++;
+
+            if (filter == HistoryFilter.Duty) continue;
+            var entry = cursor == start + 1 ? first : Combine(newestFirst, start, cursor);
+            var row = new HistoryRow(entry, true);
+            if (entry.SegmentRecords.Count > 0)
+                row = row with { Summaries = Enumerable.Range(start, cursor - start).Select(i => newestFirst[i])
+                    .Where(e => e.SegmentRecords.Count > 0 && (e.ActionSummaries.Count > 0 || e.DeathEvents.Count > 0)).ToArray() };
+            rows.Add(row);
         }
 
-        FlushRun(rows, run);
-        return filter switch
+        return rows;
+    }
+
+    private static bool BelongsToRun(Encounter next, Encounter previous)
+    {
+        if (!IsOpenWorld(previous)) return false;
+        if (next.StartTime < previous.StartTime ||
+            next.StartTime - (previous.EndTime ?? previous.StartTime) > OpenWorldRunGap) return false;
+
+        return (next.TerritoryId, previous.TerritoryId) switch
         {
-            HistoryFilter.Duty => rows.Where(static row => !row.OpenWorld).ToArray(),
-            HistoryFilter.OpenWorld => rows.Where(static row => row.OpenWorld).ToArray(),
-            _ => rows,
+            (> 0, > 0) => next.TerritoryId == previous.TerritoryId,
+            _ => string.Equals(next.ZoneName, previous.ZoneName, StringComparison.OrdinalIgnoreCase),
         };
     }
 
-    private static bool ContinuesRun(Encounter newer, Encounter older)
-        => SameMap(newer, older) && newer.StartTime - (older.EndTime ?? older.StartTime) <= OpenWorldRunGap;
-
-    private static bool SameMap(Encounter first, Encounter second)
-        => first.TerritoryId is > 0 && second.TerritoryId is > 0
-            ? first.TerritoryId == second.TerritoryId
-            // Records saved before territory ids were kept only have the zone name to go by.
-            : string.Equals(first.ZoneName, second.ZoneName, StringComparison.OrdinalIgnoreCase);
-
-    private static void FlushRun(List<HistoryRow> rows, List<Encounter> run)
+    private static Encounter Combine(IReadOnlyList<Encounter> entries, int start, int end)
     {
-        if (run.Count == 0) return;
-        // A lone fight stays an ordinary row; a folder around one record would only add a click.
-        rows.Add(new HistoryRow(run.Count == 1 ? run[0] : BuildRunFolder(run), true));
-        run.Clear();
-    }
-
-    private static Encounter BuildRunFolder(List<Encounter> newestFirst)
-    {
-        // Oldest first, like the pulls of a duty folder, so "record 1" is the first fight.
-        // A record saved under the after-combat reset already lists its fights; the folder
-        // shows those, since the list draws one level and a folder inside a folder would hide them.
-        var fights = Enumerable.Reverse(newestFirst)
-            .SelectMany(static entry => entry.SegmentRecords.Count > 0 ? entry.SegmentRecords : [entry])
-            .ToArray();
-        var zone = fights.Select(static fight => fight.ZoneName).LastOrDefault(static name => !string.IsNullOrWhiteSpace(name)) ?? string.Empty;
-        return new Encounter(
-            RunFolderId(fights[0].Id),
-            fights[0].StartTime,
-            fights.Max(static fight => fight.EndTime ?? fight.StartTime),
-            zone,
-            // The map names the folder, as the duty names a duty folder; each fight keeps its
-            // own enemy name on its row.
-            string.IsNullOrWhiteSpace(zone) ? fights[^1].EnemyName : zone,
-            Array.Empty<Combatant>(),
-            Array.Empty<DeathEvent>(),
-            Array.Empty<ActionSummary>())
+        var segments = new List<Encounter>(end - start);
+        for (var i = end - 1; i >= start; --i)
         {
-            TerritoryId = fights.Select(static fight => fight.TerritoryId).LastOrDefault(static id => id is > 0),
-            SegmentRecords = fights,
-            CombatDuration = TimeSpan.FromTicks(fights.Sum(static fight => fight.EffectiveDuration.Ticks)),
-        };
-    }
+            var record = entries[i];
+            if (record.SegmentRecords.Count == 0) segments.Add(record);
+            else segments.AddRange(record.SegmentRecords);
+        }
 
-    // The folder is never saved, so it needs an id of its own for the list. Deriving it from
-    // the first fight keeps it the same from frame to frame, and flipping bits keeps it from
-    // colliding with that fight's own row.
-    private static Guid RunFolderId(Guid firstFight)
-    {
-        var bytes = firstFight.ToByteArray();
-        for (var index = 0; index < bytes.Length; index++) bytes[index] ^= 0x5A;
-        return new Guid(bytes);
+        var first = segments[0];
+        var lastTime = first.EndTime ?? first.StartTime;
+        var duration = TimeSpan.Zero;
+        var zone = string.Empty;
+        uint? territory = null;
+        foreach (var segment in segments)
+        {
+            duration += segment.EffectiveDuration;
+            var finish = segment.EndTime ?? segment.StartTime;
+            if (finish > lastTime) lastTime = finish;
+            if (!string.IsNullOrWhiteSpace(segment.ZoneName)) zone = segment.ZoneName;
+            if (segment.TerritoryId is > 0) territory = segment.TerritoryId;
+        }
+
+        // Preserve the stable display key used for expanded folders across new pulls.
+        Span<byte> key = stackalloc byte[16];
+        first.Id.TryWriteBytes(key);
+        foreach (ref var part in key) part ^= 0x5A;
+        var label = zone.Length == 0 ? segments[^1].EnemyName : zone;
+        return new Encounter(new Guid(key), first.StartTime, lastTime, zone, label, [], [], [])
+        {
+            TerritoryId = territory,
+            CombatDuration = duration,
+            SegmentRecords = segments.ToArray(),
+        };
     }
 }

@@ -15,15 +15,13 @@ internal static class TriggernometryConfigurationRecovery
             "Config",
             "Triggernometry.config.xml");
         var previousPath = configurationPath + ".previous";
-        if (IsValid(configurationPath) || !IsValid(previousPath))
-        {
-            return null;
-        }
-
         var temporaryPath = configurationPath +
                             $".{Environment.ProcessId}.{Guid.NewGuid():N}.recovery.tmp";
         try
         {
+            if (IsValid(configurationPath) || !IsValid(previousPath))
+                return null;
+
             Directory.CreateDirectory(Path.GetDirectoryName(configurationPath)!);
             if (File.Exists(configurationPath))
             {
@@ -60,8 +58,9 @@ internal static class TriggernometryConfigurationRecovery
     {
         try
         {
-            var info = new FileInfo(path);
-            if (!info.Exists || info.Length is <= 0 or > MaximumConfigurationBytes)
+            // An active writer can leave a temporarily incomplete document. Defer recovery on contention.
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length is <= 0 or > MaximumConfigurationBytes)
             {
                 return false;
             }
@@ -72,11 +71,6 @@ internal static class TriggernometryConfigurationRecovery
                 XmlResolver = null,
                 MaxCharactersInDocument = MaximumConfigurationBytes,
             };
-            using var stream = new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
             using var reader = XmlReader.Create(stream, settings);
             var document = XDocument.Load(reader, LoadOptions.None);
             return string.Equals(
@@ -84,7 +78,7 @@ internal static class TriggernometryConfigurationRecovery
                 "Configuration",
                 StringComparison.Ordinal);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or XmlException)
         {
             return false;
         }

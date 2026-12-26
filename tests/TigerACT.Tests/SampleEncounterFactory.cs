@@ -73,4 +73,25 @@ public static class SampleEncounterFactory
             deaths,
             actions);
     }
+
+    internal static Encounter CreateMeter(DateTimeOffset now)
+    {
+        string[] names = ["星河旅人", "Tiger Test", "山吹", "夜空下的冒险者", "流星", "月光", "闪电", "海边的风"];
+        string[] jobs = ["SAM", "PCT", "VPR", "BRD", "DRK", "WAR", "AST", "WHM"];
+        var members = names.Select((name, i) =>
+        {
+            var damage = 8323100 - 856900 * i;
+            var dps = damage / 315.0;
+            return new Combatant((0x10000001 + i).ToString("X"), name, jobs[i], i == 1, damage,
+                i > 5 ? 3278000 - i * 165000 : i == 5 ? 145500 : 0, i == 5 ? 1 : 0,
+                dps, dps, dps, 324, 126 - i * 7, 17, Rdps: dps - 120,
+                DirectHits: 110 - 9 * i, HighestDamage: 236970 - i * 21200, PartyGroup: 1,
+                TotalDamageTaken: 332740 + i * 7130 + (i is 4 or 5 ? 410000 : 0),
+                TotalHealingTaken: 279000 + i * 12220, TotalOverheal: i > 5 ? 720000 - 45600 * i : 0,
+                HealHits: i > 5 ? 211 : 0, CriticalHeals: i > 5 ? 79 - 2 * i : 0);
+        }).ToArray();
+        return new Encounter(Guid.NewGuid(), now.AddSeconds(-315), now, "伊甸希望乐园", "暗之巫女", members, [],
+            [new(members[0].Id, "纷乱雪月花", 3392000, 0, 17, 7, 3), new(members[0].Id, "剑气", 1876000, 0, 23, 4, 5)])
+            { CombatDuration = TimeSpan.FromSeconds(315), PartyCapacity = 8 };
+    }
 }

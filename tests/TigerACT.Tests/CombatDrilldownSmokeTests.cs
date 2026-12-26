@@ -1,16 +1,8 @@
 using System.Globalization;
-using System.Text.Json;
 using Advanced_Combat_Tracker;
 using TigerACT.ActRuntime;
-using TigerACT.Core.Models;
-using TigerACT.Meter;
 using TigerACT.Parser;
-using TigerACT.Plugin;
-using TigerACT.UI;
 
-// Verifies the end-to-end combat drill-down pipeline: per-skill outgoing/incoming damage and
-// healing with overheal, EffectResult-refined pre-death timelines, death deduplication,
-// multi-segment duty accumulation, legacy JSON compatibility, and privacy ID masking.
 internal static class CombatDrilldownSmokeTests
 {
     private static readonly DateTimeOffset BaseTime = new(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
@@ -18,12 +10,10 @@ internal static class CombatDrilldownSmokeTests
     internal static void Run()
     {
         VerifyTrackerDutyAndDeathRecap();
+        VerifySourceHealing();
         VerifyTrackerOpenWorldAndFallback();
         VerifyMapperAndMultiSegmentAccumulation();
-        VerifyJsonRoundTripAndLegacyCompatibility();
-        VerifyPrivacyMasking();
-        VerifySampleEncounterDetails();
-        Console.WriteLine("Combat drill-down: skill breakdown, incoming damage/healing, overheal, EffectResult-refined death recap, multi-segment merging, legacy JSON and ID masking passed.");
+        Console.WriteLine("PASS  Combat actions, pet healing, death recap, and multi-segment accumulation");
     }
 
     private static void VerifyTrackerDutyAndDeathRecap()
@@ -160,6 +150,51 @@ internal static class CombatDrilldownSmokeTests
             "Second death after raise leaked stale pre-death events or failed to capture new recap.");
     }
 
+    private static void VerifySourceHealing()
+    {
+        var tank = new ActPlayerIdentity("Alice", "Carbuncle", "GNB", true, false) { EntityId = 0x10000001 };
+        var ally = new ActPlayerIdentity("Bob", "Carbuncle", "WHM", false, false) { EntityId = 0x10000002 };
+        IReadOnlyList<ActPlayerIdentity> party = [tank, ally];
+        var tracker = new EncounterDetailTracker();
+        tracker.StartEncounter(party);
+
+        var attack = BuildActionLine("21", BaseTime, "10000001", "Alice", "3F0B", "Brutal Shell",
+            "40001001", "Boss", "710003", "27100000", 500_000, 900_000, "00000101").Split('|');
+        attack[10] = "04";
+        attack[11] = "27108000";
+        attack[34] = attack[35] = "100000";
+        tracker.ObserveRawLine(BaseTime, string.Join('|', attack), party);
+
+        // Heal the ally for 15k and the caster twice for 10k each.
+        var mixed = BuildActionLine("22", BaseTime.AddSeconds(1), "10000001", "Alice", "1234", "Shared Heal",
+            "10000002", "Bob", "04", "3A980000", 75_000, 80_000, "00000102").Split('|');
+        mixed[10] = "00200004";
+        mixed[12] = "04";
+        mixed[11] = mixed[13] = "27108000";
+        mixed[34] = "85000";
+        mixed[35] = "100000";
+        tracker.ObserveRawLine(BaseTime.AddSeconds(1), string.Join('|', mixed), party);
+        tracker.ObserveRawLine(BaseTime.AddSeconds(1.1),
+            $"37|{BaseTime.AddSeconds(1.1):O}|10000001|Alice|00000102|99000|100000", party);
+        tracker.ObserveObservedDeath(BaseTime.AddSeconds(2), tank);
+
+        var snapshot = tracker.BuildSnapshot(EncounterMode.DutyAttempt);
+        var totals = snapshot.TotalsByCombatant[tank.DisplayName];
+        Check(totals.TotalHealingTaken == 30_000 && totals.TotalOverheal == 25_000 && totals.CriticalHeals == 1 &&
+              snapshot.TotalsByCombatant[ally.DisplayName].TotalHealingTaken == 15_000,
+            "Caster and target healing must use separate HP pools.");
+        var shell = snapshot.ActionSummaries.Single(a =>
+            a.Kind == ActActionSummaryKind.OutgoingHealing && a.ActionName == "Brutal Shell");
+        Check(shell.TotalHealing == 10_000 && shell.TotalOverheal == 10_000,
+            "Attack self-healing at full HP must be entirely overheal.");
+        Check(snapshot.DeathEvents.Single().RecapEvents is
+            [
+                { ActionName: "Brutal Shell", TargetHpAfter: 100_000, TargetMaxHp: 100_000 },
+                { IsCritical: true, TargetHpAfter: 95_000, Overheal: 0 },
+                { TargetHpAfter: 99_000, Overheal: 5_000 },
+            ], "Caster recap must track self-heals and the caster's effect result.");
+    }
+
     private static void VerifyTrackerOpenWorldAndFallback()
     {
         var sam = new ActPlayerIdentity("Alice", "Carbuncle", "SAM", true, false) { EntityId = 0x10000001, PartyGroup = 0 };
@@ -262,58 +297,6 @@ internal static class CombatDrilldownSmokeTests
               merged.DeathEvents[0].CombatantId == "Alice@Carbuncle" &&
               merged.DeathEvents[1].CombatantId == "Bob@Carbuncle",
             $"Merged death events count/order mismatch: {merged.DeathEvents.Count}");
-    }
-
-    private static void VerifyJsonRoundTripAndLegacyCompatibility()
-    {
-        var sample = SampleEncounterFactory.Create(BaseTime);
-        var json = JsonSerializer.Serialize(sample);
-        var restored = JsonSerializer.Deserialize<Encounter>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
-        Check(restored.ActionSummaries.Count == sample.ActionSummaries.Count &&
-              restored.DeathEvents.Count == sample.DeathEvents.Count &&
-              restored.DeathEvents[0].RecapEvents?.Count == 3,
-            "JSON round-trip lost drill-down summaries or death recap events.");
-
-        // Legacy ActionSummary JSON without Kind / TotalOverheal / CounterpartyName must infer healing cleanly.
-        const string legacyActionJson = """{"CombatantId":"p2","ActionName":"Cure","TotalDamage":0,"TotalHealing":12000,"Uses":3,"Crits":1,"DirectHits":0}""";
-        var legacyAction = JsonSerializer.Deserialize<ActionSummary>(legacyActionJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
-        Check(legacyAction.EffectiveKind == ActionSummaryKind.OutgoingHealing && legacyAction.EffectiveHealing == 12_000,
-            "Legacy ActionSummary deserialization failed to infer OutgoingHealing.");
-
-        const string legacyDeathJson = """{"Timestamp":"2026-12-05T12:01:00+00:00","CombatantId":"p3","CombatantName":"Party Member B","LastDamageSource":"Boss"}""";
-        var legacyDeath = JsonSerializer.Deserialize<DeathEvent>(legacyDeathJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
-        Check(legacyDeath.LastDamageSource == "Boss" && legacyDeath.RecapEvents is null,
-            "Legacy DeathEvent deserialization failed.");
-    }
-
-    private static void VerifyPrivacyMasking()
-    {
-        var config = new PluginConfiguration { UiLanguage = "zh-CN" };
-        config.Meter.PlayerIdentityMode = PlayerIdentityMode.Anonymous;
-        var text = new UiText();
-        IReadOnlyList<Combatant> party =
-        [
-            new Combatant("Alice@Carbuncle", "Alice@Carbuncle", "SAM", true, 1000, 0, 0),
-            new Combatant("Bob@Carbuncle", "Bob@Carbuncle", "WHM", false, 500, 2000, 0),
-        ];
-
-        var maskedHealer = PlayerIdentityFormatter.FormatPartyOrRawName("Bob@Carbuncle", "Bob@Carbuncle", party, config.Meter, text);
-        var bossName = PlayerIdentityFormatter.FormatPartyOrRawName(null, "Omega-M", party, config.Meter, text);
-        Check(maskedHealer == "玩家 1" && bossName == "Omega-M",
-            $"Privacy masking mismatch: healer='{maskedHealer}', boss='{bossName}'");
-    }
-
-    private static void VerifySampleEncounterDetails()
-    {
-        var sample = SampleEncounterFactory.Create(BaseTime);
-        var kinds = sample.ActionSummaries.Select(static s => s.EffectiveKind).Distinct().ToHashSet();
-        Check(kinds.Contains(ActionSummaryKind.OutgoingDamage) &&
-              kinds.Contains(ActionSummaryKind.OutgoingHealing) &&
-              kinds.Contains(ActionSummaryKind.IncomingDamage) &&
-              kinds.Contains(ActionSummaryKind.IncomingHealing) &&
-              sample.DeathEvents.Count == 1 &&
-              sample.DeathEvents[0].RecapEvents is { Count: 3 },
-            "SampleEncounterFactory must populate all four drill-down kinds and a death recap.");
     }
 
     private static string BuildActionLine(

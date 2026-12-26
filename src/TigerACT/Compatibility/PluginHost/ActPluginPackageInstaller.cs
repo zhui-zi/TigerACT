@@ -98,8 +98,7 @@ public sealed partial class ActPluginPackageInstaller
                     throw new InvalidDataException("Select an ACT plugin .dll or .zip file.");
             }
 
-            CreateManifestWhenMissing(stagingDirectory);
-            var manifest = await ReadManifestAsync(stagingDirectory, cancellationToken).ConfigureAwait(false);
+            var manifest = await ResolveManifestAsync(stagingDirectory, cancellationToken).ConfigureAwait(false);
             ValidateManifest(manifest, stagingDirectory);
             if (expectedPluginId is not null &&
                 !string.Equals(manifest.Id, expectedPluginId, StringComparison.OrdinalIgnoreCase))
@@ -384,12 +383,24 @@ public sealed partial class ActPluginPackageInstaller
         }
     }
 
-    private static void CreateManifestWhenMissing(string stagingDirectory)
+    private static async Task<ActPluginManifest> ResolveManifestAsync(string stagingDirectory, CancellationToken token)
     {
-        var manifestPath = Path.Combine(stagingDirectory, ActPluginManifest.FileName);
-        if (File.Exists(manifestPath))
+        token.ThrowIfCancellationRequested();
+        if (File.Exists(Path.Combine(stagingDirectory, ActPluginManifest.FileName)))
+            return await ReadManifestAsync(stagingDirectory, token).ConfigureAwait(false);
+
+        var nested = Directory.EnumerateFiles(stagingDirectory, ActPluginManifest.FileName, SearchOption.AllDirectories)
+            .Take(2).ToArray();
+        if (nested.Length > 1)
+            throw new InvalidDataException("Multiple plugin manifests found. Select a single extension package.");
+        if (nested.Length == 1)
         {
-            return;
+            var directory = Path.GetDirectoryName(nested[0])!;
+            var manifest = await ReadManifestAsync(directory, token).ConfigureAwait(false);
+            ValidateManifest(manifest, directory);
+            manifest.EntryAssembly = Path.GetRelativePath(stagingDirectory, Path.Combine(directory, manifest.EntryAssembly));
+            File.Delete(nested[0]);
+            return manifest;
         }
 
         foreach (var known in KnownPlugins)
@@ -412,7 +423,7 @@ public sealed partial class ActPluginPackageInstaller
                               .GetVersionInfo(versionAssembly ?? assembly)
                               .FileVersion
                           ?? "unknown";
-            var manifest = new ActPluginManifest
+            return new ActPluginManifest
             {
                 Id = known.Id,
                 Name = known.Name,
@@ -423,11 +434,6 @@ public sealed partial class ActPluginPackageInstaller
                 EntryType = known.EntryType,
                 RequestedCapabilities = known.Id == "simulant" ? ["NativeGameMemory"] : [],
             };
-            File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest, new JsonSerializerOptions
-            {
-                WriteIndented = true,
-            }));
-            return;
         }
 
         var candidates = DiscoverActPluginEntryPoints(stagingDirectory);
@@ -440,7 +446,7 @@ public sealed partial class ActPluginPackageInstaller
         }
 
         var candidate = candidates[0];
-        var generatedManifest = new ActPluginManifest
+        return new ActPluginManifest
         {
             Id = CreatePluginId(candidate.AssemblyName),
             Name = candidate.AssemblyName == "ACT.JSB_5" ? "繁华的绝神兵泰坦工具" : candidate.AssemblyName,
@@ -449,14 +455,7 @@ public sealed partial class ActPluginPackageInstaller
             HostApiVersion = 1,
             EntryAssembly = Path.GetRelativePath(stagingDirectory, candidate.AssemblyPath),
             EntryType = candidate.EntryType,
-            RequestedCapabilities = InferCapabilities(candidate.AssemblyPath)
-                .Select(static capability => capability.ToString())
-                .ToArray(),
         };
-        File.WriteAllText(manifestPath, JsonSerializer.Serialize(generatedManifest, new JsonSerializerOptions
-        {
-            WriteIndented = true,
-        }));
     }
 
     private static void StageLooseDll(string dllPath, string stagingDirectory, bool managed)

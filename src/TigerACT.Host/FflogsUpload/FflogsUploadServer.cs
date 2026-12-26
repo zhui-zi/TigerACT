@@ -148,9 +148,7 @@ internal sealed class FflogsUploadSession : IDisposable
 {
     private const string NativeLibraryName = "ClearScriptV8.win-x64.dll";
 
-    // DACT closes its own record when combat ends, FF Logs at the last event of the pull, so the
-    // two end times differ by seconds. Consecutive pulls are further apart than this.
-    private const long EncounterMatchToleranceMs = 180_000;
+    private const long AutomaticMatchToleranceMs = 30_000;
     private const int MaximumEncounterLogCandidates = 3;
 
     private static readonly object EngineSync = new();
@@ -167,6 +165,8 @@ internal sealed class FflogsUploadSession : IDisposable
     private bool chineseSite;
     private IReadOnlyList<ParserEngine.FightUpload> prepared = [];
     private string preparedFileName = string.Empty;
+    private string[] encounterFiles = [];
+    private Guid liveSessionId;
 
     public FflogsUploadSession(string cacheRoot, string? loopbackSite)
     {
@@ -182,12 +182,9 @@ internal sealed class FflogsUploadSession : IDisposable
             {
                 case FflogsUploadProtocol.Status:
                     return Reply();
-                case FflogsUploadProtocol.LiveStop:
-                    Current()?.StopLiveLog();
-                    return Reply();
                 case FflogsUploadProtocol.LiveStart:
-                    StartLive(request);
-                    return Reply();
+                case FflogsUploadProtocol.LiveStop:
+                case FflogsUploadProtocol.PrepareEncounter:
                 case FflogsUploadProtocol.Login:
                 case FflogsUploadProtocol.Logout:
                 case FflogsUploadProtocol.Prepare:
@@ -227,6 +224,17 @@ internal sealed class FflogsUploadSession : IDisposable
     {
         switch (request.Operation)
         {
+            case FflogsUploadProtocol.LiveStart:
+                StartLive(request, cancellationToken);
+                return Reply();
+            case FflogsUploadProtocol.LiveStop:
+                if ((request.LiveSessionId == Guid.Empty || request.LiveSessionId == liveSessionId) && Current() is { } live)
+                {
+                    await live.WaitForLiveLogAsync().ConfigureAwait(false);
+                    if (live.IsLiveLogging)
+                        throw new FflogsUploadFailure(FflogsUploadProtocol.Failed, "正在结束报告，请稍后检查同步状态。");
+                }
+                return Reply();
             case FflogsUploadProtocol.Login:
                 await LoginAsync(request, cancellationToken).ConfigureAwait(false);
                 return Reply();
@@ -243,7 +251,7 @@ internal sealed class FflogsUploadSession : IDisposable
                 ConfigureEngine(request.Engine);
                 using var source = await SelectedNetworkLog.OpenAsync(
                     request.LogFilePath ?? LatestLog(request.LogDirectory), cancellationToken).ConfigureAwait(false);
-                EnsureUploadableLog(source.FilePath);
+                EnsureUploadableLog(source.FilePath, cancellationToken);
                 var fights = await current.PrepareUploadsAsync(source.FilePath, RegionCode, cancellationToken).ConfigureAwait(false);
                 lock (sync)
                 {
@@ -265,12 +273,12 @@ internal sealed class FflogsUploadSession : IDisposable
                     fileName = preparedFileName;
                 }
 
-                var selected = (request.FightIndices ?? [])
-                    .Distinct()
-                    .Where(index => index >= 0 && index < fights.Count)
-                    .Order()
-                    .Select(index => fights[index])
-                    .ToList();
+                var indices = (request.FightIndices ?? []).Distinct().Order().ToArray();
+                if (indices.Any(index => index < 0 || index >= fights.Count) ||
+                    (encounterFiles.Length > 0 && indices.Length != 1))
+                    throw new FflogsUploadFailure(FflogsUploadProtocol.NoFights, "请选择有效的战斗场次。");
+                if (encounterFiles.Length > 0) fileName = encounterFiles[indices[0]];
+                var selected = indices.Select(index => fights[index]).ToList();
                 if (selected.Count == 0)
                     throw new FflogsUploadFailure(FflogsUploadProtocol.NoFights, "No prepared fight was selected.");
                 var code = await current.UploadPreparedAsync(
@@ -285,18 +293,14 @@ internal sealed class FflogsUploadSession : IDisposable
                 var options = RequireOptions(request);
                 ConfigureEngine(request.Engine);
                 var path = LatestLog(request.LogDirectory);
-                EnsureUploadableLog(path);
+                EnsureUploadableLog(path, cancellationToken);
                 var code = await current.UploadLogAsync(
                     path, options.Region, RegionCode, options.Visibility, options.GuildId, options.Description,
                     cancellationToken).ConfigureAwait(false);
                 return Reply() with { ReportCode = code, FightCount = current.LastUploadFightCount };
             }
             default:
-                return Reply() with
-                {
-                    ReportCode = await UploadEncounterAsync(request, cancellationToken).ConfigureAwait(false),
-                    FightCount = 1,
-                };
+                return await MatchEncounterAsync(request, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -321,22 +325,18 @@ internal sealed class FflogsUploadSession : IDisposable
         Replace(next, request.ChineseSite);
     }
 
-    // Uploads the one pull a history record stands for. Only logs written during that pull are
-    // parsed: a night of raiding is hundreds of megabytes per file, and the two-pass parse
-    // replays the file once per pull it contains.
-    private async Task<string> UploadEncounterAsync(FflogsUploadRequest request, CancellationToken cancellationToken)
+    private async Task<FflogsUploadResponse> MatchEncounterAsync(FflogsUploadRequest request, CancellationToken cancellationToken)
     {
+        ClearPrepared();
         var current = RequireClient();
-        var options = RequireOptions(request);
         ConfigureEngine(request.Engine);
         var directory = RequireDirectory(request.LogDirectory);
+        var matches = new List<(ParserEngine.FightUpload Upload, string File)>();
         var start = request.EncounterStartUnixMs;
         var end = Math.Max(request.EncounterEndUnixMs, start);
         var candidates = Directory.GetFiles(directory, "Network_*.log")
             .Select(path => new FileInfo(path))
-            // Logs are written one after another, so the pull is in the first file that was
-            // still written to after it began, or in the next one when the log rotated during
-            // the pull. Creation time is not used: copying a log elsewhere resets it.
+            // Check the earliest rotations that can still contain the pull.
             .Where(file => new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds() >= start)
             .OrderBy(file => file.LastWriteTimeUtc)
             .Take(MaximumEncounterLogCandidates)
@@ -345,26 +345,39 @@ internal sealed class FflogsUploadSession : IDisposable
         foreach (var file in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (FflogsCaptureGuard.ContainsNonOpcodeCaptureMarker(file.FullName, failClosedOnError: true))
+            if (FflogsCaptureGuard.ContainsNonOpcodeCaptureMarker(file.FullName, failClosedOnError: true, cancellationToken))
             {
                 sawBlockedCandidate = true;
                 continue;
             }
             var fights = await current.PrepareUploadsAsync(file.FullName, RegionCode, cancellationToken).ConfigureAwait(false);
-            // FightStartTime is the time base shared by every fight of the log, not this pull's
-            // own start; FightEndTime is the absolute time of the pull's last event and is what
-            // the site itself receives as the segment end.
-            var match = fights
-                .Where(fight => fight.FightEndTime >= start)
-                .OrderBy(fight => Math.Abs(fight.FightEndTime - end))
-                .FirstOrDefault();
-            if (match is null || Math.Abs(match.FightEndTime - end) > EncounterMatchToleranceMs) continue;
-            return await current.UploadPreparedAsync(
-                file.Name, [match], options.Region, options.Visibility, options.GuildId, options.Description,
-                cancellationToken).ConfigureAwait(false);
+            foreach (var fight in fights)
+            {
+                var overlap = Math.Min(end, fight.FightEndTime) - Math.Max(start, fight.FirstEventTime);
+                var shorter = Math.Min(end - start, fight.FightEndTime - fight.FirstEventTime);
+                if (overlap > 0 && overlap >= shorter / 2) matches.Add((fight, file.Name));
+            }
         }
 
-        if (sawBlockedCandidate)
+        if (matches.Count > 0 && request.Operation == FflogsUploadProtocol.PrepareEncounter)
+        {
+            var ordered = matches.OrderBy(item => Math.Abs(item.Upload.FightEndTime - end)).ToArray();
+            prepared = ordered.Select(item => item.Upload).ToArray();
+            encounterFiles = ordered.Select(item => item.File).ToArray();
+            return Reply() with { Fights = Summarize(prepared, encounterFiles) };
+        }
+
+        if (matches.Count == 1 && Math.Abs(matches[0].Upload.FirstEventTime - start) <= AutomaticMatchToleranceMs &&
+            Math.Abs(matches[0].Upload.FightEndTime - end) <= AutomaticMatchToleranceMs)
+        {
+            var (match, file) = matches[0];
+            var options = RequireOptions(request);
+            var code = await current.UploadPreparedAsync(file, [match], options.Region, options.Visibility,
+                options.GuildId, options.Description, cancellationToken).ConfigureAwait(false);
+            return Reply() with { ReportCode = code, FightCount = 1 };
+        }
+
+        if (matches.Count == 0 && sawBlockedCandidate)
         {
             throw new FflogsUploadFailure(
                 FflogsUploadProtocol.UnsupportedCapture,
@@ -374,22 +387,31 @@ internal sealed class FflogsUploadSession : IDisposable
         throw new FflogsUploadFailure(FflogsUploadProtocol.NoMatch, "No matching fight was found in the saved Network logs.");
     }
 
-    private void StartLive(FflogsUploadRequest request)
+    private void StartLive(FflogsUploadRequest request, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         var current = RequireClient();
         var options = RequireOptions(request);
         ConfigureEngine(request.Engine);
         var directory = RequireDirectory(request.LogDirectory);
         if (Directory.GetFiles(directory, "Network_*.log").Length == 0)
             throw new FflogsUploadFailure(FflogsUploadProtocol.NoLog, "No Network log file was found.");
-        EnsureUploadableLog(LatestLog(directory));
+        if (current.IsLiveLogging) throw new FflogsUploadFailure(FflogsUploadProtocol.Failed, "已有实时上传正在运行。");
+        EnsureUploadableLog(LatestLog(directory), token);
+        token.ThrowIfCancellationRequested();
+        liveSessionId = request.LiveSessionId;
         current.StartLiveLog(directory, options.Region, RegionCode, options.Visibility, options.GuildId,
             options.Description, options.IncludePreviousFights);
+        if (token.IsCancellationRequested)
+        {
+            current.StopLiveLog();
+            token.ThrowIfCancellationRequested();
+        }
     }
 
-    private static void EnsureUploadableLog(string path)
+    private static void EnsureUploadableLog(string path, CancellationToken token)
     {
-        if (FflogsCaptureGuard.ContainsNonOpcodeCaptureMarker(path, failClosedOnError: true))
+        if (FflogsCaptureGuard.ContainsNonOpcodeCaptureMarker(path, failClosedOnError: true, token))
         {
             throw new FflogsUploadFailure(
                 FflogsUploadProtocol.UnsupportedCapture,
@@ -432,8 +454,9 @@ internal sealed class FflogsUploadSession : IDisposable
             : throw new FflogsUploadFailure(FflogsUploadProtocol.NoLog, "No Network log file was found.");
     }
 
-    private static IReadOnlyList<FflogsUploadFight> Summarize(IReadOnlyList<ParserEngine.FightUpload> fights)
-        => fights.Select((fight, index) => new FflogsUploadFight(index, fight.Fight.Name, fight.FightEndTime)).ToArray();
+    private static IReadOnlyList<FflogsUploadFight> Summarize(IReadOnlyList<ParserEngine.FightUpload> fights, string[]? files = null)
+        => fights.Select((fight, index) => new FflogsUploadFight(index, fight.Fight.Name, fight.FightEndTime,
+            fight.FirstEventTime, files?[index])).ToArray();
 
     // Swapping the client ends the previous session: its live upload stops and its report is
     // closed before the new account takes over.
@@ -447,6 +470,7 @@ internal sealed class FflogsUploadSession : IDisposable
             chineseSite = chinese;
             prepared = [];
             preparedFileName = string.Empty;
+            encounterFiles = [];
         }
 
         previous?.Dispose();
@@ -458,6 +482,7 @@ internal sealed class FflogsUploadSession : IDisposable
         {
             prepared = [];
             preparedFileName = string.Empty;
+            encounterFiles = [];
         }
     }
 

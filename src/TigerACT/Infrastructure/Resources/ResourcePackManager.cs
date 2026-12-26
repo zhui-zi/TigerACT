@@ -95,10 +95,12 @@ public sealed partial class ResourcePackManager : IDisposable
         }
 
         Exception? lastFailure = null;
-        foreach (var url in entry.Urls)
+        for (var attempt = 1; attempt <= DownloadAttemptsPerSource; attempt++)
         {
-            for (var attempt = 1; attempt <= DownloadAttemptsPerSource; attempt++)
+            for (var index = 0; index < entry.Urls.Count; index++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                var url = entry.Urls[index];
                 try
                 {
                     await DownloadWithResumeAsync(
@@ -106,7 +108,8 @@ public sealed partial class ResourcePackManager : IDisposable
                             partialPath,
                             entry.Size,
                             cancellationToken,
-                            progress)
+                            progress,
+                            fastFailover: index + 1 < entry.Urls.Count)
                         .ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     ValidateArchive(entry, partialPath);
@@ -122,7 +125,7 @@ public sealed partial class ResourcePackManager : IDisposable
                     lastFailure = ex;
                     logger.Warning(
                         $"Resource pack {entry.Id} source failed (attempt {attempt}/{DownloadAttemptsPerSource}): {url}: {ex.GetBaseException().Message}");
-                    if (ex is InvalidDataException)
+                    if (ex is InvalidDataException or HttpRequestException { StatusCode: HttpStatusCode.RequestedRangeNotSatisfiable })
                     {
                         // A bad archive cannot be resumed safely from another mirror.
                         TryDeleteFile(partialPath);
@@ -152,14 +155,15 @@ public sealed partial class ResourcePackManager : IDisposable
             request.Headers.Range = new RangeHeaderValue(existingLength, null);
         }
 
-        using var headers = fastFailover ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
-        headers?.CancelAfter(TimeSpan.FromSeconds(12));
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var timeout = TimeSpan.FromSeconds(fastFailover ? 12 : 45);
+        idle.CancelAfter(timeout);
         using var response = await httpClient.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
-                headers?.Token ?? cancellationToken)
+                idle.Token)
             .ConfigureAwait(false);
-        headers?.CancelAfter(Timeout.InfiniteTimeSpan);
+        idle.CancelAfter(timeout);
         response.EnsureSuccessStatusCode();
         var append = existingLength > 0 && response.StatusCode == HttpStatusCode.PartialContent;
         if (response.StatusCode == HttpStatusCode.PartialContent &&
@@ -169,7 +173,7 @@ public sealed partial class ResourcePackManager : IDisposable
             TryDeleteFile(partialPath);
             throw new InvalidDataException("Unexpected download range.");
         }
-        await using var source = await response.Content.ReadAsStreamAsync(cancellationToken)
+        await using var source = await response.Content.ReadAsStreamAsync(idle.Token)
             .ConfigureAwait(false);
         await using var destination = new FileStream(
             partialPath,
@@ -185,7 +189,8 @@ public sealed partial class ResourcePackManager : IDisposable
         {
             while (true)
             {
-                var count = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                idle.CancelAfter(timeout);
+                var count = await source.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
                 if (count == 0) break;
                 received += count;
                 if (received > expectedLength)

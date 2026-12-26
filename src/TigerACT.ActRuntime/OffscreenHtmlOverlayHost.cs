@@ -281,7 +281,6 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private volatile bool combatActive;
     private volatile bool autoHiddenOutOfCombat;
     private volatile bool captureVisuals = true;
-    private volatile int targetFps = 30;
     private volatile bool screencastActive;
     private volatile bool disposing;
     private int disposeStarted;
@@ -302,11 +301,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private volatile int statusValue = (int)OffscreenOverlayStatus.Idle;
     private volatile string statusDetail = string.Empty;
 
-    private OffscreenFrameSnapshot latestFrame;
-    private long frameSequence;
-    private int decodeInFlight;
-    private string? pendingScreencastBase64;
-    private long lastFrameAckTimestamp;
+    internal OffscreenFrameStream Frames { get; } = new();
 
     private NativeCactbotSnapshot latestCactbotSnapshot = NativeCactbotSnapshot.Empty;
     private long cactbotVersion;
@@ -384,14 +379,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
 
     public event Action? Hidden;
 
-    public bool TryGetLatestFrame(out OffscreenFrameSnapshot frame)
-    {
-        lock (stateLock)
-        {
-            frame = latestFrame;
-            return frame.Width > 0 && frame.Height > 0 && frame.RgbaPixels.Length > 0;
-        }
-    }
+    public bool TryGetLatestFrame(out OffscreenFrameSnapshot frame) => Frames.TryCopy(out frame);
 
     public void Show()
     {
@@ -470,21 +458,23 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
             return false;
         }
 
-        PostToSta(() =>
+        return TryPostToSta(() =>
         {
-            if (coreWebView2 is not null && !disposing)
+            if (disposing) return;
+            if (coreWebView2 == null)
             {
-                try
-                {
-                    coreWebView2.Reload();
-                }
-                catch (Exception ex)
-                {
-                    log.Warning($"Offscreen overlay '{OverlayTitle}' reload failed: {ex.Message}");
-                }
+                EnsureWebViewInitialized();
+                return;
+            }
+            try { coreWebView2.Reload(); }
+            catch (Exception ex)
+            {
+                log.Warning($"Offscreen overlay '{OverlayTitle}' reload failed: {ex.Message}");
+                ReleaseWebView();
+                statusValue = (int)OffscreenOverlayStatus.Idle;
+                EnsureWebViewInitialized();
             }
         });
-        return true;
     }
 
     public void SetTemporarilyHidden(bool hidden)
@@ -566,16 +556,9 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
 
     public void SetCapturePolicy(bool captureVisualsEnabled, int fps)
     {
-        var normalizedFps = fps switch
-        {
-            <= 15 => 15,
-            <= 30 => 30,
-            _ => 60,
-        };
-
-        var changed = captureVisuals != captureVisualsEnabled || targetFps != normalizedFps;
+        Frames.TargetFps = fps;
+        var changed = captureVisuals != captureVisualsEnabled;
         captureVisuals = captureVisualsEnabled;
-        targetFps = normalizedFps;
         if (changed)
         {
             PostToSta(UpdateScreencastState);
@@ -708,6 +691,15 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
             Volatile.Read(ref appliedRasterizationScale),
             Volatile.Read(ref appliedZoomFactor));
 
+    internal static double VisibleFrameFraction(double viewport, double frame, double dpiScale)
+    {
+        // WebView2 rounds up in both device-independent and physical pixels.
+        // Only crop that padding. A previous frame during a resize still scales to fit.
+        var logicalPixels = Math.Ceiling(viewport / dpiScale);
+        var paddedPixels = Math.Ceiling(logicalPixels * dpiScale);
+        return frame > viewport && Math.Round(frame) == paddedPixels ? viewport / frame : 1.0;
+    }
+
     internal static (double X, double Y) MapPhysicalToCssPoint(
         float physicalX,
         float physicalY,
@@ -720,15 +712,17 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     {
         var zoom = Math.Clamp(zoomFactor, 0.25, 4.0);
         var scale = Math.Clamp(rasterizationScale, 0.5, 4.0);
-        var effW = Math.Max(1.0, physicalWidth);
-        var effH = Math.Max(1.0, physicalHeight);
-        // CDP Page.screencastFrame metadata.deviceWidth is already divided by RasterizationScale,
-        // while CDP Input.dispatchMouseEvent expects CSS viewport coordinates divided by ZoomFactor too.
-        var cssWidth = deviceWidth > 1.0 ? deviceWidth / zoom : effW / (scale * zoom);
-        var cssHeight = deviceHeight > 1.0 ? deviceHeight / zoom : effH / (scale * zoom);
-        var u = Math.Clamp(physicalX / effW, 0.0, 1.0);
-        var v = Math.Clamp(physicalY / effH, 0.0, 1.0);
-        return (u * cssWidth, v * cssHeight);
+        double MapAxis(double position, double viewport, double device)
+        {
+            viewport = Math.Max(1.0, viewport);
+            // CDP reports device-independent dimensions before page zoom.
+            var visible = device > 1.0
+                ? device * VisibleFrameFraction(viewport, device * scale, scale)
+                : viewport / scale;
+            return Math.Clamp(position / viewport, 0.0, 1.0) * visible / zoom;
+        }
+
+        return (MapAxis(physicalX, physicalWidth, deviceWidth), MapAxis(physicalY, physicalHeight, deviceHeight));
     }
 
     public void ForwardKeyEvent(bool down, int virtualKey, string key, string code, int modifiers)
@@ -828,7 +822,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         {
             disposing = true;
             visible = false;
-            pendingScreencastBase64 = null;
+            Frames.Reset();
             threadToJoin = staThread;
             windowToShutdown = hostWindow;
         }
@@ -1103,6 +1097,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
             catch (Exception ex) when (attempt < MaximumWebViewInitializationAttempts &&
                                        HtmlOverlayForm.IsTransientWebViewInitializationFailure(ex))
             {
+                ReleaseWebView();
                 log.Warning(
                     $"Offscreen overlay '{OverlayTitle}' WebView2 init attempt {attempt} failed transiently: {ex.Message}");
                 await Task.Delay(attempt * 300, shutdownCts.Token).ConfigureAwait(true);
@@ -1114,6 +1109,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
                     return;
                 }
 
+                ReleaseWebView();
                 statusValue = (int)OffscreenOverlayStatus.Error;
                 statusDetail = HtmlOverlayForm.DescribeWebViewInitializationFailure(ex);
                 log.Error(ex, $"Offscreen overlay '{OverlayTitle}' WebView2 initialization failed.");
@@ -1161,7 +1157,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
 
         try
         {
-            var zoom = settings is null ? 1.0 : Math.Clamp(settings.ZoomFactor, 0.5f, 2.5f);
+            var zoom = settings is null ? 1.0 : HtmlOverlayWindowSettings.ClampZoom(settings.ZoomFactor);
             Volatile.Write(ref appliedZoomFactor, zoom);
             if (Math.Abs(controller.ZoomFactor - zoom) > 0.005)
             {
@@ -1271,6 +1267,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         }
         else
         {
+            Frames.Reset();
             _ = DispatchCdpFireAndForgetAsync(target, "Page.stopScreencast", "{}");
         }
     }
@@ -1278,7 +1275,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private void OnScreencastFrameReceived(object? sender, CoreWebView2DevToolsProtocolEventReceivedEventArgs e)
     {
         var target = coreWebView2;
-        if (target is null || disposing)
+        if (target is null || disposing || !ReferenceEquals(sender, screencastReceiver))
         {
             return;
         }
@@ -1317,26 +1314,8 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
             return;
         }
 
-        var minIntervalTicks = Stopwatch.Frequency / Math.Max(1, targetFps);
-        var now = Stopwatch.GetTimestamp();
-        var elapsed = now - Volatile.Read(ref lastFrameAckTimestamp);
-        var ackDelayMs = elapsed < minIntervalTicks
-            ? (int)Math.Clamp((minIntervalTicks - elapsed) * 1000 / Stopwatch.Frequency, 1, 100)
-            : 0;
-
-        // Keep the latest frame if a decode is already in flight so the final repaint of a UI
-        // interaction (click/hover/dropdown) is never silently discarded.
-        lock (stateLock)
-        {
-            pendingScreencastBase64 = base64Data;
-        }
-
-        if (Interlocked.Exchange(ref decodeInFlight, 1) == 0)
-        {
-            _ = Task.Run(DrainPendingScreencastFrames);
-        }
-
-        Volatile.Write(ref lastFrameAckTimestamp, now);
+        var ackDelayMs = Frames.DelayMs;
+        _ = Frames.Submit(base64Data);
         if (ackDelayMs <= 0)
         {
             _ = DispatchCdpFireAndForgetAsync(
@@ -1462,66 +1441,13 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         }
     }
 
-    private void DrainPendingScreencastFrames()
-    {
-        try
-        {
-            while (!disposing)
-            {
-                string? nextBase64;
-                lock (stateLock)
-                {
-                    nextBase64 = pendingScreencastBase64;
-                    pendingScreencastBase64 = null;
-                }
-
-                if (string.IsNullOrEmpty(nextBase64))
-                {
-                    break;
-                }
-
-                try
-                {
-                    var pngBytes = Convert.FromBase64String(nextBase64);
-                    var rgba = OffscreenFrameDecoder.DecodePngToStraightRgba(pngBytes, out var width, out var height);
-                    if (width > 0 && height > 0 && rgba.Length > 0)
-                    {
-                        var nextId = Interlocked.Increment(ref frameSequence);
-                        lock (stateLock)
-                        {
-                            latestFrame = new OffscreenFrameSnapshot(rgba, width, height, nextId);
-                        }
-                    }
-                }
-                catch
-                {
-                    // Drop malformed transient frame; next frame will recover automatically.
-                }
-            }
-        }
-        finally
-        {
-            Interlocked.Exchange(ref decodeInFlight, 0);
-            var hasMore = false;
-            lock (stateLock)
-            {
-                hasMore = !disposing && !string.IsNullOrEmpty(pendingScreencastBase64);
-            }
-
-            if (hasMore && Interlocked.Exchange(ref decodeInFlight, 1) == 0)
-            {
-                _ = Task.Run(DrainPendingScreencastFrames);
-            }
-        }
-    }
-
     private async Task CaptureSeedFrameAsync(CoreWebView2 target)
     {
         try
         {
-            var baselineSequence = Volatile.Read(ref frameSequence);
+            var baseline = Frames.Revision;
             await Task.Delay(60).ConfigureAwait(true);
-            if (disposing || !screencastActive || !ReferenceEquals(coreWebView2, target))
+            if (disposing || !screencastActive || !ReferenceEquals(coreWebView2, target) || Frames.Revision != baseline)
             {
                 return;
             }
@@ -1546,28 +1472,8 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
                 return;
             }
 
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    var pngBytes = Convert.FromBase64String(base64Data);
-                    var rgba = OffscreenFrameDecoder.DecodePngToStraightRgba(pngBytes, out var width, out var height);
-                    if (width > 0 && height > 0 && rgba.Length > 0)
-                    {
-                        lock (stateLock)
-                        {
-                            if (Volatile.Read(ref frameSequence) == baselineSequence)
-                            {
-                                var nextId = Interlocked.Increment(ref frameSequence);
-                                latestFrame = new OffscreenFrameSnapshot(rgba, width, height, nextId);
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                }
-            });
+            if (screencastActive && ReferenceEquals(coreWebView2, target))
+                _ = Frames.Submit(base64Data, baseline);
         }
         catch
         {
@@ -1595,25 +1501,45 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
     {
         log.Warning($"Offscreen overlay '{OverlayTitle}' WebView2 process failed: {e.ProcessFailedKind}");
-        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited &&
+            ReferenceEquals(sender, coreWebView2))
         {
-            screencastActive = false;
-            if (screencastReceiver is not null)
-            {
-                try
-                {
-                    screencastReceiver.DevToolsProtocolEventReceived -= OnScreencastFrameReceived;
-                }
-                catch
-                {
-                }
-                screencastReceiver = null;
-            }
-            controller = null;
-            coreWebView2 = null;
-            statusValue = (int)OffscreenOverlayStatus.Error;
-            statusDetail = "Browser process exited.";
+            BrowserExited();
         }
+    }
+
+    private void BrowserExited()
+    {
+        ReleaseWebView();
+        statusDetail = "浏览器已退出，请刷新悬浮窗。";
+        statusValue = (int)OffscreenOverlayStatus.Error;
+    }
+
+    private void ReleaseWebView()
+    {
+        var receiver = screencastReceiver;
+        var web = coreWebView2;
+        var previous = controller;
+        screencastActive = false;
+        screencastReceiver = null;
+        coreWebView2 = null;
+        controller = null;
+        environment = null;
+        Frames.Reset();
+        Volatile.Write(ref latestCactbotSnapshot, NativeCactbotSnapshot.Empty);
+        try
+        {
+            if (receiver != null) receiver.DevToolsProtocolEventReceived -= OnScreencastFrameReceived;
+            if (web != null)
+            {
+                web.ProcessFailed -= OnProcessFailed;
+                web.WebMessageReceived -= OnWebMessageReceived;
+                web.ScriptDialogOpening -= OnScriptDialogOpening;
+                web.NavigationCompleted -= OnNavigationCompleted;
+            }
+        }
+        catch { }
+        try { previous?.Close(); } catch { }
     }
 
     private static async Task DispatchCdpFireAndForgetAsync(CoreWebView2 target, string method, string json)
@@ -1657,30 +1583,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         {
         }
 
-        try
-        {
-            if (screencastReceiver is not null)
-            {
-                screencastReceiver.DevToolsProtocolEventReceived -= OnScreencastFrameReceived;
-                screencastReceiver = null;
-            }
-
-            if (coreWebView2 is not null)
-            {
-                coreWebView2.ProcessFailed -= OnProcessFailed;
-                coreWebView2.WebMessageReceived -= OnWebMessageReceived;
-                coreWebView2.ScriptDialogOpening -= OnScriptDialogOpening;
-                coreWebView2.NavigationCompleted -= OnNavigationCompleted;
-                coreWebView2 = null;
-            }
-
-            controller?.Close();
-            controller = null;
-            environment = null;
-        }
-        catch
-        {
-        }
+        ReleaseWebView();
 
         try
         {

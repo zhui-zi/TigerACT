@@ -6,6 +6,8 @@
 
 A native ImGui combat meter, ACT log recorder, and extension host for Dalamud API 15 (Windows x64), with a Simplified Chinese interface.
 
+The main window, meter, and overlay controls follow the active Dalamud theme. Job colors, meter opacity, Raidboss alerts, and web content retain their own styling.
+
 ## Install
 
 1. Open **Dalamud Settings → Experimental → Custom Plugin Repositories** and add:
@@ -24,12 +26,12 @@ A native ImGui combat meter, ACT log recorder, and extension host for Dalamud AP
 
 ## Features
 
-- **Native Meter**: ImGui overlay with damage, damage taken, healing, skill breakdowns, privacy blur, compact mode, and click-through lock.
-- **Logs & Replay**: Records standard ACT Network logs, tracks fight history and progression, and replays logs or single-log ZIP archives.
-- **Cactbot & Web Overlays**: Built-in Cactbot (Raidboss timeline/alerts and extra modules) plus custom WebView2 HTML overlays and built-in OverlayPlugin templates.
-- **ACT Extensions**: On-demand out-of-process host supporting Triggernometry, PostNamazu, Simulant, SilverDasher, and manually imported third-party `IActPluginV1` `.dll`/`.zip` plugins.
+- **Native Meter**: ImGui overlay with damage, damage taken, healing, skill breakdowns, random NPC aliases for screenshots, compact mode, and click-through lock.
+- **Logs & Replay**: Records ACT Network logs, tracks progression, and replays logs or single-log ZIP archives. Missing or damaged history indexes rebuild from valid fight snapshots. New records wait in `.pending` files while storage is unavailable.
+- **Cactbot & Web Overlays**: Built-in Cactbot (Raidboss timeline/alerts and extra modules) plus custom WebView2 overlays and OverlayPlugin templates. Web capture supports 15, 30 (default), or 60 FPS in Settings.
+- **ACT Extensions**: On-demand out-of-process host supporting Triggernometry, PostNamazu, Simulant, SilverDasher, and manually imported third-party `IActPluginV1` `.dll`/`.zip` plugins. Failed managed updates restore the previous approved version when a backup exists. Sending replay lines to triggers restarts the host when replay ends.
 - **TTS & Audio**: Windows speech synthesis and configurable audio output routing.
-- **FF Logs**: Built-in CN/Global uploader supporting manual fight selection and live logging (reports default to private).
+- **FF Logs**: CN/Global uploads are private by default. Confirm the fight, log file, and visibility before uploading from history. Live logging retries interrupted steps within the current report and keeps confirmed segments. Optional DPS percentile estimates in the meter and history use separate API credentials stored in the local plugin configuration.
 
 ### SilverDasher distribution
 
@@ -58,8 +60,12 @@ Requires PowerShell 7.3+, the .NET 10 SDK, and Dalamud API 15 development files.
 
 ```powershell
 ./build.ps1
+./build.ps1 -TestGroup unit
+./build.ps1 -Coverage
 ./build.ps1 -DalamudPath 'C:\path\to\Hooks\dev' -Test
 ```
+
+`-Test` runs xUnit and the release integration checks. `-Coverage` writes the unit test report to `artifacts/coverage/coverage.cobertura.xml`.
 
 ## License
 

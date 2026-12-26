@@ -177,7 +177,8 @@ public static class HostCapabilityDenial
 public sealed record HostHealth(
     string State,
     string Detail,
-    DateTimeOffset Since);
+    DateTimeOffset Since,
+    IReadOnlyList<HostPluginStage>? Stages = null);
 
 // EntityEpoch: the entity capture (HostFfxivEntitySnapshot/Delta.Epoch) that began after this
 // line left the game process. Plugins that read entities while handling the line must not see

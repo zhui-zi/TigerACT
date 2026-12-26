@@ -19,7 +19,7 @@ internal static class UploadLog
     internal static void Error(string message) => Write('E', message);
 
     internal static void Error(string message, Exception exception)
-        => Write('E', $"{message}: {exception.GetType().Name}: {exception.GetBaseException().Message}");
+        => Write('E', $"{message}: {exception.GetType().Name}");
 
     private static void Write(char level, string message)
     {

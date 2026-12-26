@@ -18,7 +18,7 @@ public sealed partial class Plugin
     private volatile PreparedSelection? preparedFights;
     private CancellationTokenSource? uploadCancellation;
     private readonly HashSet<int> selectedFights = [];
-    private Encounter? singleUpload;
+    private volatile Encounter? singleUpload;
     private static readonly string[] VisibilityNames = ["公开", "私人", "不公开"];
 
     private void RunUpload(Func<CancellationToken, Task> request)
@@ -250,13 +250,17 @@ public sealed partial class Plugin
                 if (!allowed || prepared is null && latest?.HasNonOpcodeCapture == true)
                     Callout("备用采集或未经验证的记录不能上传至 FF Logs。", UiTheme.Warning);
 
-                if (selected is { EndTime: { } end })
+                if (selected is { EndTime: { } end } && prepared is null)
                 {
                     ImGui.AlignTextToFramePadding();
                     ColorLine(UiTheme.Accent, $"指定场次：{selected.StartTime:MM-dd HH:mm}  ·  {selected.EnemyName}  ({TimeLabel(selected.Duration)})");
                     ImGui.Dummy(new Vector2(0, 2f * UiScale));
-                    if (PrimaryButton("上传这一场", canSend))
-                        RunUpload(async token => report = await service.UploadEncounterAsync(folder, selected.StartTime, end, options, token).ConfigureAwait(false));
+                    if (PrimaryButton("核对场次", canSend))
+                        RunUpload(async token =>
+                        {
+                            var matches = await service.PrepareEncounterAsync(folder, selected.StartTime, end, token).ConfigureAwait(false);
+                            preparedFights = new("匹配结果", matches);
+                        });
                     ImGui.SameLine(0, 6f * UiScale);
                     if (ActionButton("改用最新日志", !working)) singleUpload = null;
                 }
@@ -278,20 +282,33 @@ public sealed partial class Plugin
                 if (prepared is { Fights: var fights })
                 {
                     ImGui.BeginDisabled(working || live);
-                    var all = selectedFights.Count == fights.Count;
-                    if (ImGui.Checkbox("全选", ref all))
+                    if (selected is not null)
                     {
-                        selectedFights.Clear();
-                        if (all) foreach (var item in fights) selectedFights.Add(item.Index);
+                        var chosenFight = fights.FirstOrDefault(f => selectedFights.Contains(f.Index));
+                        var visibility = VisibilityNames[options.Visibility];
+                        ImGui.TextUnformatted(chosenFight == null
+                            ? $"历史记录  ·  {visibility}  ·  {selected.StartTime:MM-dd HH:mm:ss}  ·  {selected.EnemyName}"
+                            : $"待上传  ·  {visibility}  ·  {DateTimeOffset.FromUnixTimeMilliseconds(chosenFight.StartUnixMs).ToLocalTime():MM-dd HH:mm:ss}  ·  {chosenFight.Name}");
+                    }
+                    else
+                    {
+                        var all = selectedFights.Count == fights.Count;
+                        if (ImGui.Checkbox("全选", ref all))
+                        {
+                            selectedFights.Clear();
+                            if (all) foreach (var item in fights) selectedFights.Add(item.Index);
+                        }
                     }
                     ImGui.EndDisabled();
-                    ImGui.SameLine(0, 10f * UiScale);
-                    if (PrimaryButton($"上传所选 ({selectedFights.Count} 场)", canSend && selectedFights.Count > 0))
+                    if (selected is null) ImGui.SameLine(0, 10f * UiScale);
+                    var confirm = selected is null ? $"上传所选 ({selectedFights.Count} 场)" : "确认上传这一场";
+                    if (PrimaryButton(confirm, canSend && selectedFights.Count > 0))
                     {
                         var indices = selectedFights.Order().ToArray();
                         RunUpload(async token =>
                         {
                             report = await service.UploadPreparedAsync(indices, options, token).ConfigureAwait(false);
+                            singleUpload = null;
                             preparedFights = null;
                         });
                     }
@@ -305,9 +322,9 @@ public sealed partial class Plugin
 
                     ImGui.Dummy(new Vector2(0, 3f * UiScale));
                     ImGui.BeginDisabled(working || live);
-                    ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.SubCardBg);
-                    ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 8f) * UiScale);
-                    var visible = ImGui.BeginChild("##fights", new Vector2(0, MathF.Min(11f, MathF.Max(4.2f, fights.Count * 2.15f + 0.9f)) * Em),
+                    var rowHeight = ImGui.GetFrameHeightWithSpacing() + (selected == null ? 0 : ImGui.GetTextLineHeightWithSpacing());
+                    var listHeight = Math.Clamp(rowHeight * fights.Count + 2 * ImGui.GetStyle().WindowPadding.Y, 4.2f * Em, 11f * Em);
+                    var visible = ImGui.BeginChild("##fights", new Vector2(0, listHeight),
                         true, ImGuiWindowFlags.AlwaysUseWindowPadding);
                     try
                     {
@@ -315,8 +332,22 @@ public sealed partial class Plugin
                             foreach (var fight in fights)
                             {
                                 var chosen = selectedFights.Contains(fight.Index);
-                                var when = DateTimeOffset.FromUnixTimeMilliseconds(fight.EndUnixMs).ToLocalTime();
-                                if (ImGui.Checkbox($"{when:HH:mm:ss}   {fight.Name}##{fight.Index}", ref chosen))
+                                var from = DateTimeOffset.FromUnixTimeMilliseconds(fight.StartUnixMs).ToLocalTime();
+                                var to = DateTimeOffset.FromUnixTimeMilliseconds(fight.EndUnixMs).ToLocalTime();
+                                var interval = fight.StartUnixMs > 0 && from <= to
+                                    ? $"{from:MM-dd HH:mm:ss}–{to:HH:mm:ss}  ·  {TimeLabel(to - from)}"
+                                    : $"结束于 {to:MM-dd HH:mm:ss}";
+                                var label = $"{interval}  ·  {fight.Name}##{fight.Index}";
+                                if (selected is not null)
+                                {
+                                    if (ImGui.RadioButton(label, chosen))
+                                    {
+                                        selectedFights.Clear();
+                                        selectedFights.Add(fight.Index);
+                                    }
+                                    ColorLine(UiTheme.TextSecondary, fight.Source ?? "");
+                                }
+                                else if (ImGui.Checkbox(label, ref chosen))
                                 {
                                     if (chosen) selectedFights.Add(fight.Index);
                                     else selectedFights.Remove(fight.Index);
@@ -326,8 +357,6 @@ public sealed partial class Plugin
                     finally
                     {
                         ImGui.EndChild();
-                        ImGui.PopStyleVar();
-                        ImGui.PopStyleColor();
                     }
                     ImGui.EndDisabled();
                 }
@@ -341,7 +370,8 @@ public sealed partial class Plugin
             {
                 if (live)
                 {
-                    DrawBadge("实时同步中", UiTheme.Success);
+                    if (string.IsNullOrEmpty(status.LiveError)) DrawBadge("实时同步中", UiTheme.Success);
+                    else DrawBadge("等待重试", UiTheme.Warning);
                     ImGui.SameLine(0, 8f * UiScale);
                     ImGui.AlignTextToFramePadding();
                     ImGui.TextUnformatted($"已同步 {status.LiveFightCount} 场战斗");

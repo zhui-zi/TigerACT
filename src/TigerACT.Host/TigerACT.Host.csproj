@@ -12,6 +12,7 @@
     <NoWarn>$(NoWarn);NU1510;CS0436</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="TigerACT.UnitTests" />
     <ProjectReference Include="..\TigerACT.Protocol\TigerACT.Protocol.csproj" />
     <ProjectReference Include="..\..\vendor\IINACT\NotACT\NotACT.csproj" />
     <PackageReference Include="dnlib" Version="4.5.0" />

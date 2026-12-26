@@ -22,8 +22,6 @@ internal sealed partial class HostScenarios(string[] paths)
 
         ValidateFfxivEntityDeltaRepository();
         ValidateFfxivRegionContext();
-        TriggernometryActorControlTests.Run();
-        TriggernometryEntityFreshnessTests.Run();
         DrawingDiagnosticTests.Run();
 
         if (probe is not null)

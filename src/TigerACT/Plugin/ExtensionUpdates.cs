@@ -72,24 +72,35 @@ public sealed partial class Plugin
         try { await LoadExtensionsAsync(token, operation != null).ConfigureAwait(false); }
         catch (Exception ex) when (!token.IsCancellationRequested) { startupError = ex; }
         if (!IsSessionActive()) return;
-        var host = hostSupervisor;
-        var failed = backups.Where(b => host?.IsRunning != true ||
-            host.Snapshot.PluginStages.Any(stage => stage.PluginId.Equals(b.Id, StringComparison.OrdinalIgnoreCase) &&
-                stage.Stage is "Assembly load" or "InitPlugin" && stage.State == "failed")).ToArray();
+        var failed = Failed(backups);
         if (failed.Length == 0)
         {
             if (startupError != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(startupError);
             return;
         }
         await StopExtensionsAsync(token).ConfigureAwait(false);
+        operation?.Set("恢复中");
+        foreach (var backup in failed)
+            await bundledPluginManager.RestoreAsync(backup, token).ConfigureAwait(false);
+        SaveConfiguration();
+        await LoadExtensionsAsync(token, true).ConfigureAwait(false);
+        var unavailable = Failed(failed);
         foreach (var backup in failed)
         {
-            await bundledPluginManager.RestoreAsync(backup, token).ConfigureAwait(false);
-            const string warning = "新版启动失败，已恢复之前的版本。";
+            var warning = unavailable.Contains(backup)
+                ? "已恢复之前的文件，扩展仍未能启动。"
+                : "新版启动失败，已恢复之前的版本并重新启动。";
             if (operation != null) operation.UpdateWarning = warning;
             else RecordUpdate(backup.Id, warning);
         }
-        SaveConfiguration();
-        await LoadExtensionsAsync(token, true).ConfigureAwait(false);
+        if (unavailable.Length > 0)
+            throw new InvalidOperationException("恢复后启动失败 · " + string.Join("、", unavailable.Select(b => ExtensionLabel(b.Id))));
+
+        ExtensionBackup[] Failed(ExtensionBackup[] candidates)
+        {
+            var state = hostSupervisor?.Snapshot;
+            return candidates.Where(b => state?.ProcessRunning != true ||
+                state.StartupStage(b.Id)?.State != "success").ToArray();
+        }
     }
 }

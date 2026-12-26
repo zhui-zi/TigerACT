@@ -66,7 +66,7 @@ internal static class PackageTests
                     Path.Combine(directory, "zh-CN.triglations.xml"), true);
             Console.WriteLine("PASS  Verified " + plugin.Id);
         });
-        await ExtensionUpdateTests.Run(root, sources, logger);
+        await ExtensionUpdateTests.Run(root, sources, logger, parser);
         foreach (var id in ExtensionPolicy.Order)
             await ExtensionPolicy.SetEnabledAsync(config, bundles, id, true, default);
         var plan = Resolve();
@@ -108,11 +108,6 @@ internal static class PackageTests
             config.IsActCapabilityAllowed("triggernometry", ActCapability.TextToSpeech) &&
             !config.IsActCapabilityAllowed("triggernometry", ActCapability.HighRiskScript) &&
             !config.IsActCapabilityAllowed("triggernometry", ActCapability.LaunchExternalProcess), "Capability defaults");
-        config.SetActCapability("triggernometry", ActCapability.TextToSpeech, false);
-        config.Normalize();
-        Check(!config.IsActCapabilityAllowed("triggernometry", ActCapability.TextToSpeech), "Preserve disabled feature");
-        config.SetActCapability("triggernometry", ActCapability.TextToSpeech, true);
-        Check(config.ActPluginPermissions.Count == 0, "Only persist non-default choices");
         config.DisabledActPluginIds.Add("simulant");
         Check(!Resolve().Enabled("simulant") && Resolve().Enabled("triggernometry"), "Independent disable");
         config.DisabledActPluginIds.Remove("simulant");

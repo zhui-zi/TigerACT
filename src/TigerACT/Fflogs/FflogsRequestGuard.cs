@@ -14,8 +14,6 @@ public enum FflogsFailureKind
     InvalidResponse,
 }
 
-// Only locally constructed diagnostics may cross into the UI/log. Response bodies,
-// OAuth descriptions and nested transport exceptions can contain sensitive values.
 internal sealed class FflogsRequestException(
     FflogsFailureKind kind,
     string message,
@@ -27,71 +25,63 @@ internal sealed class FflogsRequestException(
     internal static FflogsRequestException FromResponse(
         HttpResponseMessage response, string body, bool tokenEndpoint, DateTimeOffset now)
     {
-        var code = response.StatusCode;
-        var endpoint = tokenEndpoint ? "token endpoint" : "ranking API";
-        var kind = code switch
+        var oauth = tokenEndpoint ? SafeErrorCode(body) : null;
+        var status = response.StatusCode;
+        var badClient = oauth is "invalid_client" or "unauthorized_client";
+        var category = status switch
         {
-            HttpStatusCode.TooManyRequests => FflogsFailureKind.RateLimited,
-            HttpStatusCode.RequestTimeout => FflogsFailureKind.Timeout,
-            >= HttpStatusCode.InternalServerError => FflogsFailureKind.ServerError,
             HttpStatusCode.Unauthorized when tokenEndpoint => FflogsFailureKind.CredentialsRejected,
+            HttpStatusCode.BadRequest or HttpStatusCode.Forbidden when badClient => FflogsFailureKind.CredentialsRejected,
             HttpStatusCode.Forbidden => FflogsFailureKind.AccessDenied,
+            HttpStatusCode.RequestTimeout => FflogsFailureKind.Timeout,
+            HttpStatusCode.TooManyRequests => FflogsFailureKind.RateLimited,
+            >= HttpStatusCode.InternalServerError => FflogsFailureKind.ServerError,
             _ => FflogsFailureKind.InvalidResponse,
         };
-        var oauthCode = tokenEndpoint ? ReadSafeOAuthCode(body) : null;
-        if (code is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden &&
-            oauthCode is "invalid_client" or "unauthorized_client")
-        {
-            kind = FflogsFailureKind.CredentialsRejected;
-        }
 
-        DateTimeOffset? retryAt = response.Headers.RetryAfter?.Date;
-        if (response.Headers.RetryAfter?.Delta is { } delta)
-        {
-            retryAt = now + (delta < DateTimeOffset.MaxValue - now ? delta : DateTimeOffset.MaxValue - now);
-        }
-        return new FflogsRequestException(
-            kind,
-            $"FFLogs {endpoint}: HTTP {(int)code}" + (oauthCode is null ? "." : $" ({oauthCode})."),
-            retryAt > now ? retryAt : null);
+        var after = response.Headers.RetryAfter;
+        var retry = after?.Date;
+        if (after?.Delta is { } wait)
+            retry = wait >= DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now.Add(wait);
+
+        var operation = tokenEndpoint ? "token endpoint" : "ranking API";
+        var detail = oauth is null ? "" : $" ({oauth})";
+        return new(category, $"FFLogs {operation}: HTTP {(int)status}{detail}.", retry > now ? retry : null);
     }
 
     internal static FflogsRequestException FromException(Exception exception, string stage)
-        => exception as FflogsRequestException ?? exception switch
-        {
-            OperationCanceledException => new(FflogsFailureKind.Timeout, $"FFLogs {stage}: request timed out."),
-            HttpRequestException http => new(FflogsFailureKind.Network, $"FFLogs {stage}: network failure ({http.HttpRequestError})."),
-            _ => new(FflogsFailureKind.InvalidResponse, $"FFLogs {stage}: unusable response or ranking data."),
-        };
+    {
+        if (exception is FflogsRequestException known)
+            return known;
 
-    private static string? ReadSafeOAuthCode(string body)
+        var (failure, reason) = exception switch
+        {
+            OperationCanceledException => (FflogsFailureKind.Timeout, "request timed out"),
+            HttpRequestException e => (FflogsFailureKind.Network, $"network failure ({e.HttpRequestError})"),
+            _ => (FflogsFailureKind.InvalidResponse, "unusable response or ranking data"),
+        };
+        return new(failure, $"FFLogs {stage}: {reason}.");
+    }
+
+    // Never include raw endpoint errors or transport exceptions in diagnostics.
+    private static string? SafeErrorCode(string payload)
     {
         try
         {
-            using var document = JsonDocument.Parse(body);
-            if (document.RootElement.ValueKind == JsonValueKind.Object &&
-                document.RootElement.TryGetProperty("error", out var error) &&
-                error.ValueKind == JsonValueKind.String)
-            {
-                // An allowlist (not truncation/redaction) prevents reflected credentials
-                // or arbitrary upstream HTML/text from becoming a diagnostic.
-                return error.GetString() switch
-                {
-                    "invalid_client" => "invalid_client",
-                    "unauthorized_client" => "unauthorized_client",
-                    "invalid_request" => "invalid_request",
-                    "invalid_grant" => "invalid_grant",
-                    "unsupported_grant_type" => "unsupported_grant_type",
-                    "invalid_scope" => "invalid_scope",
-                    _ => null,
-                };
-            }
+            using var json = JsonDocument.Parse(payload);
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("error", out var value) ||
+                value.ValueKind != JsonValueKind.String)
+                return null;
+
+            var code = value.GetString();
+            return code is "invalid_client" or "unauthorized_client" or "invalid_request"
+                or "invalid_grant" or "unsupported_grant_type" or "invalid_scope" ? code : null;
         }
         catch (JsonException)
         {
-            // Proxies may return HTML instead of OAuth JSON; the HTTP code is sufficient.
+            return null;
         }
-        return null;
     }
 }
 
@@ -99,76 +89,71 @@ internal sealed class FflogsRequestSuppressedException : Exception { }
 
 internal sealed class FflogsRequestGuard(TimeProvider timeProvider)
 {
-    private readonly object sync = new();
-    private FflogsSettings? credentials;
-    private long generation;
-    private int consecutiveFailures;
-    private bool hadFailure;
+    private static readonly int[] CooldownSeconds = [30, 60, 120, 240, 300];
+    private readonly Lock gate = new();
+    private (bool Enabled, string Id, string Secret)? identity;
+    private long epoch;
+    private int backoffIndex;
+    private bool recoveryPending;
     private FflogsEstimateStatus? failure;
-    private DateTimeOffset? serverRetryAt;
+    private DateTimeOffset? retryAfter;
+
+    public FflogsEstimateStatus? Failure
+    {
+        get { lock (gate) return failure; }
+    }
 
     public long Synchronize(FflogsSettings settings)
     {
-        lock (sync)
+        lock (gate)
         {
-            if (credentials is null || credentials.Enabled != settings.Enabled ||
-                credentials.ClientId != settings.ClientId || credentials.ClientSecret != settings.ClientSecret)
+            var next = (settings.Enabled, settings.ClientId, settings.ClientSecret);
+            if (identity != next)
             {
-                credentials = settings;
-                generation++;
-                consecutiveFailures = 0;
-                // Editing credentials or toggling the feature must not bypass Retry-After.
-                if (serverRetryAt is null || serverRetryAt <= timeProvider.GetUtcNow())
-                    failure = null;
-                else if (failure is not null)
-                    failure = failure with { State = FflogsEstimateState.RetryWaiting, RetryAt = serverRetryAt };
+                identity = next;
+                Reset();
             }
-            return generation;
+            return epoch;
         }
     }
 
-    public FflogsEstimateStatus? Failure { get { lock (sync) return failure; } }
-
     public bool CanRequest(long expectedGeneration)
     {
-        lock (sync)
+        lock (gate)
         {
-            return expectedGeneration == generation &&
-                   (failure is null || (failure.State != FflogsEstimateState.RequestsPaused &&
-                                        failure.RetryAt <= timeProvider.GetUtcNow()));
+            if (epoch != expectedGeneration) return false;
+            return failure switch
+            {
+                null => true,
+                { State: FflogsEstimateState.RetryWaiting, RetryAt: { } deadline } =>
+                    timeProvider.GetUtcNow() >= deadline,
+                _ => false,
+            };
         }
     }
 
     public void Check(long expectedGeneration)
     {
-        if (!CanRequest(expectedGeneration))
-            throw new FflogsRequestSuppressedException();
+        if (!CanRequest(expectedGeneration)) throw new FflogsRequestSuppressedException();
     }
 
     public bool RecordFailure(long expectedGeneration, FflogsRequestException exception)
     {
-        lock (sync)
+        lock (gate)
         {
-            if (expectedGeneration != generation)
-                return false;
-
-            // Invalidate every queued/page request from this attempt before apiGate is
-            // released. They must not wake up and repeat the same failing token request.
-            generation++;
-            hadFailure = true;
-            consecutiveFailures = Math.Min(consecutiveFailures + 1, 5);
-            var delay = TimeSpan.FromSeconds(Math.Min(30 * (1 << (consecutiveFailures - 1)), 300));
-            var retryAt = timeProvider.GetUtcNow() + delay;
-            serverRetryAt = exception.RetryAt;
-            if (serverRetryAt > retryAt)
-                retryAt = serverRetryAt.Value;
-            var paused = exception.Kind is FflogsFailureKind.CredentialsRejected or FflogsFailureKind.AccessDenied;
-            failure = new FflogsEstimateStatus(
-                paused ? FflogsEstimateState.RequestsPaused : FflogsEstimateState.RetryWaiting,
-                exception.Message)
+            if (expectedGeneration != epoch) return false;
+            // Invalidate sibling requests before the transport admits another waiter.
+            ++epoch;
+            recoveryPending = true;
+            retryAfter = exception.RetryAt;
+            var pause = exception.Kind is FflogsFailureKind.AccessDenied or FflogsFailureKind.CredentialsRejected;
+            var next = timeProvider.GetUtcNow().AddSeconds(CooldownSeconds[backoffIndex]);
+            if (backoffIndex < CooldownSeconds.Length - 1) ++backoffIndex;
+            var mode = pause ? FflogsEstimateState.RequestsPaused : FflogsEstimateState.RetryWaiting;
+            failure = new(mode, exception.Message)
             {
                 FailureKind = exception.Kind,
-                RetryAt = paused ? serverRetryAt : retryAt,
+                RetryAt = pause || retryAfter > next ? retryAfter : next,
             };
             return true;
         }
@@ -176,32 +161,34 @@ internal sealed class FflogsRequestGuard(TimeProvider timeProvider)
 
     public void RequestManualRetry()
     {
-        lock (sync)
+        lock (gate)
         {
-            // The button releases an authentication pause, not a network/rate-limit
-            // cooldown. Repeated clicks cannot circumvent the shared retry budget.
-            if (failure?.State == FflogsEstimateState.RequestsPaused &&
-                (serverRetryAt is null || serverRetryAt <= timeProvider.GetUtcNow()))
-            {
-                failure = null;
-                generation++;
-                consecutiveFailures = 0;
-            }
+            if (failure?.State != FflogsEstimateState.RequestsPaused || retryAfter > timeProvider.GetUtcNow()) return;
+            Reset();
         }
     }
 
     public bool RecordSuccess(long expectedGeneration)
     {
-        lock (sync)
+        lock (gate)
         {
-            if (expectedGeneration != generation)
-                return false;
-            var recovered = hadFailure;
-            hadFailure = false;
+            if (epoch != expectedGeneration) return false;
+            var recovered = recoveryPending;
+            recoveryPending = false;
             failure = null;
-            serverRetryAt = null;
-            consecutiveFailures = 0;
+            retryAfter = null;
+            backoffIndex = 0;
             return recovered;
         }
+    }
+
+    private void Reset()
+    {
+        ++epoch;
+        backoffIndex = 0;
+        // Server cooldowns apply across configuration changes.
+        failure = retryAfter > timeProvider.GetUtcNow() && failure is not null
+            ? failure with { State = FflogsEstimateState.RetryWaiting, RetryAt = retryAfter }
+            : null;
     }
 }

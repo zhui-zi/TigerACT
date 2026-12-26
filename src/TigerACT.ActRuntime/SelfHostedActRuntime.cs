@@ -254,7 +254,8 @@ public sealed class SelfHostedActRuntime : IDisposable
         chatParser = new ChineseCombatChatContext(limitBreakActionNames);
         log.Information(
             $"Loaded {limitBreakActionIds.Count} Limit Break action IDs and {limitBreakActionNames.Count} localized names for combat attribution.");
-        effectiveDamageLedger = new EffectiveDamageLedger(IncludesParserEvent, IsLimitBreakAction);
+        effectiveDamageLedger = new EffectiveDamageLedger(
+            IncludesParserEvent, limitBreakActionIds.Count == 0 ? null : IsLimitBreakAction);
         try
         {
             statusNames = LoadStatusNames(dataManager);
@@ -266,7 +267,8 @@ public sealed class SelfHostedActRuntime : IDisposable
         }
         encounterDetailTracker = new EncounterDetailTracker(
             IncludesParserEvent,
-            ResolveStatusName);
+            ResolveStatusName,
+            IsLimitBreakAction);
         encounterDurationTracker = new EncounterDurationTracker(IncludesParserEvent);
         HashSet<uint> weaponskillActionIds;
         try
@@ -2444,28 +2446,35 @@ public sealed class SelfHostedActRuntime : IDisposable
             statisticsResetTimer.Reset();
             statisticsSegments.Reset();
             effectiveDamageEventCursor = 0;
-            effectiveDamageEncounter = null;
-            activeEncounter = null;
-            activeEncounterId = Guid.Empty;
-            activeEncounterMode = EncounterMode.OpenWorld;
-            activeEncounterTerritoryId = 0;
-            activeEncounterPartyCapacity = 0;
-            activeEncounterIdentities.Clear();
-            parsedPlayerIdentities.Clear();
-            ownerRoster = null;
-            ownersById.Clear();
-            knownOwners.Clear();
-            damageBatch.Clear();
-            activeEncounterPublished = false;
-            activeEncounterNamesLogged = false;
-            activeEncounterRelevantStart = default;
-            lastRelevantCombatAction = default;
-            transitionStateDirty = false;
-            lastKnownDead.Clear();
-            lastDeathTrackedIdentities = null;
-            observedDeaths.Clear();
-            ResetChatEncounterUnsafe();
+            ClearEncounterStateUnsafe();
         }
+    }
+
+    private void ClearEncounterStateUnsafe()
+    {
+        effectiveDamageEncounter = null;
+        activeEncounter = null;
+        activeEncounterId = Guid.Empty;
+        activeEncounterMode = EncounterMode.OpenWorld;
+        activeEncounterTerritoryId = 0;
+        activeEncounterPartyCapacity = 0;
+        activeEncounterIdentities.Clear();
+        parsedPlayerIdentities.Clear();
+        ownerRoster = null;
+        ownersById.Clear();
+        knownOwners.Clear();
+        damageBatch.Clear();
+        activeEncounterPublished = false;
+        activeEncounterNamesLogged = false;
+        activeEncounterRelevantStart = default;
+        lastRelevantCombatAction = default;
+        transitionStateDirty = false;
+        livePublishPending = false;
+        nextLivePublishAt = default;
+        lastKnownDead.Clear();
+        lastDeathTrackedIdentities = null;
+        observedDeaths.Clear();
+        ResetChatEncounterUnsafe();
     }
 
     private static ActPluginData RegisterSystemPlugin(IActPluginV1 plugin, string fileName)
@@ -2545,7 +2554,7 @@ public sealed class SelfHostedActRuntime : IDisposable
         }
 
         var changed = effectiveDamageLedger.Observe(line);
-        encounterDetailTracker.Observe(line, ObservedPlayers());
+        changed |= encounterDetailTracker.Observe(line, ObservedPlayers());
         if (encounterDurationTracker.Observe(line, identities) || changed)
         {
             lock (encounterSync) transitionStateDirty = true;
@@ -3522,7 +3531,14 @@ public sealed class SelfHostedActRuntime : IDisposable
                         effectiveDamageLedger.PrepareFinalSnapshot();
                         ObserveCommittedDamageEvents(identities);
                     }
-                    var detailSnapshot = encounterDetailTracker.BuildSnapshot(activeEncounterMode);
+                    var resolved = ResolveEncounterCombatants(encounter, identities, cachedIdentities, activeEncounterPartyCapacity);
+                    // Without action IDs the ledger may assign an ACT Limit Break to the caster as well.
+                    // Keep both rosters and skill details on the same damage source for this snapshot.
+                    var useActAttribution = limitBreakActionIds.Count == 0 &&
+                        resolved.Any(static row => row.Identity is null && row.Combatant.Damage > 0);
+                    var useEffectResultDamage = !useActAttribution && Day0ParserPolicy.ShouldUseEffectResultConfirmedDamage(
+                        activeEncounterMode, CaptureStatus.IsClientHookActive);
+                    var detailSnapshot = encounterDetailTracker.BuildSnapshot(activeEncounterMode, useActAttribution: useActAttribution);
                     ActCombatantSnapshot ToSnapshot((CombatantData Combatant, ActPlayerIdentity? Identity) item)
                     {
                         var hitCounts = GetDamageHitCounts(item.Combatant, out var highestDamage);
@@ -3542,27 +3558,10 @@ public sealed class SelfHostedActRuntime : IDisposable
                         var hasEffectiveLimitBreakDamage = isLimitBreakRow &&
                                                            effectiveDamageLedger.TryResolveLimitBreakDamage(
                                                                out effectiveDamage);
-                        // The ledger only counts hits the server confirms with an EffectResult,
-                        // matching FFLogs in duties. Striking dummies keep their HP, so most
-                        // open-world hits never get one; Day-0 client hooks also do not synthesize
-                        // line 37, so both paths fall back to ACT's 21/22/24 totals.
-                        var useEffectResultDamage = Day0ParserPolicy.ShouldUseEffectResultConfirmedDamage(
-                            activeEncounterMode,
-                            CaptureStatus.IsClientHookActive);
                         var totalDamage = (hasEffectiveDamage || hasEffectiveLimitBreakDamage) && useEffectResultDamage
                             ? effectiveDamage
                             : item.Combatant.Damage;
-                        var rawHealing = 0L;
-                        var hasRawHealing = item.Identity is { EntityId: not 0 } &&
-                                            effectiveDamageLedger.TryResolveHealing(
-                                                item.Identity,
-                                                out rawHealing);
-                        // Some damage actions carry a secondary self-heal that ACT omits.
-                        // The cumulative raw total supplements ACT without double-counting
-                        // ordinary heals that both pipelines already observed.
-                        var totalHealing = hasRawHealing
-                            ? Math.Max(item.Combatant.Healed, rawHealing)
-                            : item.Combatant.Healed;
+                        var totalHealing = detailTotals.TotalHealing;
                         var isLocalPlayer = item.Identity?.IsLocalPlayer == true ||
                                             string.Equals(
                                                 item.Combatant.Name,
@@ -3607,8 +3606,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                             detailTotals.HealHits,
                             detailTotals.CriticalHeals);
                     }
-                    var combatants = ResolveEncounterCombatants(encounter, identities, cachedIdentities, activeEncounterPartyCapacity)
-                        .Select(ToSnapshot).ToArray();
+                    var combatants = resolved.Select(ToSnapshot).ToArray();
                     var parsedPlayers = ResolveParsedPlayers(encounter, parsedPlayerIdentities.Values.ToArray())
                         .Select(item => ToSnapshot(item)).Concat(combatants.Where(item =>
                             string.Equals(item.Name, ChineseCombatChatContext.LimitBreakActorName, StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -3672,30 +3670,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                         effectiveDamageLedger.FinishEncounter();
                         encounterDetailTracker.FinishEncounter();
                         encounterDurationTracker.FinishEncounter();
-                        effectiveDamageEncounter = null;
-                        activeEncounter = null;
-
-                        activeEncounterId = Guid.Empty;
-                        activeEncounterMode = EncounterMode.OpenWorld;
-                        activeEncounterTerritoryId = 0;
-                        activeEncounterPartyCapacity = 0;
-                        activeEncounterIdentities.Clear();
-                        parsedPlayerIdentities.Clear();
-                        ownerRoster = null;
-                        ownersById.Clear();
-                        knownOwners.Clear();
-                        damageBatch.Clear();
-                        activeEncounterPublished = false;
-                        activeEncounterNamesLogged = false;
-                        activeEncounterRelevantStart = default;
-                        lastRelevantCombatAction = default;
-                        transitionStateDirty = false;
-                        livePublishPending = false;
-                        nextLivePublishAt = default;
-                        lastKnownDead.Clear();
-                        lastDeathTrackedIdentities = null;
-                        observedDeaths.Clear();
-                        ResetChatEncounterUnsafe();
+                        ClearEncounterStateUnsafe();
                     }
                 }
             }

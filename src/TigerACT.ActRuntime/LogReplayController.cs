@@ -63,9 +63,14 @@ public sealed class LogReplayController : IDisposable
     private readonly Func<uint, string?>? resolveStatusName;
     private readonly Func<uint, string, bool>? isLimitBreakAction;
     private readonly Action? onOverlayDispatchEnded;
+    private readonly Action? onHostDispatchEnded;
+    private int hostDispatchers;
+
+    public bool IsDispatchingToHosts => Volatile.Read(ref hostDispatchers) != 0;
     private readonly object syncRoot = new();
 
     private CancellationTokenSource? activeCts;
+    private CancellationToken? overlayOwner;
     private Task activeTask = Task.CompletedTask;
     private LogReplayStatus status = LogReplayStatus.Empty;
     private volatile bool paused;
@@ -81,7 +86,8 @@ public sealed class LogReplayController : IDisposable
         Action? onReplayCleared = null,
         Func<uint, string?>? resolveStatusName = null,
         Action? onOverlayDispatchEnded = null,
-        Func<uint, string, bool>? isLimitBreakAction = null)
+        Func<uint, string, bool>? isLimitBreakAction = null,
+        Action? onHostDispatchEnded = null)
     {
         this.dispatchLine = dispatchLine ?? throw new ArgumentNullException(nameof(dispatchLine));
         this.onLivePreviewUpdated = onLivePreviewUpdated;
@@ -89,6 +95,7 @@ public sealed class LogReplayController : IDisposable
         this.resolveStatusName = resolveStatusName;
         this.isLimitBreakAction = isLimitBreakAction;
         this.onOverlayDispatchEnded = onOverlayDispatchEnded;
+        this.onHostDispatchEnded = onHostDispatchEnded;
     }
 
     // A replay that fed overlays may have switched their zone and player to the old log's;
@@ -152,29 +159,8 @@ public sealed class LogReplayController : IDisposable
         ArgumentNullException.ThrowIfNull(options);
         ObjectDisposedException.ThrowIf(disposed, this);
 
-        CancellationTokenSource nextCts;
-        lock (syncRoot)
-        {
-            CancelCurrentUnsafe();
-            nextCts = new CancellationTokenSource();
-            activeCts = nextCts;
-            paused = false;
-            playbackSpeed = NormalizeSpeed(options.Speed);
-            activeSourcePath = sourceLogPath;
-            activeEncounter = encounter;
-            activeOptions = options with { Speed = playbackSpeed };
-            status = new LogReplayStatus(
-                LogReplayState.Playing,
-                Path.GetFileName(sourceLogPath),
-                encounter.Snapshot.EnemyName,
-                Math.Clamp(startOffsetLines, 0, Math.Max(0, encounter.LineCount)),
-                Math.Max(1, encounter.LineCount),
-                TimeSpan.Zero,
-                encounter.Snapshot.CombatDuration ?? TimeSpan.Zero,
-                playbackSpeed,
-                string.Empty);
-            activeTask = Task.Run(() => RunReplayLoop(sourceLogPath, encounter, activeOptions, startOffsetLines, nextCts.Token));
-        }
+        StartReplay(sourceLogPath, Path.GetFileName(sourceLogPath), encounter, options, startOffsetLines,
+            token => ReadEncounterLines(sourceLogPath, encounter.StartLineNumber, encounter.EndLineNumber, token));
     }
 
     public void StartFromLines(
@@ -189,28 +175,65 @@ public sealed class LogReplayController : IDisposable
         ArgumentNullException.ThrowIfNull(options);
         ObjectDisposedException.ThrowIf(disposed, this);
 
-        CancellationTokenSource nextCts;
+        StartReplay(null, virtualName, encounter, options, startOffsetLines, token =>
+        {
+            var lines = new List<string>(Math.Max(1, encounter.LineCount));
+            for (var i = encounter.StartLineNumber; i <= encounter.EndLineNumber && i < allLines.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                lines.Add(allLines[i]);
+            }
+            return lines;
+        });
+    }
+
+    private void StartReplay(string? path, string label, ImportedLogEncounter encounter, LogReplayOptions options,
+        int offset, Func<CancellationToken, IReadOnlyList<string>> readLines)
+    {
         lock (syncRoot)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
             CancelCurrentUnsafe();
-            nextCts = new CancellationTokenSource();
-            activeCts = nextCts;
+            activeCts = new CancellationTokenSource();
+            var token = activeCts.Token;
+            if (options.DispatchToOverlays) overlayOwner = token;
             paused = false;
             playbackSpeed = NormalizeSpeed(options.Speed);
-            activeSourcePath = null;
+            activeSourcePath = path;
             activeEncounter = encounter;
-            activeOptions = options with { Speed = playbackSpeed };
-            status = new LogReplayStatus(
-                LogReplayState.Playing,
-                virtualName,
-                encounter.Snapshot.EnemyName,
-                Math.Clamp(startOffsetLines, 0, Math.Max(0, encounter.LineCount)),
-                Math.Max(1, encounter.LineCount),
-                TimeSpan.Zero,
-                encounter.Snapshot.CombatDuration ?? TimeSpan.Zero,
-                playbackSpeed,
-                string.Empty);
-            activeTask = Task.Run(() => RunReplayFromMemory(allLines, encounter, activeOptions, startOffsetLines, nextCts.Token));
+            var run = activeOptions = options with { Speed = playbackSpeed };
+            status = new(LogReplayState.Playing, label, encounter.Snapshot.EnemyName,
+                Math.Clamp(offset, 0, Math.Max(0, encounter.LineCount)), Math.Max(1, encounter.LineCount),
+                TimeSpan.Zero, encounter.Snapshot.CombatDuration ?? TimeSpan.Zero, playbackSpeed, string.Empty);
+            if (run.DispatchToExternalHosts) Interlocked.Increment(ref hostDispatchers);
+            activeTask = Task.Run(() =>
+            {
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    ExecuteReplay(readLines(token), encounter, run, offset, token);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    lock (syncRoot)
+                        if (!token.IsCancellationRequested)
+                            status = status with { State = LogReplayState.Error, ErrorMessage = ex.Message };
+                }
+                finally
+                {
+                    lock (syncRoot)
+                    {
+                        if (overlayOwner == token)
+                        {
+                            overlayOwner = null;
+                            EndOverlayDispatch(run);
+                        }
+                    }
+                    if (run.DispatchToExternalHosts && Interlocked.Decrement(ref hostDispatchers) == 0)
+                        onHostDispatchEnded?.Invoke();
+                }
+            });
         }
     }
 
@@ -285,20 +308,14 @@ public sealed class LogReplayController : IDisposable
             {
                 status = status with { State = LogReplayState.Stopped };
             }
-        }
-
-        if (clearMeterPreview)
-        {
-            onReplayCleared?.Invoke();
+            if (clearMeterPreview) onReplayCleared?.Invoke();
         }
     }
 
     public void NotifyLiveCombatStarted()
     {
-        if (IsRunning && StopOnLiveCombat)
-        {
-            Stop(clearMeterPreview: true);
-        }
+        lock (syncRoot)
+            if (IsRunning && activeOptions.StopOnLiveCombat) Stop(clearMeterPreview: true);
     }
 
     public Task WaitForCompletionAsync()
@@ -306,76 +323,6 @@ public sealed class LogReplayController : IDisposable
         lock (syncRoot)
         {
             return activeTask;
-        }
-    }
-
-    private void RunReplayLoop(
-        string sourceLogPath,
-        ImportedLogEncounter encounter,
-        LogReplayOptions options,
-        int startOffsetLines,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            var fightLines = ReadEncounterLines(sourceLogPath, encounter.StartLineNumber, encounter.EndLineNumber, cancellationToken);
-            ExecuteReplay(fightLines, encounter, options, startOffsetLines, cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            lock (syncRoot)
-            {
-                status = status with
-                {
-                    State = LogReplayState.Error,
-                    ErrorMessage = ex.Message,
-                };
-            }
-        }
-        finally
-        {
-            EndOverlayDispatch(options);
-        }
-    }
-
-    private void RunReplayFromMemory(
-        IReadOnlyList<string> allLines,
-        ImportedLogEncounter encounter,
-        LogReplayOptions options,
-        int startOffsetLines,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            var fightLines = new List<string>(Math.Max(1, encounter.LineCount));
-            for (var index = encounter.StartLineNumber; index <= encounter.EndLineNumber && index < allLines.Count; index++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                fightLines.Add(allLines[index]);
-            }
-
-            ExecuteReplay(fightLines, encounter, options, startOffsetLines, cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            lock (syncRoot)
-            {
-                status = status with
-                {
-                    State = LogReplayState.Error,
-                    ErrorMessage = ex.Message,
-                };
-            }
-        }
-        finally
-        {
-            EndOverlayDispatch(options);
         }
     }
 
@@ -390,6 +337,7 @@ public sealed class LogReplayController : IDisposable
         {
             lock (syncRoot)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 status = status with { State = LogReplayState.Completed, CurrentLineIndex = 0, TotalLines = 0 };
             }
             return;
@@ -475,6 +423,7 @@ public sealed class LogReplayController : IDisposable
                 dispatchLine(effectiveTime, dispatchedLine, options.DispatchToOverlays, options.DispatchToExternalHosts);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             preview?.ObserveLine(rawLine, i);
             if (preview is not null && (now - lastMeterEmit >= MeterPreviewRefreshInterval || i == fightLines.Count - 1))
             {
@@ -482,9 +431,10 @@ public sealed class LogReplayController : IDisposable
                 var liveSnapshot = preview.BuildSnapshot(lineTime == default ? firstTimestamp : lineTime, isActive: i < fightLines.Count - 1);
                 // Stop clears the meter preview; a snapshot built just before it must not pin
                 // the replay back onto the meter afterwards.
-                if (liveSnapshot is not null && !cancellationToken.IsCancellationRequested)
+                lock (syncRoot)
                 {
-                    onLivePreviewUpdated?.Invoke(liveSnapshot);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (liveSnapshot is not null) onLivePreviewUpdated?.Invoke(liveSnapshot);
                 }
             }
 
@@ -498,6 +448,7 @@ public sealed class LogReplayController : IDisposable
 
             lock (syncRoot)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 status = status with
                 {
                     State = paused ? LogReplayState.Paused : LogReplayState.Playing,
@@ -513,6 +464,7 @@ public sealed class LogReplayController : IDisposable
 
         lock (syncRoot)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             status = status with
             {
                 State = LogReplayState.Completed,
@@ -639,12 +591,7 @@ public sealed class LogReplayController : IDisposable
         private readonly ImportedLogEncounter encounter;
         private readonly Func<uint, string?>? resolveStatusName;
         private readonly Func<uint, string, bool>? isLimitBreakAction;
-        private readonly Dictionary<string, string> ownerByActorId = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> actorNameById = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, NetworkLogImporter.ActorInfo> actorsById = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> partyMemberIds = new(StringComparer.OrdinalIgnoreCase);
-        private string primaryPlayerId = string.Empty;
-        private string primaryPlayerName = string.Empty;
+        private readonly NetworkLogImporter.LogActors roster = new();
         private NetworkLogImporter.ActiveEncounterBuilder? builder;
 
         public ProgressivePreviewSession(ImportedLogEncounter encounter, Func<uint, string?>? resolveStatusName,
@@ -664,7 +611,7 @@ public sealed class LogReplayController : IDisposable
                     continue;
                 }
 
-                ObserveContext(type, fields);
+                roster.Observe(type, fields);
             }
 
             builder = new NetworkLogImporter.ActiveEncounterBuilder(
@@ -675,10 +622,7 @@ public sealed class LogReplayController : IDisposable
                 encounter.Snapshot.StartTime,
                 encounter.StartLineNumber,
                 encounter.ContextHeaderLines,
-                BuildIdentities(),
-                ownerByActorId,
-                actorNameById,
-                actorsById,
+                roster,
                 resolveStatusName, isLimitBreakAction);
         }
 
@@ -691,8 +635,9 @@ public sealed class LogReplayController : IDisposable
 
             if (type is "02" or "03" or "11")
             {
-                ObserveContext(type, fields);
-                builder.RefreshContext(BuildIdentities(), ownerByActorId, actorNameById, actorsById);
+                var id = roster.Observe(type, fields);
+                if (type != "03" || id != null && NetworkLogImporter.IsPlayerActorId(id))
+                    builder.RefreshContext();
             }
 
             builder.ObserveRawLine(ts, rawLine, fields, encounter.StartLineNumber + offset);
@@ -703,93 +648,5 @@ public sealed class LogReplayController : IDisposable
                 ? builder.BuildLivePreviewSnapshot(currentTime, isActive)
                 : null;
 
-        private void ObserveContext(string type, string[] fields)
-        {
-            if (type == "02" && fields.Length >= 4)
-            {
-                primaryPlayerId = NetworkLogImporter.NormalizeActorId(fields[2]);
-                primaryPlayerName = fields[3].Trim();
-                if (!string.IsNullOrEmpty(primaryPlayerId) && !string.IsNullOrEmpty(primaryPlayerName))
-                {
-                    actorNameById[primaryPlayerId] = primaryPlayerName;
-                }
-            }
-            else if (type == "03" && fields.Length >= 7)
-            {
-                var actorId = NetworkLogImporter.NormalizeActorId(fields[2]);
-                var name = fields[3].Trim();
-                byte.TryParse(fields[4], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var jobId);
-                var ownerId = NetworkLogImporter.NormalizeActorId(fields[6]);
-                if (!string.IsNullOrEmpty(ownerId) && ownerId != "0" && ownerId != "00000000")
-                {
-                    ownerByActorId[actorId] = ownerId;
-                }
-                else ownerByActorId.Remove(actorId);
-                if (!string.IsNullOrEmpty(name))
-                {
-                    actorNameById[actorId] = name;
-                }
-                var jobCode = ResolveJobCode(jobId);
-                actorsById[actorId] = new NetworkLogImporter.ActorInfo(actorId, name, jobId, jobCode, ownerId);
-            }
-            else if (type == "11" && fields.Length >= 4 &&
-                     int.TryParse(fields[2], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var count))
-            {
-                partyMemberIds.Clear();
-                for (var i = 0; i < count && i + 3 < fields.Length; i++)
-                {
-                    var id = NetworkLogImporter.NormalizeActorId(fields[i + 3]);
-                    if (!string.IsNullOrEmpty(id))
-                    {
-                        partyMemberIds.Add(id);
-                    }
-                }
-            }
-        }
-
-        private IReadOnlyList<ActPlayerIdentity> BuildIdentities()
-        {
-            var list = new List<ActPlayerIdentity>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var actorId in actorsById.Keys.Prepend(primaryPlayerId).Concat(partyMemberIds))
-            {
-                if (string.IsNullOrEmpty(actorId) || !NetworkLogImporter.IsPlayerActorId(actorId) || !seen.Add(actorId))
-                {
-                    continue;
-                }
-                if (!uint.TryParse(actorId, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var entityId))
-                {
-                    continue;
-                }
-
-                actorsById.TryGetValue(actorId, out var info);
-                var name = info?.Name;
-                if (string.IsNullOrWhiteSpace(name)) actorNameById.TryGetValue(actorId, out name);
-                if (string.IsNullOrWhiteSpace(name) && string.Equals(actorId, primaryPlayerId, StringComparison.OrdinalIgnoreCase)) name = primaryPlayerName;
-                if (string.IsNullOrWhiteSpace(name)) name = actorId;
-                list.Add(new ActPlayerIdentity(
-                    name,
-                    string.Empty,
-                    info?.JobCode ?? string.Empty,
-                    string.Equals(actorId, primaryPlayerId, StringComparison.OrdinalIgnoreCase),
-                    IsDead: false)
-                {
-                    EntityId = entityId,
-                    PartyGroup = partyMemberIds.Contains(actorId) ? 1 : 0,
-                });
-            }
-
-            return list;
-        }
-
-        private static string ResolveJobCode(byte jobId) => jobId switch
-        {
-            1 => "GLA", 2 => "PGL", 3 => "MRD", 4 => "LNC", 5 => "ARC", 6 => "CNJ", 7 => "THM",
-            19 => "PLD", 20 => "MNK", 21 => "WAR", 22 => "DRG", 23 => "BRD", 24 => "WHM", 25 => "BLM",
-            26 => "ACN", 27 => "SMN", 28 => "SCH", 29 => "ROG", 30 => "NIN", 31 => "MCH", 32 => "DRK",
-            33 => "AST", 34 => "SAM", 35 => "RDM", 36 => "BLU", 37 => "GNB", 38 => "DNC", 39 => "RPR",
-            40 => "SGE", 41 => "VPR", 42 => "PCT",
-            _ => string.Empty,
-        };
     }
 }

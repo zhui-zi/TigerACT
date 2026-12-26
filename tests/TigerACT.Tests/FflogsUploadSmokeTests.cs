@@ -52,13 +52,33 @@ internal static class FflogsUploadSmokeTests
 
             var refused = await FailureAsync(() => service.LoginAsync("player@example.com", "wrong", chineseSite: false));
             Assert(refused.Code == FflogsUploadProtocol.LoginFailed && refused.Message.Contains("credentials", StringComparison.Ordinal) &&
-                   !service.IsLoggedIn,
+                   !refused.Message.Contains("echoed-secret", StringComparison.Ordinal) && !service.IsLoggedIn,
                 $"A refused sign-in was reported as {refused.Code}: {refused.Message}");
             helper = service.HelperProcessId;
             Assert(helper > 0 && helper != Environment.ProcessId, "FFLogs requests did not start a separate helper process.");
             var early = await FailureAsync(() => service.UploadLatestAsync(log.Directory, Options));
             Assert(early.Code == FflogsUploadProtocol.NotLoggedIn, $"Uploading while signed out failed as {early.Code}.");
 
+            site.Maintenance = true;
+            await FailureAsync(() => service.LoginAsync("player@example.com", "correct", false));
+            Assert(!service.IsLoggedIn, "A maintenance page was treated as a sign-in.");
+            site.Maintenance = false;
+            site.RejectToken = true;
+            await FailureAsync(() => service.LoginAsync("player@example.com", "correct", false));
+            Assert(!service.IsLoggedIn, "An invalid session was accepted.");
+            site.RejectToken = false;
+            site.HtmlTokenBody = "  <html>Maintenance</html>";
+            await FailureAsync(() => service.LoginAsync("player@example.com", "correct", false));
+            Assert(!service.IsLoggedIn, "An HTML token response confirmed a session.");
+            site.HtmlTokenBody = "fixture-token";
+            site.MissingXsrf = true;
+            await FailureAsync(() => service.LoginAsync("player@example.com", "correct", false));
+            Assert(!service.IsLoggedIn, "A session without an XSRF cookie was accepted.");
+            site.MissingXsrf = false;
+            await service.LoginAsync("player@example.com", "correct", chineseSite: true);
+            Assert(service.IsLoggedIn && service.Status.ChineseSite, "A text/html header rejected a valid token response.");
+            await service.LogoutAsync();
+            site.HtmlTokenBody = null;
             await service.LoginAsync("player@example.com", "correct", chineseSite: false);
             var status = service.Status;
             Assert(status.LoggedIn && status.UserName == "Tester" && !status.ChineseSite &&
@@ -144,6 +164,23 @@ internal static class FflogsUploadSmokeTests
             Assert(between.Code == FflogsUploadProtocol.NoMatch && later.Code == FflogsUploadProtocol.NoMatch,
                 "A record with no pull in the saved logs was uploaded as some other pull.");
 
+            var gap = await FailureAsync(() => service.UploadEncounterAsync(log.Directory,
+                log.SecondStart.AddSeconds(-120), log.SecondStart.AddSeconds(-20), Options));
+            Assert(gap.Code == FflogsUploadProtocol.NoMatch, "A future fight was uploaded for a gap.");
+            var existing = site.ReportCount;
+            var ambiguous = await FailureAsync(() => service.UploadEncounterAsync(log.Directory, log.FirstStart, log.SecondEnd, Options));
+            var choices = await service.PrepareEncounterAsync(log.Directory, log.FirstStart, log.SecondEnd);
+            Assert(ambiguous.Code == FflogsUploadProtocol.NoMatch && choices.Count == 2 && choices[1].Name == "Fight One" &&
+                choices[0].StartUnixMs == log.SecondStart.AddSeconds(1).ToUnixTimeMilliseconds() &&
+                choices[0].Source == Path.GetFileName(source) && existing == site.ReportCount,
+                "History selection did not preserve the actual fight intervals until confirmation.");
+            await FailureAsync(() => service.UploadPreparedAsync([0, 1], Options));
+            var confirmed = await service.UploadPreparedAsync([1], Options with { Visibility = -1 });
+            var chosen = site.Report(confirmed.ReportCode);
+            Assert(chosen.Segments.Single().Contains("hit-1a", StringComparison.Ordinal) && confirmed.Visibility == 1 &&
+                chosen.Create.GetProperty("visibility").GetInt32() == 1, "Invalid visibility or wrong confirmed segment.");
+
+            await OverlappingLogsAsync(service, site, Path.Combine(root, "overlapping-logs"));
             await CancellationAsync(service, site, log);
 
             await service.StartLiveAsync(log.Directory, Options);
@@ -151,6 +188,31 @@ internal static class FflogsUploadSmokeTests
             await service.StopLiveAsync();
             Assert(await UntilAsync(service, current => !current.LiveActive), "Live upload kept running after it was stopped.");
             Assert(service.Status is { LoggedIn: true, LiveError: null }, "Stopping live upload ended the session or was reported as an error.");
+
+            site.FailSecondSegment = true;
+            await service.StartLiveAsync(log.Directory, Options with { IncludePreviousFights = true });
+            Assert(await UntilAsync(service, s => s is { LiveFightCount: 1, LiveError: not null, LiveActive: true }),
+                "A failed live segment did not keep the report pending.");
+            site.FailSecondSegment = false;
+            Assert(await UntilAsync(service, s => s is { LiveFightCount: 2, LiveError: null, LiveActive: true }),
+                "Pending segment did not recover without new game events.");
+            var recovered = site.Report(service.Status.LiveReportCode!);
+            await service.StopLiveAsync();
+            Assert(recovered.Segments.Count == 2 && recovered.MasterTables == 2 &&
+                recovered.Segments.Count(s => s.Contains("hit-1a", StringComparison.Ordinal)) == 1 &&
+                recovered.Segments.Count(s => s.Contains("hit-2a", StringComparison.Ordinal)) == 1,
+                "A successful segment or master table was sent twice.");
+            site.SecondSegmentMaintenance = true;
+            await service.StartLiveAsync(log.Directory, Options with { IncludePreviousFights = true });
+            Assert(await UntilAsync(service, s => s is { LiveFightCount: 1, LiveError: not null, LiveActive: true }),
+                "An HTML maintenance response was counted as a successful segment.");
+            var partial = site.Report(service.Status.LiveReportCode!);
+            await service.StopLiveAsync();
+            site.SecondSegmentMaintenance = false;
+            Assert(service.Status is { LiveActive: false, LiveError: null, LiveFightCount: 1 } &&
+                partial.Terminated && partial.Segments.Count == 1 && partial.MasterTables == 2,
+                "Stopping during retry did not finish the partial report cleanly.");
+            Console.WriteLine("PASS  FF Logs verified session, confirmation, partial live batch recovery and cancellation");
 
             // Non-opcode logs (e.g. Day-0 client-hook captures) must be blocked across every upload path.
             var blockedLog = SyntheticLog.Write(Path.Combine(root, "blocked-logs"), includeNonOpcodeMarker: true);
@@ -174,6 +236,15 @@ internal static class FflogsUploadSmokeTests
                    blockedLiveErr.Code == FflogsUploadProtocol.UnsupportedCapture &&
                    site.Requests.Count(request => request.Path == "/desktop-client/create-report") == reportsBeforeBlocked,
                 $"A non-opcode log was not blocked across all upload paths (latest={blockedLatestErr.Code}, prepare={blockedPrepareErr.Code}, encounter={blockedEncounterErr.Code}, live={blockedLiveErr.Code}).");
+
+            var reused = Path.Combine(blockedLog.Directory, "Network_fixture.log");
+            var createdAt = File.GetCreationTimeUtc(reused);
+            File.WriteAllText(reused, "00|new log\n");
+            File.SetCreationTimeUtc(reused, createdAt);
+            Assert(!service.ScanNewestLogForMarker(reused), "A reused log path kept the previous capture restriction.");
+            File.WriteAllText(reused, $"251|{FflogsCaptureGuard.NonOpcodeMarkerToken}\n00|new data\n", Encoding.UTF8);
+            File.SetCreationTimeUtc(reused, createdAt);
+            Assert(service.ScanNewestLogForMarker(reused), "A longer replacement with the same creation time was treated as an append.");
 
             // Game-side guard must also fail fast without spawning a helper when live capture is non-opcode.
             using (var guardedService = new FflogsUploadService(
@@ -240,6 +311,26 @@ internal static class FflogsUploadSmokeTests
             packs, CancellationToken.None, _ => Assert(false, "A verified engine cache was downloaded again."));
         Assert(again == engine, "The second resolve returned different engine paths.");
         return engine;
+    }
+
+    private static async Task OverlappingLogsAsync(FflogsUploadService service, FakeSite site, string directory)
+    {
+        var log = SyntheticLog.Write(directory);
+        var original = File.ReadAllText(Path.Combine(directory, "Network_fixture.log"));
+        const string alternate = "Network_alternate.log";
+        File.WriteAllText(Path.Combine(directory, alternate), original.Replace("hit-2a", "copy-2a", StringComparison.Ordinal));
+        File.WriteAllText(Path.Combine(directory, "Network_blocked.log"), original + "251|" + FflogsCaptureGuard.NonOpcodeMarkerToken);
+
+        var before = site.ReportCount;
+        var automatic = await FailureAsync(() => service.UploadEncounterAsync(directory, log.SecondStart, log.SecondEnd, Options));
+        var choices = await service.PrepareEncounterAsync(directory, log.SecondStart, log.SecondEnd);
+        Assert(automatic.Code == FflogsUploadProtocol.NoMatch && before == site.ReportCount && choices.Count == 2 &&
+            choices.Any(f => f.Source == "Network_fixture.log"), "Overlapping files were uploaded or filtered incorrectly.");
+        var selected = choices.Single(f => f.Source == alternate);
+        var report = site.Report((await service.UploadPreparedAsync([selected.Index], Options)).ReportCode);
+        Assert(report.Terminated && report.Create.GetProperty("fileName").GetString() == alternate &&
+            report.Segments.Single().Contains("copy-2a", StringComparison.Ordinal), "The selected log did not supply the uploaded segment.");
+        Console.WriteLine("PASS  FF Logs overlapping sources, restricted capture filtering and exact file selection");
     }
 
     private static async Task CancellationAsync(FflogsUploadService service, FakeSite site, SyntheticLog log)
@@ -518,6 +609,13 @@ internal static class FflogsUploadSmokeTests
         private readonly CancellationTokenSource stop = new();
         private readonly ConcurrentDictionary<string, SiteReport> reports = new();
         private int reportNumber;
+        public int ReportCount => Volatile.Read(ref reportNumber);
+        public volatile bool Maintenance;
+        public volatile bool RejectToken;
+        public volatile string? HtmlTokenBody;
+        public volatile bool MissingXsrf;
+        public volatile bool FailSecondSegment;
+        public volatile bool SecondSegmentMaintenance;
         private Task? loop;
 
         public string Base => $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}";
@@ -573,16 +671,18 @@ internal static class FflogsUploadSmokeTests
             switch (path)
             {
                 case "/desktop-client/log-in":
+                    if (Maintenance) { payload = "<html>Maintenance</html>"; break; }
                     if (JsonDocument.Parse(body).RootElement.GetProperty("password").GetString() == "correct")
                     {
                         // The real cookie value is URL-encoded; the client must decode it for the header.
-                        extra = "Set-Cookie: XSRF-TOKEN=xsrf%3Dtoken; Path=/\r\nSet-Cookie: fflogs_session=fixture; Path=/\r\n";
+                        extra = "Set-Cookie: fflogs_session=fixture; Path=/\r\n";
+                        if (!MissingXsrf) extra += "Set-Cookie: XSRF-TOKEN=xsrf%3Dtoken; Path=/\r\n";
                         payload = """{"user":{"userName":"Tester","guilds":[{"id":42,"name":"Static"}]}}""";
                     }
                     else
                     {
                         status = 422;
-                        payload = """{"message":"These credentials do not match our records."}""";
+                        payload = """{"message":"These credentials do not match our records. echoed-secret"}""";
                     }
 
                     break;
@@ -615,12 +715,18 @@ internal static class FflogsUploadSmokeTests
                     lock (Report(code)) Report(code).MasterTables++;
                     break;
                 case var _ when path.StartsWith("/desktop-client/add-report-segment/", StringComparison.Ordinal):
-                    lock (Report(code)) Report(code).Segments.Add(ZippedLog(body));
+                    var segment = ZippedLog(body);
+                    var second = segment.Contains("hit-2a", StringComparison.Ordinal);
+                    if (FailSecondSegment && second) status = 503;
+                    else if (SecondSegmentMaintenance && second) payload = "<html>Maintenance</html>";
+                    else lock (Report(code)) Report(code).Segments.Add(segment);
                     break;
                 case var _ when path.StartsWith("/desktop-client/terminate-report/", StringComparison.Ordinal):
                     Report(code).Terminated = true;
                     break;
                 case "/desktop-client/token":
+                    if (RejectToken) status = 401;
+                    if (HtmlTokenBody is { } tokenBody) { type = "text/html; charset=utf-8"; payload = tokenBody; }
                     break;
                 default:
                     status = 404;

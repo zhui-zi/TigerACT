@@ -43,10 +43,7 @@ public sealed partial class Plugin
         else if (status.Transfer is { } transfer)
         {
             var label = $"{name} · {status.Detail}";
-            ImGui.PushStyleColor(ImGuiCol.PlotHistogram, UiTheme.AccentFill);
-            ImGui.PushStyleColor(ImGuiCol.FrameBg, UiTheme.InputBg);
             ImGui.ProgressBar(transfer.Percent / 100f, new(-1, ImGui.GetFrameHeight()), "");
-            ImGui.PopStyleColor(2);
             var start = ImGui.GetItemRectMin();
             var end = ImGui.GetItemRectMax();
             var offset = (end - start - ImGui.CalcTextSize(label)) * 0.5f;
@@ -117,8 +114,7 @@ public sealed partial class Plugin
                                 var enabled = plan.Enabled(id);
                                 var blocked = plan.Blocked.TryGetValue(id, out var reason);
                                 var health = sharedHealth;
-                                var stage = health?.PluginStages.LastOrDefault(p => p.PluginId.Equals(id, StringComparison.OrdinalIgnoreCase)
-                                    && p.Stage is "InitPlugin" or "Assembly load" && (p.State == "failed" || p.Stage == "InitPlugin"));
+                                var stage = health?.StartupStage(id);
                                 var failed = enabled && health?.ProcessRunning == true && stage?.State == "failed";
                                 var running = enabled && health?.ProcessRunning == true && stage is { Stage: "InitPlugin", State: "success" };
                                 var missing = bundle is null && Volatile.Read(ref ready) != 0;
@@ -368,10 +364,7 @@ public sealed partial class Plugin
                         var working = operation is { Error: null };
                         var enabled = plan.Enabled(id);
                         var health = sharedHealth;
-                        var stage = health?.PluginStages.LastOrDefault(p =>
-                            p.PluginId.Equals(id, StringComparison.OrdinalIgnoreCase) &&
-                            p.Stage is "InitPlugin" or "Assembly load" &&
-                            (p.State == "failed" || p.Stage == "InitPlugin"));
+                        var stage = health?.StartupStage(id);
                         var failed = enabled && health?.ProcessRunning == true && stage?.State == "failed";
                         var running = enabled && health?.ProcessRunning == true && stage is { Stage: "InitPlugin", State: "success" };
                         var status = failed ? "异常" : running ? "运行中" :

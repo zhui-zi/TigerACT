@@ -1,7 +1,32 @@
 using System.Diagnostics;
+using System.Xml.Linq;
 
 internal sealed class TestProcess(string root, string extensions)
 {
+    internal async Task RunUnitAsync(string[] unitGroups, IReadOnlySet<string> selected)
+    {
+        var report = Path.Combine(root, "unit.xml");
+        var arguments = new List<string> { "-noLogo", "-noColor", "-failSkips", "-xml", report };
+        var all = selected.Contains("unit");
+        var expected = all ? unitGroups : unitGroups.Where(selected.Contains).ToArray();
+        if (!all)
+            foreach (var group in expected)
+                arguments.AddRange(["-trait", $"Group={group}"]);
+
+        await RunAsync("UnitTests", arguments.ToArray());
+
+        // The xUnit console returns success for an empty filter.
+        var tests = XDocument.Load(report).Descendants("test").ToArray();
+        if (tests.Length == 0 || tests.Any(test => (string?)test.Attribute("result") != "Pass"))
+            throw new InvalidOperationException("Expected a nonempty, passing xUnit run.");
+        var actual = tests.Descendants("trait")
+            .Where(t => (string?)t.Attribute("name") == "Group")
+            .Select(t => (string?)t.Attribute("value"));
+        var missing = expected.Except(actual, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (missing.Length != 0)
+            throw new InvalidOperationException("No xUnit cases ran for: " + string.Join(", ", missing));
+    }
+
     internal async Task RunAsync(string project, params string[] args)
     {
         var name = "TigerACT." + project;

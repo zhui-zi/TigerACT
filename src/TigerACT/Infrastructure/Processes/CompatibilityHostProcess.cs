@@ -15,6 +15,8 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
     }
 
     public bool IsRunning => process is { HasExited: false };
+    internal int ProcessId => process is { HasExited: false } running
+        ? running.Id : throw new InvalidOperationException("The ACT Host process is not running.");
 
     public Task StartAsync(HostLaunchSpec launchSpec, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
     {
@@ -43,8 +45,8 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
         }
 
         process = Process.Start(startInfo) ?? throw new InvalidOperationException("Compatibility host process did not start.");
-        _ = DrainOutputAsync(process, cancellationToken);
-        _ = DrainErrorAsync(process, cancellationToken);
+        _ = DrainAsync(process.StandardOutput, false, cancellationToken);
+        _ = DrainAsync(process.StandardError, true, cancellationToken);
         logger.Information("Compatibility host process started.");
         return Task.CompletedTask;
     }
@@ -113,41 +115,21 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
         await StopAsync(timeout.Token).ConfigureAwait(false);
     }
 
-    private async Task DrainOutputAsync(Process target, CancellationToken cancellationToken)
+    private async Task DrainAsync(StreamReader reader, bool error, CancellationToken token)
     {
         try
         {
-            while (!target.HasExited && !cancellationToken.IsCancellationRequested)
+            while (await reader.ReadLineAsync(token).ConfigureAwait(false) is { } line)
             {
-                var line = await target.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(line))
-                {
-                    logger.Information($"host: {line}");
-                }
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (error) logger.Warning($"host error: {line}");
+                else logger.Information($"host: {line}");
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException)
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException)
         {
-            logger.Warning($"Host output drain stopped: {ex.Message}");
-        }
-    }
-
-    private async Task DrainErrorAsync(Process target, CancellationToken cancellationToken)
-    {
-        try
-        {
-            while (!target.HasExited && !cancellationToken.IsCancellationRequested)
-            {
-                var line = await target.StandardError.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(line))
-                {
-                    logger.Warning($"host error: {line}");
-                }
-            }
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException)
-        {
-            logger.Warning($"Host error drain stopped: {ex.Message}");
+            if (!token.IsCancellationRequested)
+                logger.Warning($"Host {(error ? "error" : "output")} drain stopped: {ex.Message}");
         }
     }
 }

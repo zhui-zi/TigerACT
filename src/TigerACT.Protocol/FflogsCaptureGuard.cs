@@ -29,10 +29,12 @@ public static class FflogsCaptureGuard
         => line.StartsWith("251|", StringComparison.Ordinal) &&
            line.IndexOf(NonOpcodeMarkerToken.AsSpan(), StringComparison.Ordinal) >= 0;
 
-    public static bool ContainsNonOpcodeCaptureMarker(string? logFilePath, bool failClosedOnError = false)
+    public static bool ContainsNonOpcodeCaptureMarker(string? logFilePath, bool failClosedOnError = false, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(logFilePath) || !File.Exists(logFilePath))
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(logFilePath))
         {
+            if (failClosedOnError) throw new ArgumentException("Missing capture log.", nameof(logFilePath));
             return false;
         }
 
@@ -47,6 +49,7 @@ public static class FflogsCaptureGuard
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             while (reader.ReadLine() is { } line)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (IsNonOpcodeMarkerLine(line))
                 {
                     return true;
@@ -78,6 +81,11 @@ public static class FflogsCaptureGuard
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
             bufferSize: 1);
+        return ContainsNonOpcodeCaptureMarkerSince(stream, ref offset);
+    }
+
+    public static bool ContainsNonOpcodeCaptureMarkerSince(Stream stream, ref long offset)
+    {
         if (offset < 0 || offset > stream.Length)
         {
             // Truncated or replaced: start over.
@@ -110,6 +118,7 @@ public static class FflogsCaptureGuard
 
                 start = end + 1;
                 offset = position + start;
+                if (line.StartsWith("\uFEFF"u8)) line = line[3..];
                 if (line.StartsWith("251|"u8) && line.IndexOf(token) >= 0)
                 {
                     return true;

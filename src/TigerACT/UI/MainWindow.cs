@@ -225,8 +225,6 @@ public sealed partial class Plugin
 
         var availX = ImGui.GetContentRegionAvail().X;
         var navWidth = Math.Clamp(availX * 0.21f, 7.8f * Em, 11.2f * Em);
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, UiTheme.SidebarBg);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 10f) * UiScale);
         var nav = ImGui.BeginChild("##navigation", new Vector2(navWidth, 0), true,
             ImGuiWindowFlags.AlwaysUseWindowPadding);
         try
@@ -266,11 +264,9 @@ public sealed partial class Plugin
         finally
         {
             ImGui.EndChild();
-            ImGui.PopStyleVar();
-            ImGui.PopStyleColor();
         }
 
-        ImGui.SameLine(0, 12f * UiScale);
+        ImGui.SameLine();
         ImGui.PushID((int)page);
         var active = ImGui.BeginChild("##content", Vector2.Zero, false);
         try
@@ -359,8 +355,8 @@ public sealed partial class Plugin
 
         if (selected || hovered)
         {
-            var bg = selected ? UiTheme.AccentSoft : new Vector4(1f, 1f, 1f, 0.045f);
-            draw.AddRectFilled(pos, pos + new Vector2(availX, itemH), UiTheme.Col(bg), 5f * UiScale);
+            var bg = ImGui.IsItemActive() ? ImGuiCol.HeaderActive : hovered ? ImGuiCol.HeaderHovered : ImGuiCol.Header;
+            draw.AddRectFilled(pos, pos + new Vector2(availX, itemH), ImGui.GetColorU32(bg), ImGui.GetStyle().FrameRounding);
         }
         if (selected)
         {
@@ -371,7 +367,7 @@ public sealed partial class Plugin
                 UiTheme.Col(UiTheme.Accent), 1.5f * UiScale);
         }
 
-        var textColor = selected ? UiTheme.TextPrimary : hovered ? UiTheme.TextPrimary : UiTheme.TextSecondary;
+        var textColor = selected || hovered ? UiTheme.TextPrimary : UiTheme.TextSecondary;
         var textY = pos.Y + (itemH - Em) * 0.5f;
         draw.AddText(new Vector2(pos.X + 10f * UiScale, textY), UiTheme.Col(textColor), label);
 
@@ -382,7 +378,7 @@ public sealed partial class Plugin
             var pillW = MathF.Max(badgeSize.X + padX * 2, Em * 1.2f);
             var pillH = Em * 0.95f;
             var pillMin = new Vector2(pos.X + availX - pillW - 6f * UiScale, pos.Y + (itemH - pillH) * 0.5f);
-            draw.AddRectFilled(pillMin, pillMin + new Vector2(pillW, pillH), UiTheme.Col(UiTheme.ButtonBg), pillH * 0.5f);
+            draw.AddRectFilled(pillMin, pillMin + new Vector2(pillW, pillH), ImGui.GetColorU32(ImGuiCol.Button), ImGui.GetStyle().FrameRounding);
             draw.AddText(
                 new Vector2(pillMin.X + (pillW - badgeSize.X) * 0.5f, pillMin.Y + (pillH - badgeSize.Y) * 0.5f - 0.5f),
                 UiTheme.Col(UiTheme.TextSecondary), badge);
@@ -428,7 +424,7 @@ public sealed partial class Plugin
         {
             ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
             draw.AddRectFilled(pos, pos + new Vector2(availX, linkButtonHeight),
-                UiTheme.Col(new Vector4(1f, 1f, 1f, 0.055f)), 5f * UiScale);
+                ImGui.GetColorU32(ImGuiCol.HeaderHovered), ImGui.GetStyle().FrameRounding);
         }
 
         var linkColor = hovered ? UiTheme.TextPrimary : UiTheme.Accent;
@@ -561,8 +557,9 @@ public sealed partial class Plugin
         var min = new Vector2(origin.X, origin.Y + (barH - pillH) * 0.5f);
         var max = min + new Vector2(pillW, pillH);
 
-        draw.AddRectFilled(min, max, UiTheme.Col(UiTheme.WithAlpha(color, 0.14f)), pillH * 0.5f);
-        draw.AddRect(min, max, UiTheme.Col(UiTheme.WithAlpha(color, 0.38f)), pillH * 0.5f, ImDrawFlags.None, 1f);
+        var rounding = ImGui.GetStyle().FrameRounding;
+        draw.AddRectFilled(min, max, UiTheme.Col(UiTheme.WithAlpha(color, 0.14f)), rounding);
+        draw.AddRect(min, max, UiTheme.Col(UiTheme.WithAlpha(color, 0.38f)), rounding, ImDrawFlags.None, 1f);
         draw.AddCircleFilled(new Vector2(min.X + padX + dotR, min.Y + pillH * 0.5f), dotR, UiTheme.Col(color));
         draw.AddText(new Vector2(min.X + padX + dotR * 2 + 6f * UiScale, min.Y + (pillH - textSize.Y) * 0.5f),
             UiTheme.Col(color), text);
@@ -595,32 +592,28 @@ public sealed partial class Plugin
     private CardScope BeginCard(string id, string? title = null, string? subtitle = null, bool subCard = false)
     {
         var availX = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        var padX = (subCard ? 10f : 12f) * UiScale;
-        var padY = (subCard ? 7f : 8f) * UiScale;
+        var padding = ImGui.GetStyle().WindowPadding;
         var start = ImGui.GetCursorScreenPos();
         var draw = ImGui.GetWindowDrawList();
 
         if (cardHeights.TryGetValue(id, out var cachedH) && cachedH > 1f)
         {
-            var bg = subCard ? UiTheme.SubCardBg : UiTheme.CardBg;
-            var rounding = (subCard ? 5f : 6f) * UiScale;
-            draw.AddRectFilled(start, start + new Vector2(availX, cachedH), UiTheme.Col(bg), rounding);
-            draw.AddRect(start, start + new Vector2(availX, cachedH), UiTheme.Col(UiTheme.Border), rounding, ImDrawFlags.None, 1f);
+            UiTheme.DrawCardBackground(draw, start, start + new Vector2(availX, cachedH), subCard);
         }
 
-        ImGui.SetCursorScreenPos(start + new Vector2(padX, padY));
-        var innerW = MathF.Max(1f, availX - padX * 2);
+        ImGui.SetCursorScreenPos(start + padding);
+        var innerW = MathF.Max(1f, availX - padding.X * 2);
         ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, Vector2.Zero);
         var open = ImGui.BeginTable("##card_" + id, 1, ImGuiTableFlags.NoSavedSettings, new Vector2(innerW, 0));
         ImGui.PopStyleVar();
-        if (!open) return new CardScope(this, id, start, padY, false);
+        if (!open) return new CardScope(this, id, start, padding.Y, false);
 
         ImGui.TableNextColumn();
         if (!string.IsNullOrEmpty(title))
         {
             DrawCardHeader(title, subtitle);
         }
-        return new CardScope(this, id, start, padY, true);
+        return new CardScope(this, id, start, padding.Y, true);
     }
 
     private static void DrawCardHeader(string title, string? subtitle = null)
@@ -652,7 +645,7 @@ public sealed partial class Plugin
         var boxH = textSize.Y + padY * 2;
         var pos = ImGui.GetCursorScreenPos();
         var draw = ImGui.GetWindowDrawList();
-        var rounding = 5f * UiScale;
+        var rounding = ImGui.GetStyle().FrameRounding;
 
         draw.AddRectFilled(pos, pos + new Vector2(availX, boxH), UiTheme.Col(UiTheme.WithAlpha(color, 0.10f)), rounding);
         draw.AddRect(pos, pos + new Vector2(availX, boxH), UiTheme.Col(UiTheme.WithAlpha(color, 0.30f)), rounding, ImDrawFlags.None, 1f);
@@ -676,8 +669,9 @@ public sealed partial class Plugin
         var pillH = Em * 1.18f;
         var frameH = ImGui.GetFrameHeight();
         var min = new Vector2(pos.X, pos.Y + (frameH - pillH) * 0.5f);
-        draw.AddRectFilled(min, min + new Vector2(pillW, pillH), UiTheme.Col(UiTheme.WithAlpha(color, 0.14f)), 4f * UiScale);
-        draw.AddRect(min, min + new Vector2(pillW, pillH), UiTheme.Col(UiTheme.WithAlpha(color, 0.35f)), 4f * UiScale, ImDrawFlags.None, 1f);
+        var rounding = ImGui.GetStyle().FrameRounding;
+        draw.AddRectFilled(min, min + new Vector2(pillW, pillH), UiTheme.Col(UiTheme.WithAlpha(color, 0.14f)), rounding);
+        draw.AddRect(min, min + new Vector2(pillW, pillH), UiTheme.Col(UiTheme.WithAlpha(color, 0.35f)), rounding, ImDrawFlags.None, 1f);
         draw.AddText(new Vector2(min.X + padX, min.Y + (pillH - textSize.Y) * 0.5f), UiTheme.Col(color), text);
         ImGui.Dummy(new Vector2(pillW, frameH));
     }
@@ -710,24 +704,20 @@ public sealed partial class Plugin
         return clicked;
     }
 
-    private static bool PrimaryButton(string label, bool enabled = true)
-    {
-        ImGui.PushStyleColor(ImGuiCol.Button, UiTheme.AccentFill);
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, UiTheme.AccentHover);
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, UiTheme.AccentActive);
-        ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.WithAlpha(UiTheme.Accent, 0.45f));
-        try { return ActionButton(label, enabled); }
-        finally { ImGui.PopStyleColor(4); }
-    }
+    private static bool PrimaryButton(string label, bool enabled = true) =>
+        TintedButton(label, UiTheme.Accent, enabled);
 
-    private static bool DangerButton(string label, bool enabled = true)
+    private static bool DangerButton(string label, bool enabled = true) =>
+        TintedButton(label, UiTheme.Error, enabled);
+
+    private static bool TintedButton(string label, Vector4 tint, bool enabled)
     {
-        ImGui.PushStyleColor(ImGuiCol.Button, UiTheme.DangerFill);
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, UiTheme.DangerHover);
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, UiTheme.DangerActive);
-        ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.WithAlpha(UiTheme.Error, 0.45f));
+        void Tint(ImGuiCol slot) => ImGui.PushStyleColor(slot, Vector4.Lerp(UiTheme.Color(slot), tint, 0.4f));
+        Tint(ImGuiCol.Button);
+        Tint(ImGuiCol.ButtonHovered);
+        Tint(ImGuiCol.ButtonActive);
         try { return ActionButton(label, enabled); }
-        finally { ImGui.PopStyleColor(4); }
+        finally { ImGui.PopStyleColor(3); }
     }
 
     private static void Hint(string message)

@@ -36,7 +36,8 @@ public sealed class ActHostSupervisor : IAsyncDisposable
     private bool disposing;
     private readonly HostMemoryProtectionPolicy? memoryProtectionPolicy;
     private CancellationTokenSource lifetime = new();
-    private string sessionId = string.Empty;
+    private volatile string sessionId = string.Empty;
+    private CancellationTokenSource? gameActions;
     private string pipeName = string.Empty;
     private int pendingLogCount;
     private readonly object logFlushSync = new();
@@ -132,7 +133,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
 
     public event EventHandler<HostCommandInvocation>? CommandRequested;
 
-    public event EventHandler<HostPostNamazuHeading>? PostNamazuHeadingRequested;
+    public event EventHandler<HostHeadingInvocation>? PostNamazuHeadingRequested;
 
     public event EventHandler<HostSilverDasherNotification>? SilverDasherNotificationRequested;
 
@@ -200,7 +201,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
         }
     }
 
-    public async Task<bool> RestartAsync(CancellationToken cancellationToken)
+    public async Task<bool> RestartAsync(CancellationToken cancellationToken, string? expectedSession = null)
     {
         // manuallyStopped also marks this restart's own stop phase, so it cannot tell an
         // external StopAsync apart; the request count can.
@@ -208,7 +209,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
         await lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (manuallyStopped)
+            if (manuallyStopped || expectedSession != null && expectedSession != sessionId)
             {
                 return false;
             }
@@ -248,6 +249,12 @@ public sealed class ActHostSupervisor : IAsyncDisposable
     private async Task StopOwnedSessionAsync(CancellationToken cancellationToken)
     {
         state = HostSupervisorState.Stopping;
+        lock (logFlushSync)
+        {
+            gameActions?.Cancel();
+            gameActions?.Dispose();
+            gameActions = null;
+        }
         logFlushTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         try { await ipc.StopAsync(cancellationToken).ConfigureAwait(false); }
         finally
@@ -272,6 +279,36 @@ public sealed class ActHostSupervisor : IAsyncDisposable
         await StopOwnedSessionAsync(CancellationToken.None).ConfigureAwait(false);
         logger.Information("ACT Host start was superseded by a stop request.");
         return true;
+    }
+
+    internal string? ReplaySession
+    {
+        get
+        {
+            lock (logFlushSync)
+                return IsRunning && gameActions?.IsCancellationRequested == true ? sessionId : null;
+        }
+    }
+
+    internal bool Accepts(HostActionContext context, DateTimeOffset now)
+        => IsRunning && context.IsCurrent(sessionId, now);
+
+    internal CancellationToken GameActionToken(HostActionContext context)
+    {
+        lock (logFlushSync)
+            return Accepts(context, DateTimeOffset.UtcNow) && gameActions != null
+                ? gameActions.Token : new CancellationToken(canceled: true);
+    }
+
+    internal void PublishReplayLog(DateTimeOffset timestamp, string rawLine, string actLine)
+    {
+        // Legacy triggers can retain timers indefinitely. Retire this session after replay.
+        lock (logFlushSync)
+        {
+            if (!IsRunning || gameActions == null) return;
+            if (!gameActions.IsCancellationRequested) gameActions.Cancel();
+            PublishLog(timestamp, rawLine, actLine, isImport: false);
+        }
     }
 
     public void PublishLog(
@@ -316,7 +353,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
     public void PublishEncounter(bool finished)
     {
         var nextCombatState = !finished;
-        if (combatState == nextCombatState)
+        if (combatStateKnown && combatState == nextCombatState)
         {
             return;
         }
@@ -396,16 +433,16 @@ public sealed class ActHostSupervisor : IAsyncDisposable
             deadline: DateTimeOffset.UtcNow.AddSeconds(2));
 
     public bool ReplyCommand(
-        string correlationId,
+        HostCommandInvocation invocation,
         bool success,
         string status,
         string? detail)
-        => state == HostSupervisorState.Running && ipc.TryEnqueue(
+        => Accepts(invocation.Context, DateTimeOffset.UtcNow) && ipc.TryEnqueue(
             HostMessageTypes.CommandResult,
             HostMessagePriority.Control,
             new HostCommandResult(success, status, detail),
-            correlationId,
-            DateTimeOffset.UtcNow.AddSeconds(2));
+            invocation.CorrelationId,
+            invocation.Context.Deadline);
 
     public async ValueTask DisposeAsync()
     {
@@ -521,8 +558,12 @@ public sealed class ActHostSupervisor : IAsyncDisposable
                     ],
                     lifetime.Token)
                 .ConfigureAwait(false);
-            await ipc.ConnectAsync(pipeName, sessionId, cancellationToken).ConfigureAwait(false);
-            state = HostSupervisorState.Running;
+            await ipc.ConnectAsync(pipeName, sessionId, process.ProcessId, cancellationToken).ConfigureAwait(false);
+            lock (logFlushSync)
+            {
+                gameActions = new();
+                state = HostSupervisorState.Running;
+            }
             if (ipc.Status == HostConnectionStatus.Faulted)
                 throw new IOException("ACT Host connection failed during startup.");
         }
@@ -837,7 +878,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
 
     private void OnPostNamazuHeadingRequested(
         object? sender,
-        HostPostNamazuHeading heading)
+        HostHeadingInvocation heading)
         => PostNamazuHeadingRequested?.Invoke(this, heading);
 
     private void OnSilverDasherNotificationRequested(
@@ -1027,6 +1068,18 @@ public sealed record HostSupervisorSnapshot(
     IReadOnlyList<HostDiagnostic> Diagnostics,
     IReadOnlyList<HostPluginStage> PluginStages)
 {
+    public HostPluginStage? StartupStage(string id)
+    {
+        HostPluginStage? init = null;
+        foreach (var stage in PluginStages)
+        {
+            if (!stage.PluginId.Equals(id, StringComparison.OrdinalIgnoreCase)) continue;
+            if (stage.Stage is "Assembly load" or "InitPlugin" && stage.State == "failed") return stage;
+            if (stage.Stage == "InitPlugin") init = stage;
+        }
+        return init;
+    }
+
     public long HostPrivateBytes { get; init; }
 
     public long AvailablePhysicalMemoryBytes { get; init; }

@@ -20,6 +20,8 @@ internal sealed class EncounterDetailTracker
     private readonly object syncRoot = new();
     private readonly Func<string, string, bool>? includeCombatEvent;
     private readonly Func<uint, string?>? resolveStatusName;
+    private readonly Func<uint, string, bool>? isLimitBreakAction;
+    private readonly PeriodicHealingTracker regens = new();
     private readonly Dictionary<string, string> ownerIdsByActorId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ActPlayerIdentity> trackedByActorId = new(StringComparer.OrdinalIgnoreCase);
     // The observed-player list is a snapshot replaced only when it changes, so the same
@@ -40,7 +42,7 @@ internal sealed class EncounterDetailTracker
     private readonly Dictionary<string, ActionGroup> rawIncomingHealing = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ActionGroup> swingIncomingHealing = new(StringComparer.OrdinalIgnoreCase);
 
-    // Per-player bounded ring buffers for death recaps, keyed by canonical player DisplayName.
+    // Bounded death recaps keyed by combatant.
     private readonly Dictionary<string, List<MutableRecapEvent>> recapBuffersByPlayer =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<PendingRecapKey, MutableRecapEvent> pendingEffectResults = [];
@@ -50,22 +52,25 @@ internal sealed class EncounterDetailTracker
     private EncounterDetailSnapshot? latestSnapshot;
     private bool latestUsesEffectiveDamage;
     private ActDeathEventSnapshot[]? orderedDeaths;
-    private bool observedRawHealing;
+    private int rawHealingCount;
     private bool observedRawIncomingDamage;
 
     public EncounterDetailTracker(
         Func<string, string, bool>? includeCombatEvent = null,
-        Func<uint, string?>? resolveStatusName = null)
+        Func<uint, string?>? resolveStatusName = null,
+        Func<uint, string, bool>? isLimitBreakAction = null)
     {
         this.includeCombatEvent = includeCombatEvent;
         this.resolveStatusName = resolveStatusName;
+        this.isLimitBreakAction = isLimitBreakAction;
     }
 
-    public void StartEncounter(IReadOnlyList<ActPlayerIdentity> identities)
+    public void StartEncounter(IReadOnlyList<ActPlayerIdentity> identities, IReadOnlyDictionary<string, string>? knownOwners = null)
     {
         ArgumentNullException.ThrowIfNull(identities);
         lock (syncRoot)
         {
+            if (encounterActive) regens.Clear();
             ClearEncounterDataUnsafe();
             // Start each fight from the players around now; otherwise every player seen
             // since the parser started (a city full of them) stays registered all session.
@@ -73,6 +78,8 @@ internal sealed class EncounterDetailTracker
             trackedByName.Clear();
             lastRegisteredIdentities = null;
             UpdateTrackedIdentitiesUnsafe(identities);
+            if (knownOwners != null)
+                foreach (var (pet, owner) in knownOwners) ownerIdsByActorId[pet] = owner;
             encounterActive = true;
             foreach (var buffered in preEncounterRawLines)
             {
@@ -89,6 +96,7 @@ internal sealed class EncounterDetailTracker
         lock (syncRoot)
         {
             ClearEncounterDataUnsafe();
+            regens.Clear();
             preEncounterRawLines.Clear();
             encounterActive = false;
         }
@@ -99,6 +107,7 @@ internal sealed class EncounterDetailTracker
         lock (syncRoot)
         {
             ClearEncounterDataUnsafe();
+            regens.Clear();
             preEncounterRawLines.Clear();
             ownerIdsByActorId.Clear();
             trackedByActorId.Clear();
@@ -114,35 +123,39 @@ internal sealed class EncounterDetailTracker
         IReadOnlyList<ActPlayerIdentity> identities)
         => Observe(new ParsedLogLine(timestamp, rawLine), identities);
 
-    internal void Observe(in ParsedLogLine line, IReadOnlyList<ActPlayerIdentity> identities)
+    internal bool Observe(in ParsedLogLine line, IReadOnlyList<ActPlayerIdentity> identities)
     {
         var (timestamp, fields) = line;
         // Every parsed line passes through here; only these types carry anything the details
         // use, and the rest must not pay for the lock and the identity refresh.
-        if (fields.Length < 2 || fields[0] is not ("03" or "21" or "22" or "24" or "25" or "37"))
+        if (fields.Length < 2 || fields[0] is not ("03" or "21" or "22" or "24" or "25" or "26" or "30" or "37"))
         {
-            return;
+            return false;
         }
 
         lock (syncRoot)
         {
+            if (fields[0] is "26" or "30")
+            {
+                regens.Observe(timestamp, fields);
+                return false;
+            }
             UpdateTrackedIdentitiesUnsafe(identities);
             if (fields[0] == "03")
             {
                 ObserveActorUnsafe(fields);
-                return;
+                return false;
             }
 
             if (!encounterActive)
             {
-                if (fields[0] is "21" or "22" or "24" or "25" or "37")
-                {
-                    line.Buffer(preEncounterRawLines, PreEncounterRawLineLifetime);
-                }
-                return;
+                line.Buffer(preEncounterRawLines, PreEncounterRawLineLifetime);
+                return false;
             }
 
+            var previous = rawHealingCount;
             ObserveActiveRawLineUnsafe(timestamp, fields);
+            return previous != rawHealingCount;
         }
     }
 
@@ -167,7 +180,7 @@ internal sealed class EncounterDetailTracker
             AddActionSampleUnsafe(
                 effectiveOutgoingDamage,
                 new ActionBucketKey(
-                    owner.DisplayName,
+                    owner.CombatantId,
                     ActActionSummaryKind.OutgoingDamage,
                     actionName,
                     string.Empty),
@@ -330,7 +343,7 @@ internal sealed class EncounterDetailTracker
                         swing.Critical,
                         isDirectHit: false);
 
-                    if (!observedRawHealing)
+                    if (rawHealingCount == 0)
                     {
                         AddRecapEventUnsafe(
                             victimIdentity.DisplayName,
@@ -403,16 +416,17 @@ internal sealed class EncounterDetailTracker
 
     public EncounterDetailSnapshot BuildSnapshot(
         EncounterMode mode,
-        IReadOnlySet<string>? allowedCombatantIds = null)
+        IReadOnlySet<string>? allowedCombatantIds = null,
+        bool useActAttribution = false)
     {
         lock (syncRoot)
         {
-            var effective = mode != EncounterMode.OpenWorld;
+            var effective = !useActAttribution && mode != EncounterMode.OpenWorld;
             if (latestSnapshot is null || latestUsesEffectiveDamage != effective)
             {
-                var healing = observedRawHealing ? rawOutgoingHealing : swingOutgoingHealing;
+                var healing = rawHealingCount > 0 ? rawOutgoingHealing : swingOutgoingHealing;
                 var incoming = observedRawIncomingDamage ? rawIncomingDamage : swingIncomingDamage;
-                var received = observedRawHealing ? rawIncomingHealing : swingIncomingHealing;
+                var received = rawHealingCount > 0 ? rawIncomingHealing : swingIncomingHealing;
                 var pages = new List<ActionPage<ActActionSummarySnapshot>>(
                     swingOutgoingDamage.Count + healing.Count + incoming.Count + received.Count);
                 if (effective)
@@ -424,7 +438,7 @@ internal sealed class EncounterDetailTracker
                 foreach (var (id, group) in healing)
                 {
                     pages.Add(group.Publish());
-                    totals[id] = new(0, 0, group.Overheal, group.Uses, group.Crits);
+                    totals[id] = new(0, 0, group.Amount, group.Overheal, group.Uses, group.Crits);
                 }
                 foreach (var (id, group) in incoming)
                 {
@@ -465,7 +479,7 @@ internal sealed class EncounterDetailTracker
         recapBuffersByPlayer.Clear();
         pendingEffectResults.Clear();
         recordedDeaths.Clear();
-        observedRawHealing = false;
+        rawHealingCount = 0;
         observedRawIncomingDamage = false;
     }
 
@@ -487,7 +501,7 @@ internal sealed class EncounterDetailTracker
         }
     }
 
-    private void ObserveActiveRawLineUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
+    private void ObserveActiveRawLineUnsafe(DateTimeOffset timestamp, string[] fields)
     {
         PrunePendingEffectResultsUnsafe(timestamp);
         switch (fields[0])
@@ -500,6 +514,7 @@ internal sealed class EncounterDetailTracker
                 ObservePeriodicEffectUnsafe(timestamp, fields);
                 break;
             case "25":
+                regens.Observe(timestamp, fields);
                 ObserveDeathLineUnsafe(timestamp, fields);
                 break;
             case "37":
@@ -510,7 +525,7 @@ internal sealed class EncounterDetailTracker
 
     private void ObserveActionEffectUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
     {
-        if (fields.Count < 26)
+        if (fields.Count < 10)
         {
             return;
         }
@@ -536,75 +551,44 @@ internal sealed class EncounterDetailTracker
             return;
         }
 
-        var targetHp = ParseDecimalLong(fields[24]);
-        var targetMaxHp = ParseDecimalLong(fields[25]);
+        var targetHp = fields.Count > 25 ? ParseDecimalLong(fields[24]) : null;
+        var targetMaxHp = fields.Count > 25 ? ParseDecimalLong(fields[25]) : null;
         var packetId = fields.Count > 44 ? NormalizePacketId(fields[44]) : string.Empty;
 
         var runningHp = targetHp;
-        for (var effectIndex = 8; effectIndex < 24; effectIndex += 2)
+        long? runningSourceHp = null;
+        long? sourceMaxHp = null;
+        for (var effectIndex = 8; effectIndex + 1 < Math.Min(24, fields.Count); effectIndex += 2)
         {
             if (FfxivActionEffectDecoder.TryDecodeHealing(
                     fields[effectIndex],
                     fields[effectIndex + 1],
                     out var healAmount,
-                    out var healCritical) && healAmount > 0)
+                    out var healCritical,
+                    out var appliesToSource) && healAmount > 0)
             {
-                var overheal = ComputeOverheal(healAmount, runningHp, targetMaxHp);
-                if (runningHp.HasValue && targetMaxHp is > 0)
+                // One action can heal both actors. Self-targeted actions share a single HP pool.
+                var separateSource = appliesToSource && sourceId != targetId;
+                if (separateSource && fields.Count > 35)
                 {
-                    runningHp = Math.Min(targetMaxHp.Value, runningHp.Value + healAmount);
+                    runningSourceHp ??= ParseDecimalLong(fields[34]);
+                    sourceMaxHp ??= ParseDecimalLong(fields[35]);
+                }
+                var recipient = appliesToSource ? sourcePlayer : targetPlayer;
+                ref var recipientHp = ref (separateSource ? ref runningSourceHp : ref runningHp);
+                var recipientMaxHp = separateSource ? sourceMaxHp : targetMaxHp;
+                var overheal = ComputeOverheal(healAmount, recipientHp, recipientMaxHp);
+                if (recipientHp.HasValue && recipientMaxHp is > 0)
+                {
+                    recipientHp = Math.Min(recipientMaxHp.Value, recipientHp.Value + healAmount);
                 }
 
-                if (sourcePlayer is not null)
-                {
-                    observedRawHealing = true;
-                    AddActionSampleUnsafe(
-                        rawOutgoingHealing,
-                        new ActionBucketKey(
-                            sourcePlayer.DisplayName,
-                            ActActionSummaryKind.OutgoingHealing,
-                            actionName,
-                            string.Empty),
-                        healAmount,
-                        overheal,
-                        isDamage: false,
-                        healCritical,
-                        isDirectHit: false);
-                }
-
-                if (targetPlayer is not null)
-                {
-                    observedRawHealing = true;
-                    var healerLabel = sourcePlayer?.DisplayName
-                        ?? (!string.IsNullOrWhiteSpace(sourceName) ? sourceName : "Unknown");
-                    AddActionSampleUnsafe(
-                        rawIncomingHealing,
-                        new ActionBucketKey(
-                            targetPlayer.DisplayName,
-                            ActActionSummaryKind.IncomingHealing,
-                            actionName,
-                            healerLabel),
-                        healAmount,
-                        overheal,
-                        isDamage: false,
-                        healCritical,
-                        isDirectHit: false);
-
-                    var recap = new MutableRecapEvent(
-                        timestamp,
-                        ActDeathRecapEventKind.Healing,
-                        healerLabel,
-                        actionName,
-                        healAmount,
-                        overheal,
-                        healCritical,
-                        isDirect: false,
-                        runningHp,
-                        targetMaxHp,
-                        sourcePlayer?.DisplayName);
-                    AddRecapEventUnsafe(targetPlayer.DisplayName, recap);
-                    RegisterPendingEffectResultUnsafe(packetId, targetId, recap);
-                }
+                if (isLimitBreakAction != null &&
+                    uint.TryParse(fields[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var actionId) &&
+                    isLimitBreakAction(actionId, actionName)) continue;
+                RecordHealingUnsafe(timestamp, sourcePlayer, sourceName, recipient, actionName,
+                    healAmount, overheal, healCritical, recipientHp, recipientMaxHp,
+                    packetId, appliesToSource ? sourceId : targetId);
                 continue;
             }
 
@@ -631,7 +615,7 @@ internal sealed class EncounterDetailTracker
                 AddActionSampleUnsafe(
                     rawIncomingDamage,
                     new ActionBucketKey(
-                        targetPlayer.DisplayName,
+                        targetPlayer.CombatantId,
                         ActActionSummaryKind.IncomingDamage,
                         actionName,
                         attackerLabel),
@@ -652,16 +636,77 @@ internal sealed class EncounterDetailTracker
                     damageDirectHit,
                     runningHp,
                     targetMaxHp,
-                    sourcePlayer?.DisplayName);
-                AddRecapEventUnsafe(targetPlayer.DisplayName, recap);
+                    sourcePlayer?.CombatantId);
+                AddRecapEventUnsafe(targetPlayer.CombatantId, recap);
                 RegisterPendingEffectResultUnsafe(packetId, targetId, recap);
             }
         }
     }
 
+    private void RecordHealingUnsafe(
+        DateTimeOffset timestamp, ActPlayerIdentity? source, string sourceName,
+        ActPlayerIdentity? recipient, string action, long amount, long overheal, bool critical,
+        long? hpAfter, long? maxHp, string packet = "", string recipientId = "")
+    {
+        if (amount <= 0 || source is null && recipient is null) return;
+        rawHealingCount++;
+        if (source is not null)
+        {
+            AddActionSampleUnsafe(rawOutgoingHealing,
+                new(source.CombatantId, ActActionSummaryKind.OutgoingHealing, action, string.Empty),
+                amount, overheal, false, critical, false);
+        }
+        if (recipient is null) return;
+
+        var label = source?.DisplayName ?? NormalizeActionName(sourceName, "Unknown");
+        AddActionSampleUnsafe(rawIncomingHealing,
+            new(recipient.CombatantId, ActActionSummaryKind.IncomingHealing, action, label),
+            amount, overheal, false, critical, false);
+        var recap = new MutableRecapEvent(timestamp, ActDeathRecapEventKind.Healing, label, action,
+            amount, overheal, critical, false, hpAfter, maxHp, source?.CombatantId);
+        AddRecapEventUnsafe(recipient.CombatantId, recap);
+        RegisterPendingEffectResultUnsafe(packet, recipientId, recap);
+    }
+
+    private void ObserveCombinedHealingUnsafe(
+        DateTimeOffset time, string targetId, ActPlayerIdentity? recipient,
+        long amount, long overheal, long? hpAfter, long? maxHp)
+    {
+        var effects = regens.Active(targetId, time);
+        var remainingWeight = 0;
+        foreach (var effect in effects)
+            if (effect.Applied <= time) remainingWeight += effect.Potency;
+        if (remainingWeight == 0)
+        {
+            // A partial log can omit the status application. Only the recipient is known.
+            if (IncludesEventUnsafe("", "", targetId))
+                RecordHealingUnsafe(time, null, "HoT", recipient, "HoT", amount, overheal, false, hpAfter, maxHp);
+            return;
+        }
+
+        // Estimate overlapping contributions by potency. Carry integer remainders
+        // forward so attributed healing and overheal both match the original tick.
+        foreach (var effect in effects)
+        {
+            if (effect.Applied > time || amount == 0) continue;
+            var share = effect.Potency == remainingWeight ? amount :
+                (long)((decimal)amount * effect.Potency / remainingWeight);
+            var excess = share == amount ? overheal : (long)((decimal)overheal * share / amount);
+            amount -= share;
+            overheal -= excess;
+            remainingWeight -= effect.Potency;
+            var owner = ownerIdsByActorId.GetValueOrDefault(effect.SourceId, string.Empty);
+            if (!IncludesEventUnsafe(effect.SourceId, owner, targetId)) continue;
+            var healer = ResolveTrackedPlayerUnsafe(effect.SourceId, owner, effect.SourceName);
+            var action = resolveStatusName?.Invoke(effect.StatusId) ?? effect.Name;
+            RecordHealingUnsafe(time, healer, effect.SourceName, recipient, NormalizeActionName(action, "HoT"),
+                share, excess, false, hpAfter, maxHp);
+        }
+    }
+
     private void ObservePeriodicEffectUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
     {
-        if (fields.Count < 20 ||
+        if (fields.Count < 19 ||
             !long.TryParse(fields[6], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var amount) ||
             amount <= 0)
         {
@@ -669,87 +714,37 @@ internal sealed class EncounterDetailTracker
         }
 
         var targetId = NormalizeActorId(fields[2]);
-        var targetName = fields[3].Trim();
         var effectKind = fields[4];
-        var sourceId = NormalizeActorId(fields[17]);
-        var sourceName = fields[18].Trim();
-        var ownerId = ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
-
-        var sourcePlayer = ResolveTrackedPlayerUnsafe(sourceId, ownerId, sourceName);
-        var targetPlayer = ResolveTrackedPlayerUnsafe(targetId, string.Empty, targetName);
-        if (sourcePlayer is null && targetPlayer is null)
-        {
-            return;
-        }
-
-        if (!IncludesEventUnsafe(sourceId, ownerId, targetId))
-        {
-            return;
-        }
-
+        var targetPlayer = ResolveTrackedPlayerUnsafe(targetId, string.Empty, fields[3].Trim());
         var targetHp = ParseDecimalLong(fields[7]);
         var targetMaxHp = ParseDecimalLong(fields[8]);
-        var statusName = ResolvePeriodicActionName(fields[5], effectKind);
-
-        if (string.Equals(effectKind, "HoT", StringComparison.Ordinal))
+        if (effectKind == "HoT")
         {
             var overheal = ComputeOverheal(amount, targetHp, targetMaxHp);
             var hpAfter = targetHp.HasValue && targetMaxHp is > 0
                 ? Math.Min(targetMaxHp.Value, targetHp.Value + amount)
                 : targetHp;
-
-            if (sourcePlayer is not null)
+            if (!uint.TryParse(fields[5], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var status) ||
+                status == 0)
             {
-                observedRawHealing = true;
-                AddActionSampleUnsafe(
-                    rawOutgoingHealing,
-                    new ActionBucketKey(
-                        sourcePlayer.DisplayName,
-                        ActActionSummaryKind.OutgoingHealing,
-                        statusName,
-                        string.Empty),
-                    amount,
-                    overheal,
-                    isDamage: false,
-                    isCritical: false,
-                    isDirectHit: false);
+                ObserveCombinedHealingUnsafe(timestamp, targetId, targetPlayer, amount, overheal, hpAfter, targetMaxHp);
+                return;
             }
-
-            if (targetPlayer is not null)
-            {
-                observedRawHealing = true;
-                var healerLabel = sourcePlayer?.DisplayName
-                    ?? (!string.IsNullOrWhiteSpace(sourceName) ? sourceName : "HoT");
-                AddActionSampleUnsafe(
-                    rawIncomingHealing,
-                    new ActionBucketKey(
-                        targetPlayer.DisplayName,
-                        ActActionSummaryKind.IncomingHealing,
-                        statusName,
-                        healerLabel),
-                    amount,
-                    overheal,
-                    isDamage: false,
-                    isCritical: false,
-                    isDirectHit: false);
-
-                AddRecapEventUnsafe(
-                    targetPlayer.DisplayName,
-                    new MutableRecapEvent(
-                        timestamp,
-                        ActDeathRecapEventKind.Healing,
-                        healerLabel,
-                        statusName,
-                        amount,
-                        overheal,
-                        isCritical: false,
-                        isDirect: false,
-                        hpAfter,
-                        targetMaxHp,
-                        sourcePlayer?.DisplayName));
-            }
+            var caster = NormalizeActorId(fields[17]);
+            var owner = ownerIdsByActorId.GetValueOrDefault(caster, string.Empty);
+            if (!IncludesEventUnsafe(caster, owner, targetId)) return;
+            var name = fields[18].Trim();
+            RecordHealingUnsafe(timestamp, ResolveTrackedPlayerUnsafe(caster, owner, name), name, targetPlayer,
+                ResolvePeriodicActionName(fields[5], effectKind), amount, overheal, false, hpAfter, targetMaxHp);
             return;
         }
+
+        var sourceId = NormalizeActorId(fields[17]);
+        var sourceName = fields[18].Trim();
+        var ownerId = ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        if (!IncludesEventUnsafe(sourceId, ownerId, targetId)) return;
+        var sourcePlayer = ResolveTrackedPlayerUnsafe(sourceId, ownerId, sourceName);
+        var statusName = ResolvePeriodicActionName(fields[5], effectKind);
 
         if (string.Equals(effectKind, "DoT", StringComparison.Ordinal) && targetPlayer is not null)
         {
@@ -761,7 +756,7 @@ internal sealed class EncounterDetailTracker
             AddActionSampleUnsafe(
                 rawIncomingDamage,
                 new ActionBucketKey(
-                    targetPlayer.DisplayName,
+                    targetPlayer.CombatantId,
                     ActActionSummaryKind.IncomingDamage,
                     statusName,
                     attackerLabel),
@@ -772,7 +767,7 @@ internal sealed class EncounterDetailTracker
                 isDirectHit: false);
 
             AddRecapEventUnsafe(
-                targetPlayer.DisplayName,
+                targetPlayer.CombatantId,
                 new MutableRecapEvent(
                     timestamp,
                     ActDeathRecapEventKind.Damage,
@@ -784,7 +779,7 @@ internal sealed class EncounterDetailTracker
                     isDirect: false,
                     hpAfter,
                     targetMaxHp,
-                    sourcePlayer?.DisplayName));
+                    sourcePlayer?.CombatantId));
         }
     }
 
@@ -826,6 +821,7 @@ internal sealed class EncounterDetailTracker
         var victimId = NormalizeActorId(fields[2]);
         var victimName = fields[3].Trim();
         var killerName = fields[5].Trim();
+        if (ownerIdsByActorId.ContainsKey(victimId)) return;
         var victimPlayer = ResolveTrackedPlayerUnsafe(victimId, string.Empty, victimName);
         if (victimPlayer is null)
         {
@@ -834,7 +830,7 @@ internal sealed class EncounterDetailTracker
 
         RecordDeathUnsafe(
             timestamp,
-            victimPlayer.DisplayName,
+            victimPlayer.CombatantId,
             victimPlayer.DisplayName,
             string.IsNullOrWhiteSpace(killerName) ? null : killerName,
             lastDamageAction: null);
@@ -1013,7 +1009,8 @@ internal sealed class EncounterDetailTracker
         {
             return mappedOwner;
         }
-        if (!string.IsNullOrWhiteSpace(actorName) && trackedByName.TryGetValue(actorName, out var byName))
+        if (!string.IsNullOrWhiteSpace(actorName) && trackedByName.TryGetValue(actorName, out var byName) &&
+            (byName.LogActorId is null || string.IsNullOrEmpty(actorId)))
         {
             return byName;
         }
@@ -1292,6 +1289,7 @@ internal sealed class EncounterDetailTracker
 internal readonly record struct CombatantDetailTotals(
     long TotalDamageTaken,
     long TotalHealingTaken,
+    long TotalHealing,
     long TotalOverheal,
     int HealHits,
     int CriticalHeals);

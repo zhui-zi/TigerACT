@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Reflection;
 using System.Windows.Forms;
 using Advanced_Combat_Tracker;
@@ -45,6 +46,22 @@ internal static class ManualExtensionTests
             "Sibling managed dependency was not copied during loose DLL import.");
         Check(config.ManualActPluginIds.Contains(imported.Manifest.Id),
             "ManualActPluginIds did not record imported plugin.");
+
+        var zipPath = Path.Combine(scope, "nested.zip");
+        var manifestPath = Path.Combine(imported.InstallDirectory, ActPluginManifest.FileName);
+        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            zip.CreateEntryFromFile(manifestPath, "package/" + ActPluginManifest.FileName);
+            zip.CreateEntryFromFile(pluginPath, "package/" + Path.GetFileName(pluginPath));
+            zip.CreateEntryFromFile(companionPath, "package/ManualCompanion.dll");
+        }
+        var nestedManifest = File.ReadAllText(manifestPath);
+        imported = await ExtensionPolicy.ImportManualAsync(config, installer, zipPath, CancellationToken.None);
+        Check(Directory.GetFiles(imported.InstallDirectory, ActPluginManifest.FileName, SearchOption.AllDirectories).Length == 1 &&
+              Path.GetDirectoryName(imported.Manifest.EntryAssembly) == "package",
+            "A nested package must have one root manifest and preserve its entry directory.");
+        // Older installations can still contain a second copy of the manifest.
+        File.WriteAllText(Path.Combine(imported.InstallDirectory, "package", ActPluginManifest.FileName), nestedManifest);
 
         // 2. Config normalization keeps manual plugin state while pruning unknown IDs.
         config.SetActCapability(imported.Manifest.Id, ActCapability.GameCommand, true);
@@ -108,30 +125,71 @@ internal static class ManualExtensionTests
                 parserAssemblyDirectory: parser.DirectoryPath);
             supervisor.GenericTtsRequested += (_, request) => speech.Writer.TryWrite(request);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(recovery ? 100 : 45));
+            supervisor.PublishZone(1238, "Synthetic zone");
+            supervisor.PublishEncounter(finished: false);
             await supervisor.StartAsync(timeout.Token);
             await supervisor.WaitForPluginStartupAsync(timeout.Token);
 
-            HostPluginStage? initStage = null;
-            var stageDeadline = DateTime.UtcNow.AddSeconds(5);
-            while (DateTime.UtcNow < stageDeadline)
+            var snapshot = supervisor.Snapshot;
+            var initStage = snapshot.StartupStage(imported.Manifest.Id);
+            var failed = snapshot with
             {
-                initStage = supervisor.Snapshot.PluginStages.LastOrDefault(stage =>
-                    stage.PluginId.Equals(imported.Manifest.Id, StringComparison.OrdinalIgnoreCase) &&
-                    stage.Stage == "InitPlugin");
-                if (initStage is not null && initStage.State != "pending")
-                {
-                    break;
-                }
-
-                await Task.Delay(50, timeout.Token);
-            }
+                PluginStages =
+                [
+                    new(imported.Manifest.Id, "Assembly load", "failed", "missing", DateTimeOffset.UtcNow),
+                    new(imported.Manifest.Id, "InitPlugin", "pending", "waiting", DateTimeOffset.UtcNow),
+                ],
+            };
+            Check(failed.StartupStage(imported.Manifest.Id)?.State == "failed", "Initialization hid a load failure.");
             Check(initStage?.State == "success",
                 $"Manual plugin InitPlugin failed in Host: {initStage?.State} / {initStage?.Detail}");
             Check(supervisor.OpenPluginUi(imported.Manifest.Id),
                 "Host rejected OpenPluginUi for running manual plugin.");
 
             await HostRecoveryTests.CheckSpeechAsync(supervisor, speech.Reader, timeout.Token);
-            if (recovery)
+            await Task.Delay(250, timeout.Token);
+            Check(!speech.Reader.TryRead(out _), "A nested manifest loaded the same extension twice.");
+            if (!recovery)
+            {
+                var now = DateTimeOffset.UtcNow;
+                var context = new HostActionContext(snapshot.SessionId, now.AddMinutes(1), default);
+                var game = supervisor.GameActionToken(context);
+                Check(!game.IsCancellationRequested && !supervisor.Accepts(context, context.Deadline),
+                    "A queued action outlived its original deadline.");
+                var request = HostEnvelope.Create(snapshot.SessionId, 1, HostMessageTypes.CommandRequest,
+                    HostMessagePriority.Control, new { }, deadline: now.AddMilliseconds(50));
+                using var connection = new CancellationTokenSource();
+                var limited = HostActionContext.From(request, connection.Token);
+                Check(!limited.IsCurrent(snapshot.SessionId, now.AddMilliseconds(60)), "Broker reset the IPC deadline.");
+                connection.Cancel();
+                Check(!limited.IsCurrent(snapshot.SessionId, now), "Broker accepted a disconnected session.");
+                supervisor.PublishReplayLog(now, "Replay", "Replay");
+                Check(game.IsCancellationRequested && supervisor.GameActionToken(context).IsCancellationRequested &&
+                      supervisor.ReplaySession == context.SessionId,
+                    "Replay left game actions enabled.");
+                Check(await supervisor.RestartAsync(timeout.Token, context.SessionId), "Could not retire the replay host.");
+                await supervisor.WaitForPluginStartupAsync(timeout.Token);
+                Check(!supervisor.Accepts(context, DateTimeOffset.UtcNow) && supervisor.ReplaySession == null &&
+                      !await supervisor.RestartAsync(timeout.Token, context.SessionId),
+                    "A stale game action or replay restart crossed into a new session.");
+                await HostRecoveryTests.CheckSpeechAsync(supervisor, speech.Reader, timeout.Token);
+
+                await supervisor.StopAsync(timeout.Token);
+                File.Delete(Path.Combine(imported.InstallDirectory, imported.Manifest.EntryAssembly));
+                await supervisor.StartAsync(timeout.Token);
+                await supervisor.WaitForPluginStartupAsync(timeout.Token);
+                var unavailable = supervisor.Snapshot;
+                Check(unavailable.HealthState == "plugins.degraded" &&
+                      unavailable.StartupStage(imported.Manifest.Id)?.State == "failed",
+                    "Startup returned before the extension failure was visible.");
+                await supervisor.StopAsync(timeout.Token);
+                await ExtensionPolicy.ImportManualAsync(config, installer, zipPath, timeout.Token);
+                await supervisor.StartAsync(timeout.Token);
+                await supervisor.WaitForPluginStartupAsync(timeout.Token);
+                Check(supervisor.Snapshot.StartupStage(imported.Manifest.Id)?.State == "success", "Restored plugin failed to start.");
+                await HostRecoveryTests.CheckSpeechAsync(supervisor, speech.Reader, timeout.Token);
+            }
+            else
             {
                 var assets = new CompatibilityHostAssets(paths.HostDirectory, logger);
                 await HostRecoveryTests.RunAsync(supervisor, speech.Reader,

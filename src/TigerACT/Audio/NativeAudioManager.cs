@@ -31,12 +31,13 @@ public sealed class NativeAudioManager : IDisposable
     private readonly Func<string, AudioSettings, bool>? customNativeTtsInvoker;
     private readonly Func<string, int, AudioSettings, bool>? customSoundInvoker;
     private readonly Channel<QueuedSpeechItem> nativeQueue;
+    private readonly Func<string, CancellationToken, Task>? localSpeech;
     private readonly CancellationTokenSource lifetime = new();
     private readonly Task nativeQueueWorker;
     private readonly object speechControlLock = new();
     private readonly object telemetryLock = new();
     private readonly Func<string>? getUiLanguage;
-    private CancellationTokenSource? currentUtteranceCancellation;
+    private CancellationTokenSource? localSpeechCancellation;
     private CancellationTokenSource? edgeTtsDispatchCancellation;
     private int activeOverlapCount;
     private int disposed;
@@ -78,7 +79,8 @@ public sealed class NativeAudioManager : IDisposable
         Func<string, AudioSettings, bool>? customEdgeNeuralInvoker,
         Func<string, AudioSettings, bool>? customNativeTtsInvoker,
         Func<string, int, AudioSettings, bool>? customSoundInvoker,
-        Func<string>? getUiLanguage = null)
+        Func<string>? getUiLanguage = null,
+        Func<string, CancellationToken, Task>? localSpeech = null)
     {
         this.getSettings = getSettings ?? throw new ArgumentNullException(nameof(getSettings));
         this.edgeTts = edgeTts ?? throw new ArgumentNullException(nameof(edgeTts));
@@ -87,6 +89,7 @@ public sealed class NativeAudioManager : IDisposable
         this.customNativeTtsInvoker = customNativeTtsInvoker;
         this.customSoundInvoker = customSoundInvoker;
         this.getUiLanguage = getUiLanguage;
+        this.localSpeech = localSpeech;
 
         if (useRealAudioHardware)
         {
@@ -98,9 +101,9 @@ public sealed class NativeAudioManager : IDisposable
             wasapiPlayer = new WasapiAudioPlayer(RecordError);
         }
 
-        nativeQueue = Channel.CreateBounded<QueuedSpeechItem>(new BoundedChannelOptions(64)
+        nativeQueue = Channel.CreateBounded<QueuedSpeechItem>(new BoundedChannelOptions(AudioSettings.QueueCapacity)
         {
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.DropOldest,
             AllowSynchronousContinuations = false,
@@ -192,12 +195,11 @@ public sealed class NativeAudioManager : IDisposable
 
     public void StopTts()
     {
-        while (nativeQueue.Reader.TryRead(out _))
+        lock (speechControlLock)
         {
+            CancelLocalSpeech();
+            CancelEdgeTtsDispatch();
         }
-
-        CancelCurrentUtterance();
-        CancelEdgeTtsDispatch();
         wasapiPlayer?.StopSpeech();
         edgeTts.Stop();
     }
@@ -407,6 +409,7 @@ public sealed class NativeAudioManager : IDisposable
         CancellationToken dispatchToken;
         lock (speechControlLock)
         {
+            if (Volatile.Read(ref disposed) != 0) return;
             edgeTtsDispatchCancellation ??= CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             dispatchToken = edgeTtsDispatchCancellation.Token;
         }
@@ -467,10 +470,12 @@ public sealed class NativeAudioManager : IDisposable
             ? detail
             : $"{detail} Falling back for this utterance without disabling EdgeTTS.Dalamud.");
 
-        var liveSettings = SnapshotSettings();
-        if (!liveSettings.MuteAllTts && settings.AllowFallback && edgeIndex + 1 < order.Count)
+        lock (speechControlLock)
         {
-            DispatchAcrossBackends(order, edgeIndex + 1, text, source, liveSettings, forceEdgeProbe: false);
+            if (dispatchToken.IsCancellationRequested) return;
+            var liveSettings = SnapshotSettings();
+            if (!liveSettings.MuteAllTts && settings.AllowFallback && edgeIndex + 1 < order.Count)
+                DispatchAcrossBackends(order, edgeIndex + 1, text, source, liveSettings, forceEdgeProbe: false);
         }
     }
 
@@ -536,12 +541,21 @@ public sealed class NativeAudioManager : IDisposable
             return ok;
         }
 
-        if (wasapiPlayer is null || (useEdgeNeural ? edgeNeuralSynthesizer is null : nativeSynthesizer is null))
+        if (localSpeech == null && (wasapiPlayer is null ||
+            (useEdgeNeural ? edgeNeuralSynthesizer is null : nativeSynthesizer is null)))
         {
             return false;
         }
 
-        var item = new QueuedSpeechItem(text, source, settings, useEdgeNeural, order, currentIndex);
+        CancellationToken token;
+        lock (speechControlLock)
+        {
+            if (Volatile.Read(ref disposed) != 0) return false;
+            if (settings.QueuePolicy == TtsQueuePolicy.Interrupt) CancelLocalSpeech();
+            localSpeechCancellation ??= CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            token = localSpeechCancellation.Token;
+        }
+        var item = new QueuedSpeechItem(text, source, settings, useEdgeNeural, order, currentIndex, token);
 
         if (settings.QueuePolicy == TtsQueuePolicy.Overlap)
         {
@@ -556,7 +570,7 @@ public sealed class NativeAudioManager : IDisposable
             {
                 try
                 {
-                    await SpeakLocalItemAsync(item, lifetime.Token).ConfigureAwait(false);
+                    await PlayLocalAsync(item).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -567,20 +581,9 @@ public sealed class NativeAudioManager : IDisposable
             return true;
         }
 
-        if (settings.QueuePolicy == TtsQueuePolicy.Interrupt)
+        var maxQueue = Math.Clamp(settings.MaxQueueLength, 1, AudioSettings.QueueCapacity);
+        while (nativeQueue.Reader.Count >= maxQueue && nativeQueue.Reader.TryRead(out _))
         {
-            while (nativeQueue.Reader.TryRead(out _))
-            {
-            }
-
-            CancelCurrentUtterance();
-        }
-        else
-        {
-            var maxQueue = Math.Clamp(settings.MaxQueueLength, 1, 64);
-            while (nativeQueue.Reader.Count >= maxQueue && nativeQueue.Reader.TryRead(out _))
-            {
-            }
         }
 
         if (!nativeQueue.Writer.TryWrite(item))
@@ -599,30 +602,24 @@ public sealed class NativeAudioManager : IDisposable
         {
             await foreach (var item in nativeQueue.Reader.ReadAllAsync(lifetime.Token).ConfigureAwait(false))
             {
-                CancellationTokenSource utteranceCts;
-                lock (speechControlLock)
-                {
-                    currentUtteranceCancellation?.Dispose();
-                    currentUtteranceCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                    utteranceCts = currentUtteranceCancellation;
-                }
-
-                try
-                {
-                    await SpeakLocalItemAsync(item, utteranceCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (Exception ex)
-                {
-                    RecordError($"Native TTS playback failed: {ex.Message}");
-                }
+                await PlayLocalAsync(item).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
         {
         }
+    }
+
+    private async Task PlayLocalAsync(QueuedSpeechItem item)
+    {
+        try
+        {
+            if (item.Token.IsCancellationRequested || getSettings().MuteAllTts) return;
+            if (localSpeech != null) await localSpeech(item.Text, item.Token).ConfigureAwait(false);
+            else await SpeakLocalItemAsync(item, item.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (item.Token.IsCancellationRequested) { }
+        catch (Exception ex) { RecordError($"Native TTS playback failed: {ex.Message}"); }
     }
 
     private async Task SpeakLocalItemAsync(QueuedSpeechItem item, CancellationToken cancellationToken)
@@ -660,22 +657,11 @@ public sealed class NativeAudioManager : IDisposable
             }
             catch (Exception ex)
             {
-                RecordError(ex.GetBaseException().Message);
-                if (item.Settings.AllowFallback && item.CurrentIndex + 1 < item.Order.Count)
-                {
-                    DispatchAcrossBackends(
-                        item.Order,
-                        item.CurrentIndex + 1,
-                        item.Text,
-                        item.Source,
-                        item.Settings,
-                        forceEdgeProbe: false);
-                }
-
+                Fallback(item, ex);
                 return;
             }
 
-            if (mp3.Length == 0 || cancellationToken.IsCancellationRequested)
+            if (mp3.Length == 0 || cancellationToken.IsCancellationRequested || getSettings().MuteAllTts)
             {
                 return;
             }
@@ -716,23 +702,11 @@ public sealed class NativeAudioManager : IDisposable
         }
         catch (Exception ex)
         {
-            RecordError(ex.GetBaseException().Message);
-            var liveSettings = SnapshotSettings();
-            if (!liveSettings.MuteAllTts && item.Settings.AllowFallback && item.CurrentIndex + 1 < item.Order.Count)
-            {
-                DispatchAcrossBackends(
-                    item.Order,
-                    item.CurrentIndex + 1,
-                    item.Text,
-                    item.Source,
-                    liveSettings,
-                    forceEdgeProbe: false);
-            }
-
+            Fallback(item, ex);
             return;
         }
 
-        if (pcm is null || cancellationToken.IsCancellationRequested)
+        if (pcm is null || cancellationToken.IsCancellationRequested || getSettings().MuteAllTts)
         {
             return;
         }
@@ -801,17 +775,27 @@ public sealed class NativeAudioManager : IDisposable
         }
     }
 
-    private void CancelCurrentUtterance()
+    private void Fallback(QueuedSpeechItem item, Exception exception)
     {
         lock (speechControlLock)
         {
-            try
-            {
-                currentUtteranceCancellation?.Cancel();
-            }
-            catch
-            {
-            }
+            if (item.Token.IsCancellationRequested) return;
+            RecordError(exception.GetBaseException().Message);
+            var live = SnapshotSettings();
+            if (!live.MuteAllTts && item.Settings.AllowFallback && item.CurrentIndex + 1 < item.Order.Count)
+                DispatchAcrossBackends(item.Order, item.CurrentIndex + 1, item.Text, item.Source, live, forceEdgeProbe: false);
+        }
+    }
+
+    private void CancelLocalSpeech()
+    {
+        lock (speechControlLock)
+        {
+            while (nativeQueue.Reader.TryRead(out _)) { }
+            var previous = localSpeechCancellation;
+            localSpeechCancellation = null;
+            try { previous?.Cancel(); }
+            finally { previous?.Dispose(); }
         }
     }
 
@@ -872,15 +856,13 @@ public sealed class NativeAudioManager : IDisposable
 
         nativeQueue.Writer.TryComplete();
         try { lifetime.Cancel(); } catch { }
-        CancelCurrentUtterance();
+        CancelLocalSpeech();
         wasapiPlayer?.Dispose();
         edgeNeuralSynthesizer?.Dispose();
         nativeSynthesizer?.Dispose();
         try { nativeQueueWorker.Wait(TimeSpan.FromSeconds(1)); } catch { }
         lock (speechControlLock)
         {
-            currentUtteranceCancellation?.Dispose();
-            currentUtteranceCancellation = null;
             edgeTtsDispatchCancellation?.Dispose();
             edgeTtsDispatchCancellation = null;
         }
@@ -893,5 +875,6 @@ public sealed class NativeAudioManager : IDisposable
         AudioSettings Settings,
         bool UseEdgeNeural,
         IReadOnlyList<ResolvedTtsBackend> Order,
-        int CurrentIndex);
+        int CurrentIndex,
+        CancellationToken Token);
 }

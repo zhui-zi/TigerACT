@@ -61,10 +61,12 @@ public sealed partial class Plugin
                 }
 
                 ImGui.Dummy(new Vector2(0, 2f * UiScale));
-                Check("模糊角色名（便于截图）", m.BlurNames, v => m.BlurNames = v);
-                Hint("开启后在输出悬浮窗中模糊所有玩家 ID，也可点击悬浮窗右上角眼睛按钮快速切换。");
+                Check("用随机 NPC 名替换角色名", m.BlurNames, v => m.BlurNames = v);
+                Hint("仅替换输出悬浮窗中的玩家姓名。点击右上角的眼睛按钮可快速切换。");
             }
         }
+
+        DrawFflogsEstimateSettings();
 
         using (var look = BeginCard("meter-look", "外观与排版"))
         {
@@ -76,9 +78,10 @@ public sealed partial class Plugin
                 ImGui.TableNextColumn();
                 Slider("窗口宽度", m.Width, MeterSettings.MinimumWidth, MeterSettings.MaximumWidth, v => m.Width = v, "%d px");
                 ImGui.TableNextColumn();
-                Slider("文字大小", (int)MathF.Round(100 * m.FontScale), 70, 160, v => m.FontScale = v / 100f, "%d%%");
+                Slider("文字大小", (int)MathF.Round(100 * m.FontScale), MeterSettings.MinimumFontPercent, MeterSettings.MaximumFontPercent,
+                    v => m.FontScale = v / 100f, "%d%%");
                 ImGui.TableNextColumn();
-                Slider("背景透明", (int)MathF.Round(100 * m.BackgroundOpacity), 5, 100, v => m.BackgroundOpacity = v / 100f, "%d%%");
+                Slider("背景透明", (int)MathF.Round(100 * m.BackgroundOpacity), MeterSettings.MinimumOpacityPercent, 100, v => m.BackgroundOpacity = v / 100f, "%d%%");
                 ImGui.EndTable();
             }
         }
@@ -124,11 +127,12 @@ public sealed partial class Plugin
                     ImGui.TableNextColumn();
                     Check("脱战后自动隐藏", m.AutoHideOutOfCombat, v => m.AutoHideOutOfCombat = v);
                     ImGui.TableNextColumn();
-                    Slider("刷新间隔", m.RefreshIntervalMs, 50, 1000, v => m.RefreshIntervalMs = v, "%d ms");
+                    Slider("刷新间隔", m.RefreshIntervalMs, MeterSettings.MinimumRefreshMs, MeterSettings.MaximumRefreshMs,
+                        v => m.RefreshIntervalMs = v, "%d ms");
                     if (m.AutoHideOutOfCombat)
                     {
                         ImGui.TableNextColumn();
-                        Slider("隐藏延迟", m.AutoHideDelaySeconds, 0, 120, v => m.AutoHideDelaySeconds = v, "%d 秒");
+                        Slider("隐藏延迟", m.AutoHideDelaySeconds, 0, PluginConfiguration.MaximumDelaySeconds, v => m.AutoHideDelaySeconds = v, "%d 秒");
                     }
                     ImGui.EndTable();
                 }

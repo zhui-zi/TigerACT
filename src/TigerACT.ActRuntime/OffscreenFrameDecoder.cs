@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -25,10 +26,32 @@ public static class OffscreenFrameDecoder
         return table;
     }
 
+    // WebView2 premultiplies Page.screencastFrame pixels but returns straight alpha for Page.captureScreenshot.
     public static byte[] DecodePngToStraightRgba(byte[] pngBytes, out int width, out int height)
     {
         ArgumentNullException.ThrowIfNull(pngBytes);
-        using var stream = new MemoryStream(pngBytes, writable: false);
+        return DecodePng(pngBytes, pngBytes.Length, out width, out height, premultiplied: true, null);
+    }
+
+    internal static byte[] DecodeScreenshotToStraightRgba(byte[] pngBytes, out int width, out int height)
+        => DecodePng(pngBytes, pngBytes.Length, out width, out height, premultiplied: false, null);
+
+    internal static byte[] DecodeFrame(string data, bool premultiplied, byte[]? reusable, out int width, out int height)
+    {
+        var png = ArrayPool<byte>.Shared.Rent(checked((data.Length / 4 + 1) * 3));
+        try
+        {
+            if (!Convert.TryFromBase64String(data, png, out var length))
+                throw new FormatException("Invalid PNG frame.");
+            return DecodePng(png, length, out width, out height, premultiplied, reusable);
+        }
+        finally { ArrayPool<byte>.Shared.Return(png); }
+    }
+
+    private static byte[] DecodePng(byte[] pngBytes, int length, out int width, out int height,
+        bool premultiplied, byte[]? reusable)
+    {
+        using var stream = new MemoryStream(pngBytes, 0, length, writable: false);
         using var bitmap = new Bitmap(stream);
         width = bitmap.Width;
         height = bitmap.Height;
@@ -41,18 +64,25 @@ public static class OffscreenFrameDecoder
         var locked = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
-            var output = new byte[checked(width * height * 4)];
+            var size = checked(width * height * 4);
+            var output = reusable?.Length == size ? reusable : GC.AllocateUninitializedArray<byte>(size);
             var rowBytes = width * 4;
             var stride = locked.Stride;
             var scan0 = locked.Scan0;
-            var rowBuffer = new byte[rowBytes];
-
             for (var y = 0; y < height; y++)
             {
-                Marshal.Copy(scan0 + (y * stride), rowBuffer, 0, rowBytes);
-                UnpremultiplyBgraRowToRgba(
-                    rowBuffer,
-                    output.AsSpan(y * rowBytes, rowBytes));
+                var offset = y * rowBytes;
+                Marshal.Copy(scan0 + (y * stride), output, offset, rowBytes);
+                var row = output.AsSpan(offset, rowBytes);
+                if (premultiplied)
+                {
+                    UnpremultiplyBgraRowToRgba(row, row);
+                }
+                else
+                {
+                    for (var i = 0; i < row.Length; i += 4)
+                        (row[i], row[i + 2]) = (row[i + 2], row[i]);
+                }
             }
 
             return output;
@@ -64,7 +94,7 @@ public static class OffscreenFrameDecoder
     }
 
     /// <summary>
-    /// Converts premultiplied BGRA8 (GDI+ Format32bppArgb / Chromium screencast)
+    /// Converts premultiplied BGRA8 from a Chromium screencast
     /// into straight-alpha RGBA8 for ImGui's standard SRC_ALPHA / INV_SRC_ALPHA blend.
     /// </summary>
     public static void UnpremultiplyBgraRowToRgba(ReadOnlySpan<byte> srcBgra, Span<byte> dstRgba)

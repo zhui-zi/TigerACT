@@ -34,6 +34,7 @@ public static class ActEncounterMapper
             source.Id, source.StartTime, source.EndTime, source.ZoneName, source.EnemyName,
             combatants, deaths, actions)
         {
+            TerritoryId = source.TerritoryId == 0 ? null : source.TerritoryId,
             TimeAnchor = source.TimeAnchor,
             CombatDuration = source.CombatDuration,
             IsTransitioning = source.IsTransitioning,

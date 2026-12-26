@@ -94,10 +94,11 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly HashSet<uint> hostEntitySeenIdsBuffer = new(256);
     private IReadOnlyList<ActPlayerIdentity> playerIdentitySnapshot = [];
     private IReadOnlyList<ActPlayerIdentity> observedPlayerIdentitySnapshot = [];
-    // Environment.TickCount64 until which replay-blocked Host commands are refused.
-    private long replayHostGuardUntil;
+    private readonly object hostStateLock = new();
+    private HostZoneEvent? hostZone;
+    private bool? hostCombatFinished;
     private ActPlayerPose? localPlayerPoseSnapshot;
-    private HostPostNamazuHeading? pendingPostNamazuHeading;
+    private HostHeadingInvocation? pendingPostNamazuHeading;
     private DateTimeOffset nextForegroundCheckAt;
 
     private readonly string pluginAssemblyDirectory;
@@ -285,7 +286,6 @@ public sealed partial class Plugin : IDalamudPlugin
                 }) == true,
             (file, volume) => AudioOutput.PlaySoundFile(file, volume, "game-side-act"));
         actRuntime.RawLogLineReceived += OnRawLogLineForHost;
-        if (configuration.Fflogs.Enabled) actRuntime.PhaseActionObserved += OnPhaseAction;
         actRuntime.ReplayLogLineForHost += OnReplayLogLineForHost;
         actRuntime.ZoneChanged += OnZoneChangedForHost;
         actRuntime.NetworkReceived += OnNetworkReceivedForHost;
@@ -313,7 +313,8 @@ public sealed partial class Plugin : IDalamudPlugin
             meterService.ClearReplayEncounter,
             actRuntime.ResolveStatusName,
             actRuntime.RestoreLiveOverlayState,
-            actRuntime.IsLimitBreakAction);
+            actRuntime.IsLimitBreakAction,
+            OnHostReplayEnded);
         GameUiFusionPolicy.SyncDalamudUiHideFlags(pluginInterface.UiBuilder, configuration.OverlayFusion);
         lifecycle = new PluginLifecycle(parserEngine, encounterService, paths, configuration, logger,
             canStartParser: IsSessionActive);
@@ -328,6 +329,7 @@ public sealed partial class Plugin : IDalamudPlugin
             HelpMessage = "打开 TigerACT。可用参数 meter、history、logs、fflogs、cactbot、overlays、tts、plugins、clear。",
         });
         Volatile.Write(ref pluginInitialized, 1);
+        if (configuration.Fflogs.Enabled) StartFflogsEstimates();
         startup = Task.Run(InitializeAsync);
     }
 
@@ -497,6 +499,8 @@ public sealed partial class Plugin : IDalamudPlugin
         await lifecycle.DisposeAsync().ConfigureAwait(false);
         await parserEngine.DisposeAsync().ConfigureAwait(false);
         await encounterService.DisposeAsync().ConfigureAwait(false);
+        try { await progressionStore.FlushAsync().ConfigureAwait(false); }
+        catch (Exception ex) { logger.Error(ex, "Failed to flush progression history."); }
         if (estimates.IsValueCreated) await estimates.Value.DisposeAsync().ConfigureAwait(false);
         if (uploads.IsValueCreated) Uploads.Dispose();
         if (audioOutput.IsValueCreated) AudioOutput.Dispose();

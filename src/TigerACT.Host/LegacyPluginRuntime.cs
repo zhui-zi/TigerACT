@@ -209,10 +209,10 @@ internal sealed class LegacyPluginRuntime : IDisposable
             actMain!.BeforeLogLineRead += OnGenericLogLine;
         }
         RegisterOverlayPluginIdentity();
-        TryLoad(
+        HostPluginBridge.DuringTriggernometryStartup(() => TryLoad(
             "triggernometry",
             "Triggernometry.dll",
-            "TriggernometryProxy.ProxyPlugin");
+            "TriggernometryProxy.ProxyPlugin"));
         var triggernometryAdministrator =
             HostPluginBridge.CheckTriggernometryAdministratorCapability(warnIfNotAdmin: false);
         SetStage(
@@ -604,11 +604,11 @@ internal sealed class LegacyPluginRuntime : IDisposable
     private void LoadManifestPlugins()
     {
         var deferredSilverDasher = new List<(string AssemblyPath, string EntryType)>();
-        foreach (var manifestPath in Directory.EnumerateFiles(
-                     pluginRoot,
-                     "actcompat.plugin.json",
-                     SearchOption.AllDirectories))
+        // Match installer discovery, including packages installed before nested manifests were normalized.
+        foreach (var installDirectory in Directory.GetDirectories(pluginRoot))
         {
+            var manifestPath = Path.Combine(installDirectory, "actcompat.plugin.json");
+            if (!File.Exists(manifestPath)) continue;
             try
             {
                 var manifest = JsonSerializer.Deserialize<ExternalPluginManifest>(
@@ -637,11 +637,9 @@ internal sealed class LegacyPluginRuntime : IDisposable
                     continue;
                 }
 
-                var directory = Path.GetDirectoryName(manifestPath)!;
-                var assemblyPath = Path.GetFullPath(
-                    Path.Combine(directory, manifest.EntryAssembly));
+                var assemblyPath = Path.GetFullPath(Path.Combine(installDirectory, manifest.EntryAssembly));
                 if (!assemblyPath.StartsWith(
-                        Path.GetFullPath(directory) + Path.DirectorySeparatorChar,
+                        Path.GetFullPath(installDirectory) + Path.DirectorySeparatorChar,
                         StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidDataException(

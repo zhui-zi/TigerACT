@@ -128,6 +128,17 @@ internal static class RuntimeDownloadTests
         var transport = new NuGetTransport { Response = bytes };
         using var client = new HttpClient(transport);
         using var downloads = new ResourcePackManager(TestPaths.Package, root, logger, client);
+        var content = Path.Combine(root, "mirror-check");
+        Directory.CreateDirectory(Path.Combine(content, "net10.0"));
+        File.WriteAllBytes(Path.Combine(content, "net10.0", "sample.dll"), data);
+        var resource = new ResourcePackEntry("sample", "1.2.3", name, bytes.Length, Hash(bytes),
+            "lib", ResourcePackManager.ComputeDirectoryHash(content), [primary, cdn]);
+        var installed = await downloads.ResolvePinnedAsync(resource, default);
+        if (!transport.Requests.SequenceEqual([primary, cdn]) ||
+            !ResourcePackManager.FileMatches(Path.Combine(installed, "net10.0", "sample.dll"), Hash(data)))
+            throw new Exception("Resource pack did not switch to a verified mirror after the first timeout");
+        transport.Requests.Clear();
+
         var packages = Path.Combine(root, "packages");
         var parser = new ParserResources(downloads, packages);
         Directory.CreateDirectory(parser.DirectoryPath);

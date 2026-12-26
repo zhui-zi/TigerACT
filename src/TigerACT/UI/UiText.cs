@@ -1,6 +1,4 @@
 using System.Numerics;
-using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Colors;
 
 namespace TigerACT.UI;
 
@@ -14,7 +12,6 @@ public sealed class UiText
 
 internal static class Palette
 {
-    public static Vector4 Surface => ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
     public static Vector4 Muted => UiTheme.TextMuted;
     public static Vector4 Accent => UiTheme.Success;
     public static Vector4 Info => UiTheme.Accent;

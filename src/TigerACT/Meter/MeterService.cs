@@ -1,5 +1,6 @@
 using TigerACT.Core.Models;
 using TigerACT.Core.State;
+using TigerACT.Encounters;
 using TigerACT.ActRuntime;
 
 namespace TigerACT.Meter;
@@ -242,7 +243,7 @@ public sealed class MeterService
         {
             if (entry.Id == encounterId)
             {
-                return entry.SegmentRecords.Count > 0 ? entry.SegmentRecords[^1] : entry;
+                return EncounterHistoryRules.DisplayRecord(entry);
             }
 
             foreach (var pull in entry.SegmentRecords)
@@ -305,6 +306,9 @@ public sealed class MeterService
             return projectedEncounter = encounter with
             {
                 Combatants = players,
+                // Parser rows have their own totals. Scores stay on the original party snapshot.
+                FflogsRankingEncounter = encounter.FflogsRankingEncounter ??
+                    (projectedMode == MeterDisplayScope.ParserScope ? encounter : null),
             };
         }
     }
@@ -359,7 +363,7 @@ public sealed class MeterService
             cachedFinal = encounter.IsActive ? null : encounter;
             cachedMetric = metric;
             cachedEncounterId = encounter.Id;
-            nextRefresh = now.AddMilliseconds(Math.Clamp(Settings.RefreshIntervalMs, 50, 1000));
+            nextRefresh = now.AddMilliseconds(Math.Clamp(Settings.RefreshIntervalMs, MeterSettings.MinimumRefreshMs, MeterSettings.MaximumRefreshMs));
             cachedRows = BuildRows(encounter);
             return cachedRows;
         }

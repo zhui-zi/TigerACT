@@ -105,6 +105,10 @@ public sealed partial class Plugin
             }
         }
 
+        if (historyMode == 0 && encounterService?.StorageUnavailable == true)
+            ColorLine(UiTheme.Warning, "战斗记录暂时无法读写，已暂停清理。下次保存时将重试。");
+        if (historyMode == 1 && progressionStore?.StorageUnavailable == true)
+            ColorLine(UiTheme.Warning, "开荒记录暂时无法读写，原文件已保留。下次保存时将重试。");
         if (historyMode == 2) { DrawReplay(); return; }
         if (historyMode == 1) { DrawProgression(); return; }
 
@@ -149,8 +153,10 @@ public sealed partial class Plugin
         using var tableCard = BeginCard("history-list");
         if (!tableCard.Open) return;
 
-        var wide = ImGui.GetContentRegionAvail().X >= 32 * Em;
-        if (!ImGui.BeginTable("##encounters", wide ? 5 : 4,
+        var width = ImGui.GetContentRegionAvail().X;
+        var wide = width >= 32 * Em;
+        var showScore = configuration.Fflogs.Enabled && width >= 38 * Em;
+        if (!ImGui.BeginTable("##encounters", showScore ? 6 : wide ? 5 : 4,
                 ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.NoSavedSettings)) return;
         try
         {
@@ -160,6 +166,7 @@ public sealed partial class Plugin
             ImGui.TableSetupColumn("战斗", ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableSetupColumn("时长", ImGuiTableColumnFlags.WidthFixed, 4.2f * Em);
             if (wide) ImGui.TableSetupColumn("总伤害", ImGuiTableColumnFlags.WidthFixed, 6.6f * Em);
+            if (showScore) ImGui.TableSetupColumn("我的估算", ImGuiTableColumnFlags.WidthFixed, 4.8f * Em);
             ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, actionWidth);
             ImGui.TableHeadersRow();
             var first = true;
@@ -167,7 +174,7 @@ public sealed partial class Plugin
             {
                 var entry = item.Entry;
                 var zone = zoneNameLocalizer.Localize(entry.TerritoryId, entry.ZoneName);
-                if (entry.SegmentRecords.Count == 0) DrawPull(entry, zone, wide);
+                if (entry.SegmentRecords.Count == 0) DrawPull(entry, zone, wide, showScore);
                 else
                 {
                     ImGui.PushID(entry.Id.ToString());
@@ -179,7 +186,10 @@ public sealed partial class Plugin
                         ImGuiTreeNodeFlags.NoTreePushOnOpen | (first ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None));
                     Hint($"{zone} · {entry.SegmentRecords.Count} 场");
                     if (expand)
-                        foreach (var fight in entry.SegmentRecords.Reverse()) DrawPull(fight, zone, wide);
+                    {
+                        foreach (var summary in item.Summaries) DrawPull(summary, zone, wide, showScore, summary: true);
+                        foreach (var fight in entry.SegmentRecords.Reverse()) DrawPull(fight, zone, wide, showScore);
+                    }
                     ImGui.PopID();
                 }
                 first = false;
@@ -191,27 +201,15 @@ public sealed partial class Plugin
     private void DrawFilterPill(string label, HistoryFilter target)
     {
         var active = configuration.HistoryFilter == target;
-        if (active)
+        var clicked = active ? PrimaryButton(label) : ImGui.Button(label);
+        if (clicked && !active)
         {
-            ImGui.PushStyleColor(ImGuiCol.Button, UiTheme.AccentFill);
-            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, UiTheme.AccentHover);
-            ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.WithAlpha(UiTheme.Accent, 0.55f));
-        }
-        try
-        {
-            if (ImGui.Button(label) && !active)
-            {
-                configuration.HistoryFilter = target;
-                SaveConfiguration();
-            }
-        }
-        finally
-        {
-            if (active) ImGui.PopStyleColor(3);
+            configuration.HistoryFilter = target;
+            SaveConfiguration();
         }
     }
 
-    private void DrawPull(Encounter e, string zone, bool wide)
+    private void DrawPull(Encounter e, string zone, bool wide, bool showScore, bool summary = false)
     {
         ImGui.PushID(e.Id.ToString());
         ImGui.TableNextRow();
@@ -221,6 +219,7 @@ public sealed partial class Plugin
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
         var name = string.IsNullOrWhiteSpace(e.EnemyName) ? zone : e.EnemyName;
+        if (summary) name = $"合计 · {e.SegmentRecords.Count} 场";
         if (ImGui.Selectable($"{name}##pull", false, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFrameHeight())))
             ShowDetail(e);
         Hint($"{name} · {zone}\n总伤害 {e.TotalDamage:N0} · 点击查看战斗明细");
@@ -233,6 +232,13 @@ public sealed partial class Plugin
             ImGui.AlignTextToFramePadding();
             ImGui.TextUnformatted($"{e.TotalDamage:N0}");
         }
+        if (showScore && ImGui.TableNextColumn())
+        {
+            var score = summary ? default : MeterScore.Local(e);
+            ImGui.AlignTextToFramePadding();
+            ColorLine(score.Available ? score.Color : UiTheme.TextMuted, score.Text);
+            if (score.Available && ImGui.IsItemHovered()) Hint(score.Description);
+        }
         ImGui.TableNextColumn();
         if (ImGui.SmallButton("悬浮窗"))
         {
@@ -243,7 +249,8 @@ public sealed partial class Plugin
         }
         Hint("在悬浮窗中显示这场战斗并打开明细。");
         ImGui.SameLine(0, 4f * UiScale);
-        if (e.IsImported) ColorLine(Palette.Muted, "导入");
+        if (summary) ColorLine(Palette.Muted, "合计");
+        else if (e.IsImported) ColorLine(Palette.Muted, "导入");
         else if (ImGui.SmallButton("上传")) SelectForUpload(e);
         ImGui.PopID();
     }
@@ -413,6 +420,11 @@ public sealed partial class Plugin
         var selectedMember = list.FirstOrDefault(c => c.Id == detailMember)
             ?? list.FirstOrDefault(c => c.IsLocalPlayer) ?? list[0];
 
+        if (configuration.Fflogs.Enabled && MeterScore.For(encounter, selectedMember) is { Available: true } score)
+        {
+            DrawBadge($"FF Logs · DPS 估算 {score.Text}", score.Color);
+            if (ImGui.IsItemHovered()) Hint(score.Description);
+        }
         DrawDetailKpis(selectedMember);
 
         // Skill breakdown card
@@ -486,10 +498,11 @@ public sealed partial class Plugin
 
     private void DrawDetailKpis(Combatant member)
     {
-        var cols = ImGui.GetContentRegionAvail().X >= 36 * Em ? 4 : 2;
-        ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, new Vector2(4f * UiScale, 3f * UiScale));
+        var dpsLine = $"DPS {member.Dps:N0} · rDPS {member.Rdps:N0}";
+        var style = ImGui.GetStyle();
+        var minWidth = ImGui.CalcTextSize(dpsLine).X + 2 * (style.WindowPadding.X + style.CellPadding.X);
+        var cols = ImGui.GetContentRegionAvail().X >= 4 * MathF.Max(9 * Em, minWidth) ? 4 : 2;
         var open = ImGui.BeginTable("##detail-kpis", cols, ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.NoSavedSettings);
-        ImGui.PopStyleVar();
         if (!open) return;
         try
         {
@@ -510,7 +523,7 @@ public sealed partial class Plugin
 
             ImGui.TableNextColumn();
             DrawKpiBox("输出 · EncDPS", $"{member.EncDps:N0}", UiTheme.Accent,
-                $"DPS {member.Dps:N0} · rDPS {member.Rdps:N0}",
+                dpsLine,
                 $"总伤害 {member.TotalDamage:N0}");
 
             ImGui.TableNextColumn();
@@ -538,16 +551,13 @@ public sealed partial class Plugin
         string line1, string line2, Vector4? line2Color = null)
     {
         var availX = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        var padX = 9f * UiScale;
-        var padY = 8f * UiScale;
+        var padX = ImGui.GetStyle().WindowPadding.X;
+        var padY = ImGui.GetStyle().WindowPadding.Y;
         var lineH = ImGui.GetTextLineHeightWithSpacing();
         var boxH = padY * 2 + lineH * 3.85f;
         var pos = ImGui.GetCursorScreenPos();
         var draw = ImGui.GetWindowDrawList();
-        var rounding = 6f * UiScale;
-
-        draw.AddRectFilled(pos, pos + new Vector2(availX, boxH), UiTheme.Col(UiTheme.CardBg), rounding);
-        draw.AddRect(pos, pos + new Vector2(availX, boxH), UiTheme.Col(UiTheme.Border), rounding, ImDrawFlags.None, 1f);
+        UiTheme.DrawCardBackground(draw, pos, pos + new Vector2(availX, boxH));
 
         var x = pos.X + padX;
         var y = pos.Y + padY;
@@ -630,7 +640,7 @@ public sealed partial class Plugin
                 if (hostReplay)
                 {
                     ImGui.Dummy(new Vector2(0, 2f * UiScale));
-                    Callout("推送给触发器将激活已启用的规则，可能执行脚本或启动外部程序，请仅对可信规则使用。", UiTheme.Warning);
+                    Callout("仅对可信规则使用。触发器可能执行脚本或启动外部程序，回放结束后将重启扩展进程。", UiTheme.Warning);
                 }
 
                 var status = logReplayController.Status;
@@ -711,7 +721,11 @@ public sealed partial class Plugin
                 ImGui.SameLine(0, 4f * UiScale);
                 if (ImGui.SmallButton("存入记录"))
                 {
-                    encounterService.QueueFinishedEncounter(ActEncounterMapper.Map(entry) with { IsImported = true });
+                    encounterService.QueueFinishedEncounter(ActEncounterMapper.Map(entry) with
+                    {
+                        IsImported = true,
+                        IsImportedDuty = zoneNameLocalizer.IsDuty(entry.TerritoryId),
+                    });
                     ShowMessage("已加入战斗记录");
                 }
                 ImGui.SameLine(0, 4f * UiScale);

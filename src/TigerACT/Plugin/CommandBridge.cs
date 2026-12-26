@@ -94,9 +94,10 @@ public sealed partial class Plugin
 
     private void OnPostNamazuHeadingRequested(
         object? sender,
-        HostPostNamazuHeading heading)
+        HostHeadingInvocation heading)
     {
-        if (IsSessionActive())
+        if (IsSessionActive() && sender is ActHostSupervisor host && ReferenceEquals(host, hostSupervisor) &&
+            !host.GameActionToken(heading.Context).IsCancellationRequested)
         {
             Interlocked.Exchange(ref pendingPostNamazuHeading, heading);
         }
@@ -104,9 +105,11 @@ public sealed partial class Plugin
 
     private unsafe void ApplyPendingPostNamazuHeading(DateTimeOffset now)
     {
-        var heading = Interlocked.Exchange(ref pendingPostNamazuHeading, null);
-        if (heading is null ||
-            now - heading.Timestamp > TimeSpan.FromSeconds(1) ||
+        var pending = Interlocked.Exchange(ref pendingPostNamazuHeading, null);
+        if (pending == null || hostSupervisor is not { } host ||
+            host.GameActionToken(pending.Context).IsCancellationRequested) return;
+        var heading = pending.Heading;
+        if (now - heading.Timestamp > TimeSpan.FromSeconds(1) ||
             !float.IsFinite(heading.Heading) ||
             !configuration.IsActCapabilityAllowed(
                 "postnamazu",
@@ -143,11 +146,12 @@ public sealed partial class Plugin
     private void OnHostCommandRequested(object? sender, HostCommandInvocation invocation)
     {
         var queue = hostCommands;
-        if (sender is not ActHostSupervisor host || !ReferenceEquals(host, hostSupervisor)) return;
+        if (sender is not ActHostSupervisor host || !ReferenceEquals(host, hostSupervisor) ||
+            !host.Accepts(invocation.Context, DateTimeOffset.UtcNow)) return;
         if (!IsSessionActive())
         {
             host.ReplyCommand(
-                invocation.CorrelationId,
+                invocation,
                 false,
                 "inactive",
                 "TigerACT is not active.");
@@ -163,7 +167,7 @@ public sealed partial class Plugin
             $"ACT Host command broker queue is full; rejecting " +
             $"plugin={invocation.Request.PluginId} action={invocation.Request.Command}.");
         host.ReplyCommand(
-            invocation.CorrelationId,
+            invocation,
             false,
             "busy",
             "The bounded game-side command broker queue is full.");
@@ -230,33 +234,30 @@ public sealed partial class Plugin
         HostCommandInvocation invocation,
         CancellationToken cancellationToken)
     {
+        var host = hostSupervisor;
+        var now = DateTimeOffset.UtcNow;
+        if (host == null || !host.Accepts(invocation.Context, now)) return;
         try
         {
             if (!IsSessionActive())
             {
-                hostSupervisor?.ReplyCommand(
-                    invocation.CorrelationId,
-                    false,
-                    "inactive",
-                    "TigerACT is not active.");
+                host.ReplyCommand(invocation, false, "inactive", "TigerACT is not active.");
                 return;
             }
-            if (Environment.TickCount64 < Volatile.Read(ref replayHostGuardUntil) &&
-                IsReplayBlockedHostCommand(invocation.Request.Command))
+            var game = IsReplayBlockedHostCommand(invocation.Request.Command)
+                ? host.GameActionToken(invocation.Context) : CancellationToken.None;
+            if (game.IsCancellationRequested)
             {
-                logger.Warning(
-                    $"ACT Host command broker refused plugin={invocation.Request.PluginId} " +
-                    $"action={invocation.Request.Command} during offline log replay.");
-                hostSupervisor?.ReplyCommand(
-                    invocation.CorrelationId,
-                    false,
-                    "replay",
-                    "Blocked while an offline log replay feeds the ACT Host.");
+                host.ReplyCommand(invocation, false, "replay", "Blocked in an offline replay session.");
                 return;
             }
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken, invocation.Context.SessionToken, game);
+            var remaining = invocation.Context.Deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero) return;
+            timeout.CancelAfter(remaining);
+            timeout.Token.ThrowIfCancellationRequested();
             string? resultDetail = null;
             switch (invocation.Request.Command)
             {
@@ -466,17 +467,21 @@ public sealed partial class Plugin
                 $"ACT Host command broker allowed plugin={invocation.Request.PluginId} " +
                 $"action={invocation.Request.Command}.");
 
-            hostSupervisor?.ReplyCommand(
-                invocation.CorrelationId,
+            host.ReplyCommand(
+                invocation,
                 true,
                 "completed",
                 resultDetail);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested ||
+            !host.Accepts(invocation.Context, DateTimeOffset.UtcNow) || host.ReplaySession != null)
+        {
+        }
         catch (Exception ex)
         {
             logger.Error(ex, $"ACT Host command '{invocation.Request.Command}' was rejected.");
-            hostSupervisor?.ReplyCommand(
-                invocation.CorrelationId,
+            host.ReplyCommand(
+                invocation,
                 false,
                 "denied",
                 ex.Message);

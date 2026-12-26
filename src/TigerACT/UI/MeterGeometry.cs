@@ -1,6 +1,7 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using TigerACT.Meter;
+using TigerACT.UI;
 
 namespace TigerACT.Plugin;
 
@@ -69,14 +70,16 @@ public sealed partial class Plugin
                 if (!IsHidden(j)) edges[j] = remaining += widths[j];
         }
 
-        public void DrawValues(ImDrawListPtr canvas, float left, float y, MeterFrame frame, int row)
+        public void DrawValues(ImDrawListPtr canvas, float left, float y, MeterFrame frame, int row, in MeterColors colors)
         {
             for (var j = 0; j < frame.Headings.Length; j++)
             {
                 if (IsHidden(j)) continue;
                 var value = row < 0 ? frame.Headings[j].Heading : frame.Lines[row].Values[j];
                 var x = left + edges[j] - textWidths[(row + 1) * frame.Headings.Length + j];
-                var color = row < 0 ? (j == frame.Primary ? MeterAccent : MeterDim) : MeterWhite;
+                var color = row < 0 ? (j == frame.Primary ? colors.Accent : colors.Dim) : colors.Text;
+                if (j == frame.ScoreColumn && row >= 0 && frame.Lines[row].Score.Available)
+                    color = UiTheme.Col(frame.Lines[row].Score.Color);
                 canvas.AddText(new Vector2(x, y), color, value);
             }
         }

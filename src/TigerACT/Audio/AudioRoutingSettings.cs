@@ -24,6 +24,7 @@ public enum TtsQueuePolicy
 public sealed class AudioSettings
 {
     public const int DefaultMaxQueueLength = 16;
+    public const int QueueCapacity = 64;
 
     public TtsBackendMode TtsBackend { get; set; } = TtsBackendMode.NativeWindows;
 
@@ -158,7 +159,7 @@ public sealed class AudioSettings
         changed |= ClampProperty(EdgeTtsSpeed, 1, 200, v => EdgeTtsSpeed = v);
         changed |= ClampProperty(EdgeTtsPitch, 1, 200, v => EdgeTtsPitch = v);
         changed |= ClampProperty(EdgeTtsVolume, 0, 100, v => EdgeTtsVolume = v);
-        changed |= ClampProperty(MaxQueueLength, 1, 64, v => MaxQueueLength = v);
+        changed |= ClampProperty(MaxQueueLength, 1, QueueCapacity, v => MaxQueueLength = v);
 
         return changed;
     }

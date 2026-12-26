@@ -14,6 +14,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="TigerACT.UnitTests" />
     <InternalsVisibleTo Include="TigerACT.RuntimeSmokeTests" />
     <InternalsVisibleTo Include="TigerACT.Tests" />
     <ProjectReference Include="..\TigerACT.Protocol\TigerACT.Protocol.csproj" />

@@ -68,6 +68,10 @@ public sealed record ActPlayerIdentity(
 
     public int PartyGroup { get; init; }
 
+    // Network log headers may supply a player's name and world after the first action.
+    internal string? LogActorId { get; init; }
+    internal string CombatantId => LogActorId ?? DisplayName;
+
     public string DisplayName
         => string.IsNullOrWhiteSpace(World) ? Name : $"{Name}@{World}";
 }

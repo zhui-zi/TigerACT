@@ -316,6 +316,7 @@ internal sealed partial class HostScenarios
             ValidateTriggernometryLaunchProcessPatch();
             var implementation = loadContext.Assemblies.Single(assembly => assembly.GetName().Name == "TriggernometryPlugin");
             DrawingDiagnosticTests.ValidateRewrittenAssembly(implementation);
+            ValidateTriggernometryStartupReads(patchedTriggernometryAssemblyPath);
             ValidateTriggernometryEventTimePatch(patchedTriggernometryAssemblyPath);
             ValidateTriggernometryFallbackDnsPatch(patchedTriggernometryAssemblyPath);
             ValidateTriggernometryDrawingObserverIsOptional(assemblyPath);
@@ -362,6 +363,23 @@ internal sealed partial class HostScenarios
         {
             loadContext.Unload();
         }
+    }
+
+    void ValidateTriggernometryStartupReads(string assemblyPath)
+    {
+        using var module = ModuleDefinition.ReadModule(assemblyPath);
+        var plugin = module.GetType("Triggernometry.Core.RealPlugin");
+        bool Routes(string method, string target) => plugin.Methods
+            .Where(m => m.Name == method && m.HasBody)
+            .SelectMany(m => m.Body.Instructions)
+            .Any(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference call &&
+                      call.Name == target && call.DeclaringType.FullName == typeof(HostPluginBridge).FullName);
+        Assert(Routes("LoadLanguage", nameof(HostPluginBridge.OpenTriggernometryInput)) &&
+               Routes("ReadConfigFile", nameof(HostPluginBridge.OpenTriggernometryInput)) &&
+               Routes("HasConfigurationEndTag", nameof(HostPluginBridge.ReadTriggernometryInput)) &&
+               Routes("GenericExceptionHandler", nameof(HostPluginBridge.ShowTriggernometryReadError)) &&
+               !Routes("WriteConfigTempFile", nameof(HostPluginBridge.OpenTriggernometryInput)),
+            "Triggernometry startup read compatibility does not match the installed build.");
     }
 
     void ValidateTriggernometryEventTimePatch(string assemblyPath)

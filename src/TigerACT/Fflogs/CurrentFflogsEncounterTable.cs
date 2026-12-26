@@ -15,94 +15,42 @@ internal sealed record FflogsRankingScope(
 
 internal static class CurrentFflogsEncounterTable
 {
-    // FFLogs zone 73 is the currently supported AAC Heavyweight ranking tier.
-    // Keeping the active tier in one table makes a tier rollover an explicit,
-    // reviewable data change and prevents stale cached encounters from opening.
     internal const int ZoneId = 73;
     internal const string ZoneName = "AAC Heavyweight";
     internal const string RankingMetric = "dps";
-    private static readonly FflogsRankingScope ChineseRankingScope = new(
-        "CN",
-        "CN",
-        "CN",
-        9);
-    // FFLogs treats both filters as optional. Leaving them unset follows its current
-    // worldwide partition without guessing a patch number that can change independently.
-    private static readonly FflogsRankingScope GlobalRankingScope = new(
-        "Global",
-        "GLOBAL-LATEST",
-        null,
-        null);
+    internal static readonly string MetricLabel = RankingMetric.ToUpperInvariant();
 
-    private static readonly IReadOnlyDictionary<uint, DutyEntry> Duties =
-        new Dictionary<uint, DutyEntry>
-        {
-            [1320] = new(101, "Vamp Fatale", 100),
-            [1321] = new(101, "Vamp Fatale", 101),
-            [1322] = new(102, "Red Hot and Deep Blue", 100),
-            [1323] = new(102, "Red Hot and Deep Blue", 101),
-            [1324] = new(103, "The Tyrant", 100),
-            [1325] = new(103, "The Tyrant", 101),
-            [1326] = new(104, "Lindwurm", 100),
-            [1327] = new(104, "Lindwurm", 101, 105, "Lindwurm II"),
-        };
+    private static readonly FflogsRankingScope China = new("CN", "CN", "CN", 9);
+    private static readonly FflogsRankingScope Worldwide = new("Global", "GLOBAL-LATEST", null, null);
 
-    private static readonly HashSet<int> EncounterIds =
-        Duties.Values
-            .SelectMany(static duty => duty.PhaseTwoEncounterId is int phaseTwoId
-                ? new[] { duty.PhaseOneEncounterId, phaseTwoId }
-                : new[] { duty.PhaseOneEncounterId })
-            .ToHashSet();
-
-    private static readonly HashSet<(int EncounterId, int Difficulty)> Rankings =
-        Duties.Values
-            .SelectMany(static duty => duty.PhaseTwoEncounterId is int phaseTwoId
-                ? new[]
-                {
-                    (duty.PhaseOneEncounterId, duty.Difficulty),
-                    (phaseTwoId, duty.Difficulty),
-                }
-                : new[] { (duty.PhaseOneEncounterId, duty.Difficulty) })
-            .ToHashSet();
-
-    private static readonly HashSet<uint> LindwurmPhaseTwoActions =
+    private static readonly CurrentFflogsEncounter[] Tier =
     [
-        0xBBD8,
-        0xBBD9,
-        0xBBDA,
-        0xBBDB,
-        0xBBDC,
-        0xBBDD,
-        0xBBDE,
-        0xBBDF,
-        0xBBE1,
-        0xBCF3,
+        new(1320, 1, 101, "Vamp Fatale", 100),
+        new(1321, 1, 101, "Vamp Fatale", 101),
+        new(1322, 1, 102, "Red Hot and Deep Blue", 100),
+        new(1323, 1, 102, "Red Hot and Deep Blue", 101),
+        new(1324, 1, 103, "The Tyrant", 100),
+        new(1325, 1, 103, "The Tyrant", 101),
+        new(1326, 1, 104, "Lindwurm", 100),
+        new(1327, 1, 104, "Lindwurm", 101),
+        new(1327, 2, 105, "Lindwurm II", 101),
     ];
 
     internal static bool IsSupportedEncounter(int encounterId)
-        => EncounterIds.Contains(encounterId);
+        => Array.Exists(Tier, row => row.EncounterId == encounterId);
 
     internal static bool IsSupportedRanking(int encounterId, int difficulty)
-        => Rankings.Contains((encounterId, difficulty));
+        => Array.Exists(Tier, row => (row.EncounterId, row.Difficulty) == (encounterId, difficulty));
 
     internal static FflogsRankingScope GetRankingScope(bool chineseRegion)
-        => chineseRegion ? ChineseRankingScope : GlobalRankingScope;
+        => chineseRegion ? China : Worldwide;
 
-    internal static bool TryGetRankingScope(
-        string region,
-        int? partition,
-        out FflogsRankingScope scope)
+    internal static bool TryGetRankingScope(string region, int? partition, out FflogsRankingScope scope)
     {
-        if (string.Equals(region, ChineseRankingScope.CacheRegion, StringComparison.OrdinalIgnoreCase) &&
-            partition == ChineseRankingScope.Partition)
+        var candidate = partition is null ? Worldwide : China;
+        if (candidate.Partition == partition && StringComparer.OrdinalIgnoreCase.Equals(region, candidate.CacheRegion))
         {
-            scope = ChineseRankingScope;
-            return true;
-        }
-        if (string.Equals(region, GlobalRankingScope.CacheRegion, StringComparison.OrdinalIgnoreCase) &&
-            partition == GlobalRankingScope.Partition)
-        {
-            scope = GlobalRankingScope;
+            scope = candidate;
             return true;
         }
 
@@ -112,32 +60,20 @@ internal static class CurrentFflogsEncounterTable
 
     internal static bool TryResolve(uint territoryId, int phase, out CurrentFflogsEncounter encounter)
     {
-        if (!Duties.TryGetValue(territoryId, out var duty))
+        encounter = null!;
+        foreach (var row in Tier)
         {
-            encounter = null!;
-            return false;
+            if (row.TerritoryId == territoryId && row.Phase <= Math.Max(1, phase) &&
+                (encounter is null || row.Phase > encounter.Phase))
+                encounter = row;
         }
-
-        var usePhaseTwo = phase >= 2 && duty.PhaseTwoEncounterId is not null;
-        encounter = new CurrentFflogsEncounter(
-            territoryId,
-            usePhaseTwo ? 2 : 1,
-            usePhaseTwo ? duty.PhaseTwoEncounterId!.Value : duty.PhaseOneEncounterId,
-            usePhaseTwo ? duty.PhaseTwoEncounterName! : duty.PhaseOneEncounterName,
-            duty.Difficulty);
-        return true;
+        return encounter is not null;
     }
 
     internal static int ObservePhase(uint territoryId, int currentPhase, uint actionId)
-    {
-        return territoryId == 1327 && currentPhase < 2 && LindwurmPhaseTwoActions.Contains(actionId)
-            ? 2 : currentPhase;
-    }
-
-    private sealed record DutyEntry(
-        int PhaseOneEncounterId,
-        string PhaseOneEncounterName,
-        int Difficulty,
-        int? PhaseTwoEncounterId = null,
-        string? PhaseTwoEncounterName = null);
+        => (territoryId, currentPhase, actionId) switch
+        {
+            (1327, < 2, >= 0xBBD8 and <= 0xBBDF or 0xBBE1 or 0xBCF3) => 2,
+            _ => currentPhase,
+        };
 }

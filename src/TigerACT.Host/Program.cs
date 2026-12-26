@@ -555,7 +555,8 @@ internal static class Program
         try
         {
             runtime.Start();
-            var degraded = runtime.GetStages().Any(stage =>
+            var stages = runtime.GetStages();
+            var degraded = stages.Any(stage =>
                 string.Equals(stage.State, "failed", StringComparison.OrdinalIgnoreCase));
             await EnqueueControlAsync(
                 outbound,
@@ -567,7 +568,8 @@ internal static class Program
                     new HostHealth(
                         degraded ? "plugins.degraded" : "plugins.ready",
                         $"Loaded out-of-process: {string.Join(", ", runtime.LoadedPluginIds)}",
-                        DateTimeOffset.UtcNow)),
+                        DateTimeOffset.UtcNow,
+                        stages)),
                 cancellationToken).ConfigureAwait(false);
             try
             {

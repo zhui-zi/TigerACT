@@ -6,7 +6,9 @@ namespace TigerACT.ActRuntime;
 // anchor advances the live view without comparing it to the Windows wall clock.
 public readonly record struct EncounterTimeAnchor(DateTimeOffset Time, long Timestamp)
 {
-    public DateTimeOffset Now => Time + Stopwatch.GetElapsedTime(Timestamp);
+    private bool IsFrozen { get; init; }
+    internal static EncounterTimeAnchor Frozen(DateTimeOffset time) => new(time, 0) { IsFrozen = true };
+    public DateTimeOffset Now => IsFrozen ? Time : Time + Stopwatch.GetElapsedTime(Timestamp);
 }
 
 internal sealed class EncounterEventClock(TimeProvider? timeProvider = null)

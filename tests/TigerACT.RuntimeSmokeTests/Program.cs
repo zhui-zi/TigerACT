@@ -1,7 +1,6 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
 using TigerACT.ActRuntime;
-using TigerACT.Protocol;
 using Mono.Cecil;
 
 var overlayTemplates = SelfHostedActRuntime.ProbeOverlayTemplates();
@@ -16,41 +15,10 @@ if (!overlayTemplates.Any(template => template.Name == "Kagerou" && !template.Is
 AssertActorCastExtraRotationCompatibility();
 AssertOverlayRepositoryLifecycleCompatibility();
 AssertUltimateExtraLogCompatibility();
-AssertLegacyJavaScriptSerializerCompatibility();
-AssertPostNamazuSemanticPayloads();
 AssertPostNamazuSemanticCallSafety();
 
 Console.WriteLine(
-    "Overlay templates, OverlayPlugin compatibility, LegacyJavaScriptSerializer, and PostNamazu semantic bridge probes passed.");
-
-static void AssertLegacyJavaScriptSerializerCompatibility()
-{
-    var serializer = new LegacyJavaScriptSerializer();
-    var untyped = serializer.Deserialize<object>(
-        "{\"actor\":{\"id\":3758096384,\"position\":[1.25,true,null]}}")
-        as Dictionary<string, object?>
-        ?? throw new InvalidOperationException("Untyped JSON root was not converted to a dictionary.");
-    var actor = untyped["actor"] as Dictionary<string, object?>
-                ?? throw new InvalidOperationException("Nested JSON object conversion failed.");
-    if (Convert.ToInt64(actor["id"]) != 3_758_096_384L)
-    {
-        throw new InvalidOperationException("Large untyped JSON integer conversion failed.");
-    }
-
-    var typed = serializer.Deserialize<SerializerProbe>("{\"name\":\"compat\",\"count\":17}")
-                ?? throw new InvalidOperationException("Typed JSON conversion returned null.");
-    if (typed.Name != "compat" || typed.Count != 17)
-    {
-        throw new InvalidOperationException("Typed JSON conversion lost properties.");
-    }
-
-    var roundTrip = serializer.Serialize(typed);
-    if (!roundTrip.Contains("compat", StringComparison.Ordinal) ||
-        !roundTrip.Contains("17", StringComparison.Ordinal))
-    {
-        throw new InvalidOperationException("Legacy JSON serialization lost values.");
-    }
-}
+    "Overlay templates, OverlayPlugin compatibility, and PostNamazu semantic bridge probes passed.");
 
 static void AssertActorCastExtraRotationCompatibility()
 {
@@ -183,91 +151,6 @@ static void AssertUltimateExtraLogCompatibility()
     }
 }
 
-static void AssertPostNamazuSemanticPayloads()
-{
-    var mark = PostNamazuSemanticActions.ParseMark(
-        "{\"ActorID\":0xE0000000,\"MarkType\":\"attack8\",\"LocalOnly\":true}");
-    if (mark.ActorId != PostNamazuSemanticActions.ClearActorId ||
-        mark.ActorName is not null ||
-        mark.MarkerIndex != 16 ||
-        !mark.LocalOnly)
-    {
-        throw new InvalidOperationException(
-            "PostNamazu hexadecimal ActorID or marker mapping compatibility failed.");
-    }
-
-    var waymarks = PostNamazuSemanticActions.ParseWaymarks(
-        "{\"LocalOnly\":true,\"A\":{\"X\":1.25,\"Y\":2.5,\"Z\":-3.75,\"Active\":true},\"B\":{}}");
-    if (waymarks.Operation != PostNamazuWaymarkOperation.Apply ||
-        !waymarks.LocalOnly || waymarks.Updates.Count != 2 ||
-        !waymarks.Updates[0].Active || waymarks.Updates[1].Active ||
-        waymarks.Updates[0].Position.X != 1.25f ||
-        waymarks.Updates[0].Position.Y != 2.5f ||
-        waymarks.Updates[0].Position.Z != -3.75f)
-    {
-        throw new InvalidOperationException("PostNamazu waymark JSON compatibility failed.");
-    }
-
-    if (NativePostNamazuBridge.RequiresNativeGameMemory(waymarks) ||
-        NativePostNamazuBridge.RequiresNativeGameMemory(
-            PostNamazuSemanticActions.ParseWaymarks("clear")) ||
-        NativePostNamazuBridge.RequiresNativeGameMemory(
-            PostNamazuSemanticActions.ParseWaymarks("reset")) ||
-        !NativePostNamazuBridge.RequiresNativeGameMemory(
-            PostNamazuSemanticActions.ParseWaymarks(
-                "{\"LocalOnly\":false,\"A\":{\"X\":1,\"Y\":2,\"Z\":3,\"Active\":true}}")) ||
-        !NativePostNamazuBridge.RequiresNativeGameMemory(
-            PostNamazuSemanticActions.ParseWaymarks("save")) ||
-        !NativePostNamazuBridge.RequiresNativeGameMemory(
-            PostNamazuSemanticActions.ParseWaymarks("load")) ||
-        !NativePostNamazuBridge.RequiresNativeGameMemory(
-            PostNamazuSemanticActions.ParseWaymarks("public")))
-    {
-        throw new InvalidOperationException(
-            "PostNamazu local/native waymark permission compatibility failed.");
-    }
-
-    if (NativePostNamazuBridge.IsPublicWaymarkOperation(waymarks) ||
-        !NativePostNamazuBridge.IsPublicWaymarkOperation(
-            PostNamazuSemanticActions.ParseWaymarks("public")) ||
-        !NativePostNamazuBridge.IsPublicWaymarkOperation(
-            PostNamazuSemanticActions.ParseWaymarks(
-                "{\"LocalOnly\":false,\"A\":{\"X\":1,\"Y\":2,\"Z\":3,\"Active\":true}}")))
-    {
-        throw new InvalidOperationException(
-            "PostNamazu public waymark combat-guard classification is incorrect.");
-    }
-
-    if (PostNamazuSemanticActions.ParseWaymarks("clear").Operation !=
-        PostNamazuWaymarkOperation.ClearLocal ||
-        PostNamazuSemanticActions.ParseWaymarks("public").Operation !=
-        PostNamazuWaymarkOperation.Publicize ||
-        PostNamazuSemanticActions.ParseWaymarks("save").Operation !=
-        PostNamazuWaymarkOperation.Save ||
-        PostNamazuSemanticActions.ParseWaymarks("restore").Operation !=
-        PostNamazuWaymarkOperation.Load)
-    {
-        throw new InvalidOperationException("PostNamazu waymark command compatibility failed.");
-    }
-
-    var byName = PostNamazuSemanticActions.ParseMark(
-        "{\"Name\":\"Actor Name\",\"MarkType\":\"circle\"}");
-    if (byName.ActorId is not null || byName.ActorName != "Actor Name" ||
-        byName.MarkerIndex != 11 || byName.LocalOnly)
-    {
-        throw new InvalidOperationException("PostNamazu name-based marking compatibility failed.");
-    }
-
-    var preset = PostNamazuSemanticActions.ParsePreset(
-        "{\"Name\":\"Slot 30\",\"MapID\":777,\"A\":{\"X\":1.25,\"Y\":2.5,\"Z\":-3.75,\"Active\":true}}");
-    if (preset.Slot != 30 || preset.MapId != 777 || preset.Markers.Count != 8 ||
-        !preset.Markers[0].Active || preset.Markers[0].Position.Z != -3.75f ||
-        preset.Markers[1].Active || PostNamazuSemanticActions.ParseKeyCode("65") != 65)
-    {
-        throw new InvalidOperationException("PostNamazu preset/sendkey compatibility failed.");
-    }
-}
-
 static void AssertPostNamazuSemanticCallSafety()
 {
     using var assembly = AssemblyDefinition.ReadAssembly(
@@ -327,11 +210,4 @@ static void AssertPostNamazuSemanticCallSafety()
         throw new InvalidOperationException(
             "Public waymarks are not routed through GameMain.ExecuteCommand.");
     }
-}
-
-internal sealed class SerializerProbe
-{
-    public string Name { get; set; } = string.Empty;
-
-    public int Count { get; set; }
 }

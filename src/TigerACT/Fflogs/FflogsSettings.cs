@@ -23,7 +23,11 @@ public sealed class FflogsSettings
 
     // FF Logs' own numbering: 0 public, 1 private, 2 unlisted. Private is the default so a
     // first upload never publishes a report by surprise.
-    public int UploadVisibility { get; set; } = 1;
+    public int UploadVisibility
+    {
+        get;
+        set => field = TigerACT.Protocol.FflogsUploadOptions.NormalizeVisibility(value);
+    } = 1;
 
     // FF Logs' server region of the report: 1 NA, 2 EU, 3 JP, 6 OC on the global site.
     public int UploadRegion { get; set; } = 1;
@@ -43,7 +47,7 @@ public sealed class FflogsSettings
     // sent to it after the player switches game regions.
     public TigerACT.Protocol.FflogsUploadOptions CreateUploadOptions(bool chineseSite)
         => new(
-            Math.Clamp(UploadVisibility, 0, 2),
+            UploadVisibility,
             chineseSite ? 1 : UploadRegion,
             UploadGuildId ?? string.Empty,
             UploadDescription ?? string.Empty,

@@ -230,6 +230,7 @@ internal static class RaidbossTests
                       if (match) {
                         const ws = new WebSocket(decodeURIComponent(match[1]));
                         ws.onopen = () => { document.getElementById('status').textContent = 'Connected'; };
+                        ws.onmessage = e => { document.body.style.background = e.data; };
                       }
                     </script></body></html>
                     """);
@@ -254,11 +255,47 @@ internal static class RaidbossTests
                 {
                     throw new Exception($"Custom HTML overlay failed: state={customSettings.ConnectionState} ({customSettings.ConnectionStateDetail}), status={customHost.Status} ({customHost.StatusDetail})");
                 }
+                var browser = (OffscreenHtmlOverlayHost)customHost;
+                browser.SetCapturePolicy(true, 15);
+                foreach (var color in new[] { "red", "blue" })
+                {
+                    await customSocket.SendAsync(System.Text.Encoding.UTF8.GetBytes(color), WebSocketMessageType.Text, true, token);
+                    var until = Environment.TickCount64 + 5000;
+                    while (true)
+                    {
+                        using var lease = browser.Frames.Acquire(0);
+                        if (lease != null && lease.Frame.RgbaPixels[color == "red" ? 0 : 2] == 255 &&
+                            lease.Frame.RgbaPixels[1] == 0) break;
+                        if (Environment.TickCount64 >= until) throw new Exception("Missing WebView2 repaint: " + color);
+                        await Task.Delay(30, token);
+                    }
+                }
                 customSocket.Abort();
+                if (browser.Frames.TargetFps != 15 || !browser.TryGetLatestFrame(out var beforeExit))
+                    throw new Exception("Could not apply the live capture policy");
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                typeof(OffscreenHtmlOverlayHost).GetMethod("PostToSta", flags)!.Invoke(browser, [(Action)(() =>
+                {
+                    try
+                    {
+                        typeof(OffscreenHtmlOverlayHost).GetMethod("BrowserExited", flags)!.Invoke(browser, null);
+                        exited.SetResult();
+                    }
+                    catch (Exception ex) { exited.TrySetException(ex); }
+                })]);
+                await exited.Task.WaitAsync(token);
+                if (browser.Status != OffscreenOverlayStatus.Error || browser.TryGetLatestFrame(out _) || !browser.Reload())
+                    throw new Exception("Stale browser survived exit or reload was not accepted");
+                using var reopened = (await (await listener.GetContextAsync().WaitAsync(token)).AcceptWebSocketAsync(null)).WebSocket;
+                while (!browser.TryGetLatestFrame(out var restored) || restored.FrameId <= beforeExit.FrameId)
+                    await Task.Delay(50, token);
+                if (browser.Status != OffscreenOverlayStatus.Ready) throw new Exception("Reload did not restore WebView2");
+                reopened.Abort();
                 await runtime.DeleteHtmlOverlayAsync(customKey).WaitAsync(token);
                 if (customHost.IsShown || !customHost.ShutdownCompletion.IsCompletedSuccessfully)
                     throw new Exception("Custom HTML overlay survived deletion");
-                Console.WriteLine("PASS  Custom local HTML overlay WebView2 render, OVERLAY_WS auto-detection and async deletion");
+                Console.WriteLine("PASS  Custom WebView2 repaints, OVERLAY_WS auto-detection, crash recovery and async deletion");
             }
             finally
             {

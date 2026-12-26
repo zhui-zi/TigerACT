@@ -50,15 +50,12 @@ namespace TigerACT.Host.FflogsUpload
         private readonly string _cacheDirectory;
         private readonly CookieContainer _cookies;
         private readonly ParserEngine _parser;
-        private ParserEngine _liveParser;
 
         public HttpClient HttpClient { get; }
         public bool IsLoggedIn { get; private set; }
-        public string CurrentReportCode { get; private set; }
         public string Username { get; private set; }
         public List<GuildInfo> Guilds { get; } = new List<GuildInfo>();
 
-        // What the site answered to a refused sign-in. Shown to the player, never logged.
         public string LastLoginError { get; private set; }
 
         // Fights in the last whole-log upload; the interface shows it next to the report.
@@ -107,6 +104,7 @@ namespace TigerACT.Host.FflogsUpload
 
         public async Task<bool> LoginAsync(string email, string password, CancellationToken cancellationToken = default)
         {
+            IsLoggedIn = false;
             LastLoginError = null;
             try
             {
@@ -118,20 +116,21 @@ namespace TigerACT.Host.FflogsUpload
                     ["version"] = CLIENT_VERSION,
                     ["clientTime"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
                 };
-                var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
-                var response = await HttpClient.PostAsync("/desktop-client/log-in", content, cancellationToken).ConfigureAwait(false);
-                var responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                using var response = await HttpClient.PostAsync("/desktop-client/log-in", content, cancellationToken).ConfigureAwait(false);
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
                     // The body can repeat the address that was typed, so only the status is logged.
                     UploadLog.Error($"[Login] Failed: HTTP {(int)response.StatusCode}");
-                    LastLoginError = $"HTTP {(int)response.StatusCode}: {Trunc(responseBody, 300)}";
+                    LastLoginError = response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.UnprocessableEntity
+                        ? "Invalid credentials." : $"Sign-in failed (HTTP {(int)response.StatusCode}).";
                     return false;
                 }
 
                 try
                 {
+                    var responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                     using (var doc = JsonDocument.Parse(responseBody))
                     {
                         var user = doc.RootElement.GetProperty("user");
@@ -148,17 +147,24 @@ namespace TigerACT.Host.FflogsUpload
                                 });
                             }
                         }
-                        UploadLog.Info($"[Login] Logged in, {Guilds.Count} guild(s)");
+                        if (string.IsNullOrWhiteSpace(Username)) throw new JsonException();
                     }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
                 {
-                    UploadLog.Warn($"[Login] Could not parse user data: {ex.Message}");
+                    LastLoginError = "Invalid sign-in response.";
+                    return false;
                 }
 
-                var tokenResponse = await HttpClient.PostAsync("/desktop-client/token", null, cancellationToken).ConfigureAwait(false);
-                if (tokenResponse.StatusCode != HttpStatusCode.OK)
-                    UploadLog.Warn("[Login] Token refresh failed");
+                using var tokenResponse = await HttpClient.PostAsync("/desktop-client/token", null, cancellationToken).ConfigureAwait(false);
+                // FF Logs CN labels valid token responses as text/html. Check the body for markup.
+                if (tokenResponse.StatusCode != HttpStatusCode.OK ||
+                    await IsHtmlAsync(tokenResponse, cancellationToken).ConfigureAwait(false) ||
+                    string.IsNullOrWhiteSpace(_cookies.GetCookies(HttpClient.BaseAddress)["XSRF-TOKEN"]?.Value))
+                {
+                    LastLoginError = $"Session validation failed (HTTP {(int)tokenResponse.StatusCode}).";
+                    return false;
+                }
 
                 IsLoggedIn = true;
                 return true;
@@ -170,7 +176,7 @@ namespace TigerACT.Host.FflogsUpload
             catch (Exception ex)
             {
                 UploadLog.Error("[Login] Login failed", ex);
-                LastLoginError = ex.GetBaseException().Message;
+                LastLoginError = $"Sign-in failed ({ex.GetType().Name}).";
                 return false;
             }
         }
@@ -197,25 +203,30 @@ namespace TigerACT.Host.FflogsUpload
                 ["description"] = description,
                 ["logMode"] = logMode,
             };
-            var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
-            var response = await HttpClient.PostAsync("/desktop-client/create-report", content, cancellationToken).ConfigureAwait(false);
+            using var response = await HttpClient.PostAsync("/desktop-client/create-report", content, cancellationToken).ConfigureAwait(false);
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.OK)
-                throw new Exception($"Create report failed: {(int)response.StatusCode} - {Trunc(responseBody, 300)}");
+                throw new HttpRequestException($"Create report failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
 
+            string code;
             try
             {
-                using (var doc = JsonDocument.Parse(responseBody))
-                    CurrentReportCode = doc.RootElement.GetProperty("code").GetString();
+                using var doc = JsonDocument.Parse(responseBody);
+                code = doc.RootElement.ValueKind == JsonValueKind.String
+                    ? doc.RootElement.GetString() : doc.RootElement.GetProperty("code").GetString();
             }
-            catch
+            catch (JsonException)
             {
-                CurrentReportCode = responseBody.Trim().Trim('"');
+                code = responseBody.Trim();
             }
 
-            UploadLog.Info($"[CreateReport] {CurrentReportCode}");
-            return CurrentReportCode ?? throw new Exception("No report code in response");
+            if (string.IsNullOrWhiteSpace(code) || code.Length > 128 ||
+                !code.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+                throw new InvalidDataException("Invalid report code.");
+            UploadLog.Info("[CreateReport] Report created");
+            return code;
         }
 
         // Parse a log into its fight list without creating a report (for the fight picker).
@@ -241,7 +252,7 @@ namespace TigerACT.Host.FflogsUpload
                     int segmentId = i + 1;
                     var u = uploads[i];
                     await WithRetryAsync(() => UploadMasterTableAsync(reportCode, u.MasterTable, segmentId, cancellationToken), cancellationToken).ConfigureAwait(false);
-                    await WithRetryAsync(() => UploadSegmentAsync(reportCode, u.Fight, segmentId, u.FightStartTime, u.FightEndTime, false, cancellationToken), cancellationToken).ConfigureAwait(false);
+                    await WithRetryAsync(() => UploadSegmentAsync(reportCode, u.Fight, segmentId, u.ReportStartTime, u.FightEndTime, false, cancellationToken), cancellationToken).ConfigureAwait(false);
                 }
             }
             finally
@@ -250,7 +261,7 @@ namespace TigerACT.Host.FflogsUpload
                 // player's account, so it is closed on failure and cancellation as well.
                 await TerminateReportAsync(reportCode).ConfigureAwait(false);
             }
-            UploadLog.Info($"Upload complete: {reportCode}");
+            UploadLog.Info("Upload complete.");
             return reportCode;
         }
 
@@ -300,7 +311,7 @@ namespace TigerACT.Host.FflogsUpload
                 throw new FflogsUploadFailure(TigerACT.Protocol.FflogsUploadProtocol.NoFights, "The log contains no fight to upload.");
             LastUploadFightCount = result.FightCount;
 
-            UploadLog.Info($"Upload complete: {result.ReportCode}");
+            UploadLog.Info("Upload complete.");
             return result.ReportCode;
         }
 
@@ -308,13 +319,13 @@ namespace TigerACT.Host.FflogsUpload
         {
             if (IsLiveLogging) { UploadLog.Warn("Live logging already in progress"); return; }
             var liveLogCts = new CancellationTokenSource();
+            _liveLogCts?.Dispose();
             _liveLogCts = liveLogCts;
             _isLiveLogging = true;
             Volatile.Write(ref _liveFightCount, 0);
             _liveReportCode = null;
             _liveError = null;
             var liveParser = new ParserEngine(HttpClient, _baseUrl, _cacheDirectory);
-            _liveParser = liveParser;
 
             _liveLogTask = Task.Run(async () =>
             {
@@ -324,19 +335,25 @@ namespace TigerACT.Host.FflogsUpload
                     await liveParser.StartLiveLogAsync(logDirectory, regionCode, uploadPreviousFights,
                         async (masterData, fight, segmentId, startTime, endTime) =>
                         {
+                            var token = liveLogCts.Token;
                             if (reportCode == null)
                             {
-                                reportCode = await CreateReportAsync("live.log", description, visibility,
-                                    serverOrRegion, guildId, liveParser.ParserVersion, 1, liveLogCts.Token).ConfigureAwait(false);
+                                await LiveStepAsync(async () =>
+                                {
+                                    reportCode = await CreateReportAsync("live.log", description, visibility,
+                                        serverOrRegion, guildId, liveParser.ParserVersion, 1, token).ConfigureAwait(false);
+                                }, segmentId, token).ConfigureAwait(false);
                                 _liveReportCode = reportCode;
                                 liveParser.SetReportCode(reportCode);
                             }
-                            await WithRetryAsync(() => UploadMasterTableAsync(reportCode, masterData, segmentId, liveLogCts.Token), liveLogCts.Token).ConfigureAwait(false);
-                            await WithRetryAsync(() => UploadSegmentAsync(reportCode, fight, segmentId, startTime, endTime, true, liveLogCts.Token), liveLogCts.Token).ConfigureAwait(false);
+                            await LiveStepAsync(() => UploadMasterTableAsync(reportCode, masterData, segmentId, token),
+                                segmentId, token).ConfigureAwait(false);
+                            await LiveStepAsync(() => UploadSegmentAsync(reportCode, fight, segmentId, startTime, endTime, true, token),
+                                segmentId, token).ConfigureAwait(false);
                             Interlocked.Increment(ref _liveFightCount);
                         }, liveLogCts.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { UploadLog.Info("[LiveLog] Cancelled"); }
+                catch (OperationCanceledException) when (liveLogCts.IsCancellationRequested) { _liveError = null; }
                 catch (Exception ex)
                 {
                     UploadLog.Error("[LiveLog] Error", ex);
@@ -347,13 +364,12 @@ namespace TigerACT.Host.FflogsUpload
                 finally
                 {
                     liveParser.Dispose();
-                    if (ReferenceEquals(_liveParser, liveParser))
-                        _liveParser = null;
                     if (reportCode != null)
                     {
                         await TerminateReportAsync(reportCode).ConfigureAwait(false);
-                        UploadLog.Info($"[LiveLog] Ended. Report: {reportCode}");
+                        UploadLog.Info("[LiveLog] Ended.");
                     }
+                    if (liveLogCts.IsCancellationRequested) _liveError = null;
                     _isLiveLogging = false;
                 }
             });
@@ -365,17 +381,44 @@ namespace TigerACT.Host.FflogsUpload
             _liveLogCts?.Cancel();
         }
 
-        public async Task WaitForLiveLogAsync(int timeoutMs = 5000)
+        public async Task WaitForLiveLogAsync()
         {
             if (_liveLogTask == null) return;
             _liveLogCts?.Cancel();
-            try
+            try { await _liveLogTask.WaitAsync(TerminateTimeout + TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+            catch (TimeoutException) { UploadLog.Warn("[LiveLog] Stop timed out."); }
+        }
+
+        // Keep the current segment and report alive until this step succeeds or the player stops.
+        private async Task LiveStepAsync(Func<Task> send, int segment, CancellationToken token)
+        {
+            var seconds = 1;
+            while (true)
             {
-                var completed = await Task.WhenAny(_liveLogTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
-                if (completed != _liveLogTask)
-                    UploadLog.Warn("[LiveLog] Task did not finish within timeout");
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    await send().ConfigureAwait(false);
+                    _liveError = null;
+                    return;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                catch (Exception error) when (error is OperationCanceledException or IOException ||
+                    error is HttpRequestException http && (http.StatusCode is null or HttpStatusCode.RequestTimeout or
+                        HttpStatusCode.TooManyRequests || (int)http.StatusCode >= 500))
+                {
+                    _liveError = $"第 {segment} 场同步中断，{seconds} 秒后重试。已同步的场次会保留。";
+                    UploadLog.Warn($"[LiveLog] Segment {segment} pending ({error.GetType().Name}).");
+                    await Task.Delay(TimeSpan.FromSeconds(seconds), token).ConfigureAwait(false);
+                    seconds = Math.Min(30, seconds * 2);
+                }
+                catch (Exception error)
+                {
+                    UploadLog.Error($"[LiveLog] Segment {segment} rejected", error);
+                    throw new FflogsUploadFailure(TigerACT.Protocol.FflogsUploadProtocol.Failed,
+                        $"第 {segment} 场上传失败，请检查账号和报告设置。");
+                }
             }
-            catch { }
         }
 
         private async Task WithRetryAsync(Func<Task> action, CancellationToken cancellationToken, int maxRetries = MaxRetries)
@@ -387,7 +430,7 @@ namespace TigerACT.Host.FflogsUpload
                 catch (Exception ex) when (attempt < maxRetries)
                 {
                     var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
-                    UploadLog.Warn($"[Retry] {attempt + 1}/{maxRetries} failed: {ex.Message}. Retrying in {delay.TotalSeconds}s");
+                    UploadLog.Warn($"[Retry] {attempt + 1}/{maxRetries} failed ({ex.GetType().Name}). Retrying in {delay.TotalSeconds}s");
                     await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -434,29 +477,35 @@ namespace TigerACT.Host.FflogsUpload
             }
         }
 
-        private async Task UploadMasterTableAsync(string reportCode, string masterTableContent, int segmentId,
-            CancellationToken cancellationToken)
+        private static async Task<bool> IsHtmlAsync(HttpResponseMessage response, CancellationToken token)
         {
-            var zipBytes = ZipLogTxt(masterTableContent);
-            var boundary = GenerateWebKitBoundary();
-            using (var content = new MultipartFormDataContent(boundary))
-            {
-                // The server expects an unquoted boundary (matching the Electron client).
-                content.Headers.Remove("Content-Type");
-                content.Headers.TryAddWithoutValidation("Content-Type", $"multipart/form-data; boundary={boundary}");
-                content.Add(CreateStringPart("segmentId", segmentId.ToString()));
-                content.Add(CreateStringPart("isRealTime", "false"));
-                content.Add(CreateFilePart("logfile", "blob", zipBytes));
-
-                using (var request = new HttpRequestMessage(HttpMethod.Post, $"/desktop-client/set-report-master-table/{reportCode}") { Content = content })
-                {
-                    request.Headers.Accept.Clear();
-                    request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
-                    var response = await HttpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                    response.EnsureSuccessStatusCode();
-                }
-            }
+            var body = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            return body.AsSpan().TrimStart().StartsWith("<", StringComparison.Ordinal);
         }
+
+        private async Task UploadPartAsync(string path, CancellationToken token, params HttpContent[] parts)
+        {
+            var boundary = GenerateWebKitBoundary();
+            using var content = new MultipartFormDataContent(boundary);
+            // The server expects an unquoted boundary.
+            content.Headers.Remove("Content-Type");
+            content.Headers.TryAddWithoutValidation("Content-Type", $"multipart/form-data; boundary={boundary}");
+            foreach (var part in parts) content.Add(part);
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = content };
+            request.Headers.Accept.ParseAdd("application/json");
+            using var response = await HttpClient.SendAsync(request, token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            if (await IsHtmlAsync(response, token).ConfigureAwait(false))
+                throw new HttpRequestException("Unexpected HTML upload response.");
+        }
+
+        private Task UploadMasterTableAsync(string reportCode, string masterTableContent, int segmentId,
+            CancellationToken cancellationToken)
+            => UploadPartAsync($"/desktop-client/set-report-master-table/{reportCode}", cancellationToken,
+                CreateStringPart("segmentId", segmentId.ToString()),
+                CreateStringPart("isRealTime", "false"),
+                CreateFilePart("logfile", "blob", ZipLogTxt(masterTableContent)));
 
         private async Task UploadSegmentAsync(string reportCode, FightData fight, int segmentId, long startTime, long endTime, bool isLive,
             CancellationToken cancellationToken)
@@ -475,22 +524,9 @@ namespace TigerACT.Host.FflogsUpload
                 segmentId,
             });
 
-            var boundary = GenerateWebKitBoundary();
-            using (var formContent = new MultipartFormDataContent(boundary))
-            {
-                formContent.Headers.Remove("Content-Type");
-                formContent.Headers.TryAddWithoutValidation("Content-Type", $"multipart/form-data; boundary={boundary}");
-                formContent.Add(CreateFilePart("logfile", "blob", zipBytes));
-                formContent.Add(CreateStringPart("parameters", parameters));
-
-                using (var request = new HttpRequestMessage(HttpMethod.Post, $"/desktop-client/add-report-segment/{reportCode}") { Content = formContent })
-                {
-                    request.Headers.Accept.Clear();
-                    request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
-                    var response = await HttpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                    response.EnsureSuccessStatusCode();
-                }
-            }
+            await UploadPartAsync($"/desktop-client/add-report-segment/{reportCode}", cancellationToken,
+                CreateFilePart("logfile", "blob", zipBytes),
+                CreateStringPart("parameters", parameters)).ConfigureAwait(false);
         }
 
         private async Task TerminateReportAsync(string reportCode)
@@ -501,7 +537,7 @@ namespace TigerACT.Host.FflogsUpload
                 {
                     await WithRetryAsync(async () =>
                     {
-                        var response = await HttpClient.PostAsync($"/desktop-client/terminate-report/{reportCode}", null, timeout.Token).ConfigureAwait(false);
+                        using var response = await HttpClient.PostAsync($"/desktop-client/terminate-report/{reportCode}", null, timeout.Token).ConfigureAwait(false);
                         if (!response.IsSuccessStatusCode)
                             throw new HttpRequestException($"Terminate failed with status {(int)response.StatusCode}");
                     }, timeout.Token).ConfigureAwait(false);
@@ -509,11 +545,9 @@ namespace TigerACT.Host.FflogsUpload
             }
             catch (Exception ex)
             {
-                UploadLog.Warn($"[TerminateReport] Failed for {reportCode}: {ex.Message}");
+                UploadLog.Warn($"[TerminateReport] Failed ({ex.GetType().Name}).");
             }
         }
-
-        private static string Trunc(string s, int n) => s == null ? "" : (s.Length <= n ? s : s.Substring(0, n));
 
         public void Dispose()
         {
@@ -521,9 +555,9 @@ namespace TigerACT.Host.FflogsUpload
             {
                 _liveLogCts?.Cancel();
                 _liveLogTask?.Wait(TimeSpan.FromSeconds(5));
+                if (_liveLogTask?.IsCompleted == true) _liveLogCts?.Dispose();
             }
             catch { }
-            _liveParser = null;
             try { _parser?.Dispose(); } catch { }
             try { HttpClient?.Dispose(); } catch { }
         }

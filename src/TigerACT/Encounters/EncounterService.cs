@@ -1,255 +1,165 @@
 using TigerACT.Core.Models;
 using TigerACT.Core.State;
 using TigerACT.Infrastructure.Logging;
-using TigerACT.Plugin;
 using TigerACT.Infrastructure.Storage;
-using System.Text.Json;
+using TigerACT.Plugin;
 
 namespace TigerACT.Encounters;
 
-public sealed class EncounterService : IAsyncDisposable
+public sealed class EncounterService(
+    EncounterRepository repository,
+    EncounterStateStore stateStore,
+    PluginConfiguration configuration,
+    PluginLogger logger,
+    PluginPaths paths) : IAsyncDisposable
 {
-    private readonly EncounterRepository repository;
-    private readonly EncounterStateStore stateStore;
-    private readonly PluginConfiguration configuration;
-    private readonly PluginLogger logger;
-    private readonly PluginPaths paths;
-    private readonly object saveQueueLock = new();
-    private IReadOnlyList<Encounter> recent = Array.Empty<Encounter>();
-    private Task pendingSaves = Task.CompletedTask;
-    private Task? disposeTask;
-    private bool acceptingSaves = true;
+    private enum Operation { Load, Save, Prune }
 
-    public EncounterService(
-        EncounterRepository repository,
-        EncounterStateStore stateStore,
-        PluginConfiguration configuration,
-        PluginLogger logger,
-        PluginPaths paths)
-    {
-        this.repository = repository;
-        this.stateStore = stateStore;
-        this.configuration = configuration;
-        this.logger = logger;
-        this.paths = paths;
-    }
+    private readonly object gate = new();
+    private Task tail = Task.CompletedTask;
+    private bool closed;
+    private bool loaded;
+    private volatile bool storageUnavailable;
+    internal bool StorageUnavailable => storageUnavailable;
+    private IReadOnlyList<Encounter> history = [];
 
-    public async Task InitializeAsync(CancellationToken cancellationToken)
-    {
-        try
-        {
-            var loaded = await repository.LoadRecentAsync(cancellationToken).ConfigureAwait(false);
-            recent = EncounterHistoryRules.Retain(loaded, GetRetentionLimit());
-            stateStore.UpdateRecent(recent);
-            if (recent.Count != loaded.Count)
-            {
-                await repository.SaveRecentAsync(recent, cancellationToken).ConfigureAwait(false);
-            }
-
-            ApplyFileRetention(DroppedIds(loaded, recent), cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            logger.Error(ex, "Failed to load encounter history.");
-        }
-    }
+    public Task InitializeAsync(CancellationToken cancellationToken)
+        => Enqueue(Operation.Load, null, cancellationToken);
 
     public void QueueFinishedEncounter(Encounter encounter)
     {
         ArgumentNullException.ThrowIfNull(encounter);
-        lock (saveQueueLock)
-        {
-            if (!acceptingSaves)
-            {
-                logger.Warning("Encounter save was submitted after shutdown began and was ignored.");
-                return;
-            }
-
-            pendingSaves = SaveAfterAsync(pendingSaves, encounter);
-        }
+        _ = Enqueue(Operation.Save, encounter, CancellationToken.None);
     }
 
     public void QueueRetentionCleanup()
-    {
-        lock (saveQueueLock)
-        {
-            if (!acceptingSaves)
-            {
-                return;
-            }
-
-            // Retention shares the save queue so it cannot delete a snapshot while that
-            // snapshot is being committed or race a history rewrite after confirmation.
-            pendingSaves = ApplyRetentionAfterAsync(pendingSaves);
-        }
-    }
-
-    private async Task SaveAfterAsync(Task previousSave, Encounter encounter)
-    {
-        try
-        {
-            await previousSave.ConfigureAwait(false);
-            // A duty folder is saved after every pull with one stable ID. Replacing its
-            // previous snapshot keeps all attempts under one history entry.
-            var previous = recent;
-            recent = EncounterHistoryRules.Retain(
-                recent.Where(item => item.Id != encounter.Id).Prepend(encounter),
-                GetRetentionLimit());
-            stateStore.UpdateRecent(recent);
-            await repository.SaveRecentAsync(recent, CancellationToken.None).ConfigureAwait(false);
-            Directory.CreateDirectory(paths.EncounterLogDirectory);
-            var fileName = $"{encounter.StartTime.LocalDateTime:yyyyMMdd-HHmmss}-{encounter.Id:N}.json";
-            await File.WriteAllTextAsync(
-                Path.Combine(paths.EncounterLogDirectory, fileName),
-                JsonSerializer.Serialize(encounter, new JsonSerializerOptions { WriteIndented = true }),
-                CancellationToken.None).ConfigureAwait(false);
-            ApplyFileRetention(DroppedIds(previous, recent), CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            logger.Error(ex, "Failed to save encounter history.");
-        }
-    }
-
-    private async Task ApplyRetentionAfterAsync(Task previousSave)
-    {
-        try
-        {
-            await previousSave.ConfigureAwait(false);
-            var previous = recent;
-            var retained = EncounterHistoryRules.Retain(recent, GetRetentionLimit());
-            if (retained.Count != recent.Count)
-            {
-                recent = retained;
-                stateStore.UpdateRecent(recent);
-                await repository.SaveRecentAsync(recent, CancellationToken.None).ConfigureAwait(false);
-            }
-
-            ApplyFileRetention(DroppedIds(previous, recent), CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            logger.Error(ex, "Failed to apply encounter and network log retention.");
-        }
-    }
-
-    private static HashSet<Guid> DroppedIds(IReadOnlyList<Encounter> before, IReadOnlyList<Encounter> after)
-    {
-        var dropped = before.Select(static item => item.Id).ToHashSet();
-        dropped.ExceptWith(after.Select(static item => item.Id));
-        return dropped;
-    }
-
-    private void ApplyFileRetention(HashSet<Guid> dropped, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var limit = GetRetentionLimit();
-        var kept = recent.Select(static item => item.Id).ToHashSet();
-        // A snapshot lives exactly as long as its history entry, so duties and open-world fights
-        // keep separate allowances on disk too. Counting files alone cannot do that: the file
-        // name does not say which kind it holds. Files history does not know (left from a lost
-        // history file, or copied in by hand) stay on the plain newest-N rule, which bounds
-        // them without wiping the only copy of fights the list no longer has.
-        DeleteOldFiles(paths.EncounterLogDirectory, "*.json", limit, "encounter snapshot", Pinned);
-
-        bool? Pinned(FileInfo file)
-        {
-            if (SnapshotId(file) is not { } id) return null;
-            if (kept.Contains(id)) return true;
-            return dropped.Contains(id) ? false : null;
-        }
-    }
-
-    // Snapshots are written as "<start time>-<encounter id>.json".
-    private static Guid? SnapshotId(FileInfo file)
-    {
-        var name = Path.GetFileNameWithoutExtension(file.Name);
-        var dash = name.LastIndexOf('-');
-        return dash >= 0 && Guid.TryParseExact(name[(dash + 1)..], "N", out var id) ? id : null;
-    }
-
-    // pinned decides a file whatever its age (true keeps it, false removes it); a file it
-    // returns null for is counted against the newest-N limit.
-    private void DeleteOldFiles(
-        string directory,
-        string searchPattern,
-        int limit,
-        string category,
-        Func<FileInfo, bool?>? pinned = null)
-    {
-        if (!Directory.Exists(directory))
-        {
-            return;
-        }
-
-        FileInfo[] files;
-        try
-        {
-            files = new DirectoryInfo(directory)
-                .EnumerateFiles(searchPattern, SearchOption.TopDirectoryOnly)
-                .OrderByDescending(static file => file.LastWriteTimeUtc)
-                .ThenByDescending(static file => file.Name, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            logger.Warning($"Could not enumerate {category} files for retention: {ex.Message}");
-            return;
-        }
-
-        var counted = 0;
-        foreach (var file in files)
-        {
-            if (pinned?.Invoke(file) ?? ++counted <= limit)
-            {
-                continue;
-            }
-
-            try
-            {
-                // The active Network log must not disappear underneath FFXIV_ACT_Plugin.
-                // Exclusive access turns a shared writer into a safe skip instead.
-                using (file.Open(FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                {
-                }
-
-                file.Delete();
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                logger.Warning($"Could not delete old {category} '{file.FullName}': {ex.Message}");
-            }
-        }
-    }
-
-    private int GetRetentionLimit()
-        => Math.Clamp(configuration.HistoryLimit, 1, 200);
+        => _ = Enqueue(Operation.Prune, null, CancellationToken.None);
 
     public ValueTask DisposeAsync()
     {
-        lock (saveQueueLock)
+        lock (gate)
         {
-            if (disposeTask is null)
-            {
-                acceptingSaves = false;
-                disposeTask = FlushPendingSavesAsync(pendingSaves);
-            }
-
-            return new ValueTask(disposeTask);
+            closed = true;
+            return new ValueTask(tail);
         }
     }
 
-    private async Task FlushPendingSavesAsync(Task pending)
+    private Task Enqueue(Operation operation, Encounter? replacement, CancellationToken token)
+    {
+        lock (gate)
+        {
+            if (!closed)
+            {
+                if (replacement is { IsImported: true })
+                    replacement = replacement with { ImportedAtUtc = DateTime.UtcNow };
+                return tail = ExecuteAsync(tail, operation, replacement, token);
+            }
+            if (operation == Operation.Save)
+                logger.Warning("Encounter save was submitted after shutdown began and was ignored.");
+            return tail;
+        }
+    }
+
+    private async Task ExecuteAsync(Task previous, Operation operation, Encounter? replacement, CancellationToken token)
     {
         try
         {
-            // Encounter writes are serialized and owned by this service, so shutdown joins
-            // the final write instead of leaving plugin code running after unload.
-            await pending.ConfigureAwait(false);
+            await previous.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            token.ThrowIfCancellationRequested();
+            var reload = !loaded || operation == Operation.Load;
+            var (source, rebuilt) = reload
+                ? await repository.RestoreAsync(token).ConfigureAwait(false)
+                : (history, false);
+            var pending = reload ? await repository.PendingAsync(token).ConfigureAwait(false) : [];
+            var limit = Math.Clamp(configuration.HistoryLimit, 1, PluginConfiguration.MaximumHistoryLimit);
+            // The newest version of a duty replaces the previous pull list under the same ID.
+            IEnumerable<Encounter> additions = replacement is null ? pending : pending.Prepend(replacement);
+            // Imports take a slot when saved, but the history and its run boundaries use combat time.
+            var candidates = additions.Concat(source).DistinctBy(item => item.Id)
+                .OrderByDescending(item => item.ImportedAtUtc == default ? item.StartTime.UtcDateTime : item.ImportedAtUtc);
+            var retained = EncounterHistoryRules.Retain(candidates, limit);
+            if (retained.Any(item => item.ImportedAtUtc != default))
+                retained = retained.OrderByDescending(item => item.StartTime).ToArray();
+            var changed = rebuilt || replacement is not null || pending.Length > 0 || retained.Count != source.Count;
+            if (changed)
+            {
+                await repository.SaveRecentAsync(retained, token).ConfigureAwait(false);
+                foreach (var item in additions.DistinctBy(entry => entry.Id))
+                    if (retained.Contains(item))
+                        await repository.SaveSnapshotAsync(paths.EncounterLogDirectory, item).ConfigureAwait(false);
+                if (pending.Length > 0) repository.ClearPending();
+            }
+
+            history = retained;
+            loaded = true;
+            storageUnavailable = false;
+            if (changed || reload) stateStore.UpdateRecent(history);
+            if (rebuilt) logger.Warning($"Recovered {retained.Count} encounter records from snapshots.");
+            token.ThrowIfCancellationRequested();
+            PruneSnapshots(source, limit);
         }
-        catch (Exception ex)
+        catch (Exception error)
         {
-            logger.Error(ex, "Encounter save flush failed during shutdown.");
+            loaded = false;
+            storageUnavailable = true;
+            if (replacement is not null)
+            {
+                try { await repository.DeferAsync(replacement).ConfigureAwait(false); }
+                catch (Exception ex) { logger.Error(ex, "Could not stage pending encounter."); }
+            }
+            logger.Error(error, operation switch
+            {
+                Operation.Load => "Failed to load encounter history.",
+                Operation.Save => "Failed to save encounter history.",
+                _ => "Failed to apply encounter and network log retention.",
+            });
+        }
+    }
+
+    private void PruneSnapshots(IReadOnlyList<Encounter> previous, int limit)
+    {
+        var directory = new DirectoryInfo(paths.EncounterLogDirectory);
+        if (!directory.Exists) return;
+
+        FileInfo[] snapshots;
+        try
+        {
+            snapshots = directory.GetFiles("*.json");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            logger.Warning($"Could not enumerate encounter snapshot files for retention: {error.Message}");
+            return;
+        }
+
+        var active = history.Select(record => record.Id).ToHashSet();
+        var known = previous.Select(record => record.Id).ToHashSet();
+        var untracked = new List<FileInfo>();
+        foreach (var file in snapshots)
+        {
+            if (!EncounterRepository.TryReadId(file.Name, out var id) || (!active.Contains(id) && !known.Contains(id)))
+                untracked.Add(file);
+            else if (!active.Contains(id))
+                RemoveSnapshot(file);
+        }
+
+        // Files outside the index have a separate newest-first allowance.
+        foreach (var file in untracked.OrderByDescending(item => item.LastWriteTimeUtc)
+                     .ThenByDescending(item => item.Name, StringComparer.OrdinalIgnoreCase).Skip(limit))
+            RemoveSnapshot(file);
+    }
+
+    private void RemoveSnapshot(FileInfo file)
+    {
+        try
+        {
+            // Skip snapshots still held open by another process.
+            file.Open(FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose();
+            file.Delete();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            logger.Warning($"Could not delete old encounter snapshot '{file.FullName}': {error.Message}");
         }
     }
 }

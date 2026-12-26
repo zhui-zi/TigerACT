@@ -475,7 +475,8 @@ public sealed partial class Plugin
             }
 
             // Zoom & behavior
-            Slider("显示缩放", (int)MathF.Round(100 * settings.ZoomFactor), 50, 200, value =>
+            Slider("显示缩放", (int)MathF.Round(100 * settings.ZoomFactor), HtmlOverlayWindowSettings.MinimumZoomPercent,
+                HtmlOverlayWindowSettings.MaximumZoomPercent, value =>
             {
                 settings.ZoomFactor = value / 100f;
                 actRuntime.ApplyOverlayWindowSettings(key);
@@ -515,7 +516,7 @@ public sealed partial class Plugin
 
             if (settings.AutoHideOutOfCombat)
             {
-                Slider("隐藏延迟", settings.AutoHideDelaySeconds, 0, 120, v =>
+                Slider("隐藏延迟", settings.AutoHideDelaySeconds, 0, PluginConfiguration.MaximumDelaySeconds, v =>
                 {
                     settings.AutoHideDelaySeconds = v;
                     actRuntime.ApplyOverlayWindowSettings(key);

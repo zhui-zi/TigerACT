@@ -186,28 +186,16 @@ internal sealed class InGameOverlayRenderer : IDisposable
             new Vector2(minWindowWidth, minWindowHeight),
             new Vector2(maxWindowWidth, maxWindowHeight));
 
-        if (!isOverlay)
-        {
-            ImGui.SetNextWindowBgAlpha(0.96f);
-            ImGui.PushStyleColor(ImGuiCol.WindowBg, Palette.Surface);
-            ImGui.PushStyleColor(ImGuiCol.Border, Palette.Accent);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1.2f);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 8f);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        }
-        else if (isEditing)
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        if (isEditing)
         {
             ImGui.SetNextWindowBgAlpha(0.28f);
-            ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(0.05f, 0.08f, 0.13f, 0.40f));
-            ImGui.PushStyleColor(ImGuiCol.Border, Palette.Accent);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1.5f);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 6f);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+            ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.Accent);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, MathF.Max(1f, ImGui.GetStyle().WindowBorderSize));
         }
-        else
+        else if (isOverlay)
         {
             ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         }
 
         var windowId = $"###dact-native-web-{host.OverlayTitle}";
@@ -245,8 +233,10 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
                 if (wrap is not null)
                 {
-                    // Draw 1:1 at integer physical coordinates to avoid sub-pixel bilinear blur.
-                    draw.AddImage(wrap.Handle, contentOrigin, contentMax);
+                    var uvMax = new Vector2(
+                        (float)OffscreenHtmlOverlayHost.VisibleFrameFraction(host.ViewportWidth, wrap.Width, uiScale),
+                        (float)OffscreenHtmlOverlayHost.VisibleFrameFraction(host.ViewportHeight, wrap.Height, uiScale));
+                    draw.AddImage(wrap.Handle, contentOrigin, contentMax, Vector2.Zero, uvMax);
                 }
                 else if (showHeader || host.Status == OffscreenOverlayStatus.Error)
                 {
@@ -263,15 +253,8 @@ internal sealed class InGameOverlayRenderer : IDisposable
         finally
         {
             ImGui.End();
-            if (!isOverlay || isEditing)
-            {
-                ImGui.PopStyleVar(3);
-                ImGui.PopStyleColor(2);
-            }
-            else
-            {
-                ImGui.PopStyleVar(2);
-            }
+            if (isEditing) ImGui.PopStyleColor();
+            ImGui.PopStyleVar(isOverlay ? 2 : 1);
         }
     }
 
@@ -289,11 +272,13 @@ internal sealed class InGameOverlayRenderer : IDisposable
         draw.AddRectFilled(
             start,
             start + new Vector2(clampedWidth, headerHeight),
-            ImGui.GetColorU32(new Vector4(0.08f, 0.11f, 0.17f, 0.94f)));
+            ImGui.GetColorU32(UiTheme.WithAlpha(UiTheme.WindowBg, 0.94f)),
+            ImGui.GetStyle().WindowRounding, ImDrawFlags.RoundCornersTop);
 
         var rightX = clampedWidth - 8f;
+        var buttonPadding = MathF.Max(16f, 2f * ImGui.GetStyle().FramePadding.X);
         var closeLabel = text.Get("关闭", "Close");
-        var closeWidth = ImGui.CalcTextSize(closeLabel).X + 16f;
+        var closeWidth = ImGui.CalcTextSize(closeLabel).X + buttonPadding;
         rightX -= closeWidth;
         if (rightX >= 4f)
         {
@@ -311,7 +296,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
         }
 
         var reloadLabel = text.Get("刷新", "Reload");
-        var reloadWidth = ImGui.CalcTextSize(reloadLabel).X + 16f;
+        var reloadWidth = ImGui.CalcTextSize(reloadLabel).X + buttonPadding;
         rightX -= reloadWidth + 6f;
         if (rightX >= 8f)
         {
@@ -325,7 +310,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
         if (isOverlay && settings is not null)
         {
             var lockLabel = text.Get("完成并锁定", "Lock");
-            var lockWidth = ImGui.CalcTextSize(lockLabel).X + 16f;
+            var lockWidth = ImGui.CalcTextSize(lockLabel).X + buttonPadding;
             rightX -= lockWidth + 6f;
             if (rightX >= 8f)
             {
@@ -353,7 +338,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
             {
                 draw.AddText(
                     start + new Vector2(10f, (headerHeight - ImGui.GetTextLineHeight()) * 0.5f),
-                    ImGui.GetColorU32(Palette.Accent),
+                    ImGui.GetColorU32(UiTheme.TextPrimary),
                     titleText);
             }
             finally
@@ -369,7 +354,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
         Vector2 min,
         Vector2 max)
     {
-        draw.AddRectFilled(min, max, ImGui.GetColorU32(new Vector4(0.06f, 0.08f, 0.12f, 0.85f)));
+        draw.AddRectFilled(min, max, ImGui.GetColorU32(UiTheme.WithAlpha(UiTheme.WindowBg, 0.85f)));
         var message = host.Status == OffscreenOverlayStatus.Error
             ? $"{text.Get("悬浮窗渲染异常", "Overlay error")}: {host.StatusDetail}"
             : text.Get("正在初始化游戏内原生 WebView2 渲染…", "Initializing in-game native WebView2 renderer…");
@@ -380,7 +365,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
             MathF.Max(min.X + padding, min.X + ((max.X - min.X - msgSize.X) * 0.5f)),
             MathF.Max(min.Y + padding, min.Y + ((max.Y - min.Y - msgSize.Y) * 0.5f)));
         draw.PushClipRect(min + new Vector2(padding, padding), max - new Vector2(padding, padding), true);
-        draw.AddText(ImGui.GetFont(), ImGui.GetFontSize(), center, ImGui.GetColorU32(Palette.Muted), message, wrapWidth);
+        draw.AddText(ImGui.GetFont(), ImGui.GetFontSize(), center, ImGui.GetColorU32(UiTheme.TextSecondary), message, wrapWidth);
         draw.PopClipRect();
     }
 
@@ -535,43 +520,64 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
     private IDalamudTextureWrap? SyncTexture(IHtmlOverlayHost host)
     {
-        if (!host.TryGetLatestFrame(out var frame))
+        if (host.Status is OffscreenOverlayStatus.Error or OffscreenOverlayStatus.Initializing)
         {
-            return textures.TryGetValue(host, out var existing) ? existing.Wrap : null;
+            RetireTexture(host);
+            return null;
         }
 
-        if (textures.TryGetValue(host, out var slot) && slot.FrameId == frame.FrameId)
-        {
-            return slot.Wrap;
-        }
-
-        if (frame.Width <= 0 ||
-            frame.Height <= 0 ||
-            (long)frame.Width * frame.Height * 4 > frame.RgbaPixels.Length)
-        {
+        textures.TryGetValue(host, out var slot);
+        var stream = (host as OffscreenHtmlOverlayHost)?.Frames;
+        using var lease = stream?.Acquire(slot?.FrameId ?? 0);
+        OffscreenFrameSnapshot frame;
+        if (lease != null) frame = lease.Frame;
+        else if (stream != null || !host.TryGetLatestFrame(out frame) || slot?.FrameId == frame.FrameId)
             return slot?.Wrap;
+        if (frame.Width <= 0 || frame.Height <= 0 ||
+            (long)frame.Width * frame.Height * 4 != frame.RgbaPixels.Length) return slot?.Wrap;
+
+        var sameSize = slot != null && slot.Wrap.Width == frame.Width && slot.Wrap.Height == frame.Height;
+        var spec = RawImageSpecification.Rgba32(frame.Width, frame.Height);
+        if (!sameSize || slot!.Dynamic)
+        {
+            IDalamudTextureWrap? candidate = null;
+            try
+            {
+                var target = sameSize ? slot!.Wrap :
+                    candidate = textureProvider.CreateEmpty(spec, false, true, $"TigerACT.NativeOverlay.{host.OverlayTitle}");
+                if (OverlayTextureUpload.TryWrite((nint)target.Handle.Handle, frame))
+                {
+                    if (candidate != null)
+                    {
+                        RetireTexture(host);
+                        textures[host] = new(candidate, frame.FrameId, true);
+                        candidate = null;
+                    }
+                    else slot!.FrameId = frame.FrameId;
+                    return target;
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Warning($"Dynamic overlay texture unavailable: {ex.Message}");
+            }
+            finally { candidate?.Dispose(); }
         }
 
         try
         {
-            var spec = RawImageSpecification.Rgba32(frame.Width, frame.Height);
-            var nextWrap = textureProvider.CreateFromRaw(
-                spec,
-                frame.RgbaPixels,
-                $"TigerACT.NativeOverlay.{host.OverlayTitle}");
-
-            if (slot is not null)
-            {
-                deferredDisposals.Enqueue((slot.Wrap, frameIndex + TextureDisposeDelayFrames));
-            }
-
-            textures[host] = new TextureSlot(nextWrap, frame.FrameId);
-            return nextWrap;
+            var next = textureProvider.CreateFromRaw(spec, frame.RgbaPixels, $"TigerACT.NativeOverlay.{host.OverlayTitle}");
+            RetireTexture(host);
+            textures[host] = new(next, frame.FrameId, false);
+            return next;
         }
-        catch
-        {
-            return slot?.Wrap;
-        }
+        catch { return slot?.Wrap; }
+    }
+
+    private void RetireTexture(IHtmlOverlayHost host)
+    {
+        if (textures.Remove(host, out var slot))
+            deferredDisposals.Enqueue((slot.Wrap, frameIndex + TextureDisposeDelayFrames));
     }
 
     private void FlushDeferredDisposals(bool force)
@@ -614,10 +620,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
         {
             foreach (var host in stale)
             {
-                if (textures.Remove(host, out var slot))
-                {
-                    deferredDisposals.Enqueue((slot.Wrap, frameIndex + TextureDisposeDelayFrames));
-                }
+                RetireTexture(host);
             }
         }
 
@@ -665,7 +668,12 @@ internal sealed class InGameOverlayRenderer : IDisposable
         FlushDeferredDisposals(force: true);
     }
 
-    private sealed record TextureSlot(IDalamudTextureWrap Wrap, long FrameId);
+    private sealed class TextureSlot(IDalamudTextureWrap wrap, long frameId, bool dynamic)
+    {
+        public IDalamudTextureWrap Wrap { get; } = wrap;
+        public bool Dynamic { get; } = dynamic;
+        public long FrameId { get; set; } = frameId;
+    }
 
     private readonly record struct KeyMapping(ImGuiKey ImGuiKey, int VirtualKey, string Key, string Code);
 

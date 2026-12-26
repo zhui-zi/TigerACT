@@ -5,13 +5,16 @@ using TigerACT.UI;
 namespace TigerACT.Meter;
 
 internal readonly record struct MeterLine(string Id, string Player, string Job, uint Icon, string Rank,
-    float Fraction, int Role, bool Local, string[] Values);
+    float Fraction, int Role, bool Local, string[] Values, MeterScore Score = default);
 
 internal readonly record struct MeterColumn(MeterColumns Flag, string Title, string Heading, int Priority);
 
 internal sealed record MeterFrame(string Metric, string Total, string Position, MeterColumn[] Headings,
     int Primary, MeterLine[] Lines)
 {
+    internal int ScoreColumn { get; init; } = -1;
+    private MeterNpcNames? NpcNames { get; init; }
+
     private static readonly MeterColumn[] Damage =
     [
         new(MeterColumns.Share, "占比", "D%", 9),
@@ -81,8 +84,15 @@ internal sealed record MeterFrame(string Metric, string Total, string Position, 
         ? percent.Value.ToString("0.#", CultureInfo.InvariantCulture) + "%" : "—";
 
     internal static MeterFrame Create(Encounter? encounter, IReadOnlyList<CombatantRow> rows,
-        MeterSettings settings, UiText text)
+        MeterSettings settings, UiText text, bool showEstimates = false, MeterFrame? previous = null)
     {
+        MeterNpcNames? npcNames = null;
+        if (settings.BlurNames)
+        {
+            var id = encounter?.Id ?? Guid.Empty;
+            npcNames = previous?.NpcNames is { } names && names.EncounterId == id ? names : new MeterNpcNames(id);
+        }
+
         var mode = settings.SortMode;
         var metric = MetricName(settings);
         var columns = new List<MeterColumn>(11);
@@ -90,6 +100,7 @@ internal sealed record MeterFrame(string Metric, string Total, string Position, 
             if ((settings.Columns & column.Flag) != 0 && !IsPrimary(column, settings)) columns.Add(column);
         var primary = (settings.Columns & MeterColumns.Share) != 0 ? 1 : 0;
         columns.Insert(primary, new(MeterColumns.None, metric, metric, 10));
+        var scoreColumn = -1;
         var players = 0;
         int? rank = null;
         double maximum = 1, total = 0;
@@ -97,6 +108,12 @@ internal sealed record MeterFrame(string Metric, string Total, string Position, 
         for (var i = 0; i < rows.Count; i++)
         {
             var row = rows[i];
+            if (showEstimates && mode == MeterSortMode.Dps && scoreColumn < 0 &&
+                encounter is not null && MeterScore.For(encounter, row.Member).Available)
+            {
+                scoreColumn = columns.Count;
+                columns.Add(new(MeterColumns.None, "FF Logs · DPS 估算", "估算", 8));
+            }
             if (row.Rank.HasValue) players++;
             if (row.IsLocalPlayer) rank = row.Rank;
             var rate = row.Rate(mode);
@@ -110,8 +127,10 @@ internal sealed record MeterFrame(string Metric, string Total, string Position, 
         {
             var row = rows[index];
             var member = row.Member;
+            var score = scoreColumn < 0 ? default : MeterScore.For(encounter!, member);
             var lb = MeterService.IsLimitBreak(row.Id, row.Name);
-            var label = lb ? "极限技" : member == null || encounter == null ? row.Name :
+            var label = lb ? "极限技" : npcNames != null ? npcNames.Get(row.Id, row.Name) :
+                member == null || encounter == null ? row.Name :
                 PlayerIdentityFormatter.Format(member, encounter.Combatants, settings, text);
             var job = lb ? "LB" : JobDisplayFormatter.NormalizeJobCode(row.Job);
             var role = lb ? 3 : JobRoleClassifier.IsHealer(job) ? 2 :
@@ -122,7 +141,7 @@ internal sealed record MeterFrame(string Metric, string Total, string Position, 
             {
                 values[i] = columns[i].Flag switch
                 {
-                    MeterColumns.None => Number(rate),
+                    MeterColumns.None => i == primary ? Number(rate) : score.Text,
                     MeterColumns.Share => Percent(mode switch
                     {
                         MeterSortMode.Hps => row.TotalHealing * 100d / Math.Max(1, amount),
@@ -148,12 +167,16 @@ internal sealed record MeterFrame(string Metric, string Total, string Position, 
                 };
             }
             lines[index] = new(row.Id, label, job, JobDisplayFormatter.IconId(job), row.Rank?.ToString() ?? "",
-                Math.Clamp((float)(rate / maximum), 0f, 1f), role, row.IsLocalPlayer, values);
+                Math.Clamp((float)(rate / maximum), 0f, 1f), role, row.IsLocalPlayer, values, score);
         }
 
         if (settings.Layout == MeterLayout.ByRole)
             lines = lines.OrderBy(line => line.Role).ToArray();
         var position = rank is null ? $"{players}人" : $"{rank}/{players}";
-        return new(metric, Number(total), position, columns.ToArray(), primary, lines);
+        return new(metric, Number(total), position, columns.ToArray(), primary, lines)
+        {
+            ScoreColumn = scoreColumn,
+            NpcNames = npcNames,
+        };
     }
 }

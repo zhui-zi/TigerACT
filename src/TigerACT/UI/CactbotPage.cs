@@ -240,7 +240,8 @@ public sealed partial class Plugin
                 SaveConfiguration();
             }
             ImGui.Dummy(new Vector2(0, 2f * UiScale));
-            Slider("显示缩放", (int)MathF.Round(100 * settings.ZoomFactor), 50, 200, value =>
+            Slider("显示缩放", (int)MathF.Round(100 * settings.ZoomFactor), HtmlOverlayWindowSettings.MinimumZoomPercent,
+                HtmlOverlayWindowSettings.MaximumZoomPercent, value =>
             {
                 settings.ZoomFactor = value / 100f;
                 if (!NativeRaidboss) actRuntime.ApplyOverlayWindowSettings(name);

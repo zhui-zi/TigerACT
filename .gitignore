@@ -8,6 +8,7 @@ obj/
 *.snupkg
 *.zip
 artifacts/
+TestResults/
 dist/
 vendor/IINACT/external_dependencies/
 AGENTS.md

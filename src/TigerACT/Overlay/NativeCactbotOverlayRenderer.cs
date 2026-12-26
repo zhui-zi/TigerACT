@@ -83,7 +83,7 @@ internal sealed class NativeCactbotOverlayRenderer
         var uiScale = MathF.Max(
             MathF.Max(0.85f, bodyFontPx / 17f),
             (float)OffscreenHtmlOverlayHost.ResolveProcessDpiScale());
-        var scale = uiScale * Math.Clamp(settings.ZoomFactor, 0.5f, 2.0f);
+        var scale = uiScale * HtmlOverlayWindowSettings.ClampZoom(settings.ZoomFactor);
 
         var maxWinWidth = Math.Max(80, (int)MathF.Floor(viewport.Size.X));
         var maxWinHeight = Math.Max(60, (int)MathF.Floor(viewport.Size.Y));
@@ -135,18 +135,14 @@ internal sealed class NativeCactbotOverlayRenderer
 
         if (isInteractiveLayout)
         {
-            // Classic Cactbot .resize-handle tint: rgba(0, 0, 150, 0.2)
             ImGui.SetNextWindowBgAlpha(0.20f);
-            ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(0.00f, 0.00f, 0.59f, 0.22f));
-            ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.533f, 0.533f, 1.00f, 0.72f));
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1.0f);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
+            ImGui.PushStyleColor(ImGuiCol.Border, UiTheme.WithAlpha(UiTheme.Accent, 0.72f));
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, MathF.Max(1f, ImGui.GetStyle().WindowBorderSize));
             ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f * uiScale, 4f * uiScale));
         }
         else
         {
             ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
             ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         }
 
@@ -229,12 +225,8 @@ internal sealed class NativeCactbotOverlayRenderer
         finally
         {
             ImGui.End();
-            if (isInteractiveLayout)
-            {
-                ImGui.PopStyleColor(2);
-            }
-
-            ImGui.PopStyleVar(3);
+            if (isInteractiveLayout) ImGui.PopStyleColor();
+            ImGui.PopStyleVar(2);
         }
     }
 
@@ -249,8 +241,9 @@ internal sealed class NativeCactbotOverlayRenderer
         var draw = ImGui.GetWindowDrawList();
         var clampedWidth = MathF.Max(1f, availWidth);
         var max = new Vector2(min.X + clampedWidth, min.Y + barHeight);
-        draw.AddRectFilled(min, max, ImGui.ColorConvertFloat4ToU32(new Vector4(0.06f, 0.06f, 0.09f, 0.88f)));
-        draw.AddRect(min, max, ImGui.ColorConvertFloat4ToU32(new Vector4(0.533f, 0.533f, 1.00f, 0.55f)), 0f, ImDrawFlags.None, 1f);
+        var rounding = ImGui.GetStyle().FrameRounding;
+        draw.AddRectFilled(min, max, ImGui.GetColorU32(UiTheme.WithAlpha(UiTheme.WindowBg, 0.88f)), rounding);
+        draw.AddRect(min, max, ImGui.GetColorU32(UiTheme.Border), rounding, ImDrawFlags.None, 1f);
 
         var btnHeight = MathF.Round(21f * uiScale);
         var btnY = min.Y + (barHeight - btnHeight) * 0.5f;
@@ -284,7 +277,7 @@ internal sealed class NativeCactbotOverlayRenderer
             {
                 draw.AddText(
                     new Vector2(min.X + 10f, min.Y + (barHeight - ImGui.GetTextLineHeight()) * 0.5f),
-                    ImGui.ColorConvertFloat4ToU32(new Vector4(0.95f, 0.97f, 1.00f, 1f)),
+                    ImGui.GetColorU32(UiTheme.TextPrimary),
                     overlayKey switch
                     {
                         SelfHostedActRuntime.CactbotAlertsOverlayName => "Cactbot · 机制提示",
@@ -298,15 +291,16 @@ internal sealed class NativeCactbotOverlayRenderer
             }
         }
 
+        var buttonPadding = Vector2.Min(ImGui.GetStyle().FramePadding, new Vector2(5f, 2f) * uiScale);
         if (showAllButtons)
         {
-            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, btnHeight * 0.5f);
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, buttonPadding);
             try
             {
                 ImGui.SetCursorScreenPos(new Vector2(rightX, btnY));
                 if (ImGui.Button($"-##cactbot_zm_{overlayKey}", new Vector2(smallBtnW, btnHeight)))
                 {
-                    settings.ZoomFactor = MathF.Round(Math.Clamp(settings.ZoomFactor - 0.1f, 0.5f, 2.0f), 2);
+                    settings.ZoomFactor = MathF.Round(HtmlOverlayWindowSettings.ClampZoom(settings.ZoomFactor - 0.1f), 2);
                     saveConfiguration();
                 }
 
@@ -320,7 +314,7 @@ internal sealed class NativeCactbotOverlayRenderer
                 ImGui.SameLine(0, spacing);
                 if (ImGui.Button($"+##cactbot_zp_{overlayKey}", new Vector2(smallBtnW, btnHeight)))
                 {
-                    settings.ZoomFactor = MathF.Round(Math.Clamp(settings.ZoomFactor + 0.1f, 0.5f, 2.0f), 2);
+                    settings.ZoomFactor = MathF.Round(HtmlOverlayWindowSettings.ClampZoom(settings.ZoomFactor + 0.1f), 2);
                     saveConfiguration();
                 }
 
@@ -355,7 +349,7 @@ internal sealed class NativeCactbotOverlayRenderer
         }
         else if (showLockOnly)
         {
-            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, btnHeight * 0.5f);
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, buttonPadding);
             try
             {
                 ImGui.SetCursorScreenPos(new Vector2(lockOnlyX, btnY));
@@ -811,7 +805,7 @@ internal sealed class NativeCactbotOverlayRenderer
             var rightPos = new Vector2(
                 MathF.Floor(max.X - padX - rightSize.X),
                 MathF.Floor(min.Y + ((clampedHeight - rightSize.Y) * 0.5f)));
-            DrawCrispBarText(draw, font, fontSize, rightPos, textColorU32, rightText, alpha);
+            DrawOutlinedText(draw, font, fontSize, rightPos, textColorU32, rightText, alpha);
         }
 
         if (!string.IsNullOrEmpty(leftText))
@@ -822,7 +816,7 @@ internal sealed class NativeCactbotOverlayRenderer
             var leftPos = new Vector2(
                 MathF.Floor(min.X + padX),
                 MathF.Floor(min.Y + ((clampedHeight - leftSize.Y) * 0.5f)));
-            DrawCrispBarText(draw, font, fontSize, leftPos, textColorU32, trimmedLeft, alpha);
+            DrawOutlinedText(draw, font, fontSize, leftPos, textColorU32, trimmedLeft, alpha);
         }
 
         if (!string.IsNullOrEmpty(centerText))
@@ -833,7 +827,7 @@ internal sealed class NativeCactbotOverlayRenderer
             var centerPos = new Vector2(
                 MathF.Floor(min.X + ((barWidth - centerSize.X) * 0.5f)),
                 MathF.Floor(min.Y + ((clampedHeight - centerSize.Y) * 0.5f)));
-            DrawCrispBarText(draw, font, fontSize, centerPos, textColorU32, trimmedCenter, alpha);
+            DrawOutlinedText(draw, font, fontSize, centerPos, textColorU32, trimmedCenter, alpha);
         }
     }
 
@@ -1045,14 +1039,14 @@ internal sealed class NativeCactbotOverlayRenderer
                     var measured = MeasureText(drawFontSize, line);
                     var lineX = origin.X + ((area.X - measured.X) * 0.5f);
                     var centeredY = lineY + ((lineHeight - measured.Y) * 0.5f);
-                    DrawCrispAlertText(
+                    DrawOutlinedText(
                         draw,
                         font,
                         drawFontSize,
                         new Vector2(MathF.Floor(lineX), MathF.Floor(centeredY)),
                         textColorU32,
                         line,
-                        slot.Alpha);
+                        slot.Alpha, shadow: true);
                     lineY += lineHeight + scaledLineSpacing;
                 }
 
@@ -1418,59 +1412,22 @@ internal sealed class NativeCactbotOverlayRenderer
         return lines;
     }
 
-    /// <summary>
-    /// Strict 1px pixel-aligned 8-way black outline matching classic Cactbot .text readability
-    /// without widening into blurry 2px+ ghosting on CJK strokes.
-    /// </summary>
-    private static void DrawCrispBarText(
-        ImDrawListPtr draw,
-        ImFontPtr font,
-        float fontSize,
-        Vector2 pos,
-        uint color,
-        string content,
-        float alpha)
+    private static void DrawOutlinedText(
+        ImDrawListPtr draw, ImFontPtr font, float fontSize, Vector2 pos, uint color,
+        string content, float alpha, bool shadow = false)
     {
         var corner = ColorU32(TextCornerColor, alpha);
-        draw.AddText(font, fontSize, new Vector2(pos.X - 1f, pos.Y - 1f), corner, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X + 1f, pos.Y - 1f), corner, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X - 1f, pos.Y + 1f), corner, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X + 1f, pos.Y + 1f), corner, content);
-
         var outline = ColorU32(TextOutlineColor, alpha);
-        draw.AddText(font, fontSize, new Vector2(pos.X - 1f, pos.Y), outline, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X + 1f, pos.Y), outline, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X, pos.Y - 1f), outline, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X, pos.Y + 1f), outline, content);
-
-        draw.AddText(font, fontSize, pos, color, content);
-    }
-
-    /// <summary>
-    /// Tight 1px integer-snapped 8-way outline + subtle grounding shadow for floating alert text.
-    /// </summary>
-    private static void DrawCrispAlertText(
-        ImDrawListPtr draw,
-        ImFontPtr font,
-        float fontSize,
-        Vector2 pos,
-        uint color,
-        string content,
-        float alpha)
-    {
-        var corner = ColorU32(TextCornerColor, alpha);
-        draw.AddText(font, fontSize, new Vector2(pos.X - 1f, pos.Y - 1f), corner, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X + 1f, pos.Y - 1f), corner, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X - 1f, pos.Y + 1f), corner, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X + 1f, pos.Y + 1f), corner, content);
-
-        var outline = ColorU32(TextOutlineColor, alpha);
-        draw.AddText(font, fontSize, new Vector2(pos.X - 1f, pos.Y), outline, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X + 1f, pos.Y), outline, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X, pos.Y - 1f), outline, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X, pos.Y + 1f), outline, content);
-        draw.AddText(font, fontSize, new Vector2(pos.X, pos.Y + 2f), ColorU32(new Vector4(0f, 0f, 0f, 0.55f), alpha), content);
-
+        draw.AddText(font, fontSize, pos + new Vector2(-1, -1), corner, content);
+        draw.AddText(font, fontSize, pos + new Vector2(1, -1), corner, content);
+        draw.AddText(font, fontSize, pos + new Vector2(-1, 1), corner, content);
+        draw.AddText(font, fontSize, pos + new Vector2(1, 1), corner, content);
+        draw.AddText(font, fontSize, pos - Vector2.UnitX, outline, content);
+        draw.AddText(font, fontSize, pos + Vector2.UnitX, outline, content);
+        draw.AddText(font, fontSize, pos - Vector2.UnitY, outline, content);
+        draw.AddText(font, fontSize, pos + Vector2.UnitY, outline, content);
+        if (shadow)
+            draw.AddText(font, fontSize, pos + new Vector2(0, 2), ColorU32(new Vector4(0f, 0f, 0f, 0.55f), alpha), content);
         draw.AddText(font, fontSize, pos, color, content);
     }
 

@@ -31,8 +31,6 @@ internal sealed class EffectiveDamageLedger
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> ownerDamage =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, long> ownerHealing =
-        new(StringComparer.OrdinalIgnoreCase);
     private readonly List<EffectiveDamageEvent> committedEvents = [];
     private long limitBreakDamage;
     private bool encounterActive;
@@ -56,7 +54,6 @@ internal sealed class EffectiveDamageLedger
             targetEffectiveHp.Clear();
             sourceDamage.Clear();
             ownerDamage.Clear();
-            ownerHealing.Clear();
             committedEvents.Clear();
             limitBreakDamage = 0;
             partyActorIds.Clear();
@@ -112,7 +109,6 @@ internal sealed class EffectiveDamageLedger
             targetEffectiveHp.Clear();
             sourceDamage.Clear();
             ownerDamage.Clear();
-            ownerHealing.Clear();
             committedEvents.Clear();
             limitBreakDamage = 0;
         }
@@ -231,22 +227,13 @@ internal sealed class EffectiveDamageLedger
         }
     }
 
-    public bool TryResolveHealing(ActPlayerIdentity identity, out long healing)
-    {
-        ArgumentNullException.ThrowIfNull(identity);
-        lock (syncRoot)
-        {
-            healing = ownerHealing.GetValueOrDefault(FormatActorId(identity.EntityId));
-            return encounterActive;
-        }
-    }
-
     public bool TryResolveLimitBreakDamage(out long damage)
     {
         lock (syncRoot)
         {
             damage = limitBreakDamage;
-            return encounterActive;
+            // Without action metadata, only ACT can supply the Limit Break total.
+            return encounterActive && isLimitBreakAction is not null;
         }
     }
 
@@ -294,9 +281,10 @@ internal sealed class EffectiveDamageLedger
     {
         var periodicChanged = FlushPeriodicEffectsUnsafe(timestamp);
         PruneNormalizedCandidatesUnsafe(timestamp);
+        if (fields[0] is "21" or "22")
+            QueueActionEffectsUnsafe(timestamp, fields);
         var lineChanged = fields[0] switch
         {
-            "21" or "22" => ObserveActionEffectUnsafe(timestamp, fields),
             "24" => ObservePeriodicEffectUnsafe(timestamp, fields),
             "37" => ObserveEffectResultUnsafe(fields),
             _ => false,
@@ -304,11 +292,11 @@ internal sealed class EffectiveDamageLedger
         return periodicChanged || lineChanged;
     }
 
-    private bool ObserveActionEffectUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
+    private void QueueActionEffectsUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
     {
         if (fields.Count < 46)
         {
-            return false;
+            return;
         }
 
         var sourceId = NormalizeActorId(fields[2]);
@@ -318,7 +306,7 @@ internal sealed class EffectiveDamageLedger
             : ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
         if (!IsPartyOwnedUnsafe(sourceId, ownerId))
         {
-            return false;
+            return;
         }
 
         var actionId = uint.TryParse(
@@ -338,23 +326,8 @@ internal sealed class EffectiveDamageLedger
             pendingActions.Add(key, queue);
         }
 
-        var healingChanged = false;
         for (var effectIndex = 8; effectIndex < 24; effectIndex += 2)
         {
-            if (FfxivActionEffectDecoder.TryDecodeHealing(
-                    fields[effectIndex],
-                    fields[effectIndex + 1],
-                    out var healing,
-                    out _) && healing > 0)
-            {
-                if (!isLimitBreak)
-                {
-                    AddHealingUnsafe(sourceId, fields[3], ownerId, targetId, healing);
-                    healingChanged = true;
-                }
-                continue;
-            }
-
             if (!FfxivActionEffectDecoder.TryDecodeDamage(
                     fields[effectIndex],
                     fields[effectIndex + 1],
@@ -386,7 +359,6 @@ internal sealed class EffectiveDamageLedger
         {
             pendingActions.Remove(key);
         }
-        return healingChanged;
     }
 
     private bool ObserveEffectResultUnsafe(IReadOnlyList<string> fields)
@@ -453,18 +425,6 @@ internal sealed class EffectiveDamageLedger
             return false;
         }
 
-        if (string.Equals(fields[4], "HoT", StringComparison.Ordinal))
-        {
-            var sourceId = NormalizeActorId(fields[17]);
-            var ownerId = ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
-            if (rawAmount <= 0 || !IsPartyOwnedUnsafe(sourceId, ownerId))
-            {
-                return false;
-            }
-
-            AddHealingUnsafe(sourceId, fields[18], ownerId, NormalizeActorId(fields[2]), rawAmount);
-            return true;
-        }
         if (!string.Equals(fields[4], "DoT", StringComparison.Ordinal))
         {
             return false;
@@ -617,21 +577,6 @@ internal sealed class EffectiveDamageLedger
         // Downstream metrics consume this immutable decision instead of reclassifying
         // the parser swing and silently diverging from the authoritative totals.
         committedEvents.Add(item);
-    }
-
-    private void AddHealingUnsafe(
-        string sourceId,
-        string sourceName,
-        string ownerId,
-        string targetId,
-        long amount)
-    {
-        if (!IncludesEventUnsafe(sourceId, ownerId, targetId)) return;
-        var sourceKey = ActorKey(sourceId, sourceName);
-        var ownerKey = !string.IsNullOrWhiteSpace(ownerId)
-            ? NormalizeActorId(ownerId)
-            : sourceKey;
-        ownerHealing[ownerKey] = ownerHealing.GetValueOrDefault(ownerKey) + amount;
     }
 
     private bool IncludesEventUnsafe(string sourceId, string ownerId, string targetId)

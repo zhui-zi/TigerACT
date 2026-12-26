@@ -2,8 +2,6 @@ using TigerACT.Infrastructure.Storage;
 
 namespace TigerACT.Encounters;
 
-// One pull of a duty for duty progression. ACT encounters carry neither phases nor clear/wipe,
-// so ProgressionTracker samples them from the game while the pull runs (see there for how).
 public sealed record ProgressionPull(
     uint TerritoryId,
     string DutyName,
@@ -14,22 +12,22 @@ public sealed record ProgressionPull(
     double BossHpFraction,
     string? WipeCast,
     double? FirstDeathSeconds,
-    // FFLogs' phase for the fights FflogsPhases knows; 0 elsewhere and in files from before it.
     int FflogsPhase = 0)
 {
-    // Elsewhere each main boss met in order is a phase; a pull that saw none still counts as phase 1.
     public int Phase => FflogsPhase > 0 ? FflogsPhase : Math.Max(1, Bosses.Count);
-
-    public string? LastBoss => Bosses.Count > 0 ? Bosses[^1] : null;
-
-    // How far into the current phase the party got (the boss HP already taken off).
+    public string? LastBoss => Bosses.Count == 0 ? null : Bosses[^1];
     public double PhaseFraction => Cleared ? 1 : Math.Clamp(1 - BossHpFraction, 0, 1);
-
     public double Progress => Phase - 1 + PhaseFraction;
+
+    internal static ProgressionPull[] Chronological(ProgressionPull[] pulls)
+    {
+        for (var i = 1; i < pulls.Length; i++)
+            if (pulls[i].StartTime < pulls[i - 1].StartTime)
+                return pulls.OrderBy(pull => pull.StartTime).ToArray();
+        return pulls;
+    }
 }
 
-// A wipe cause shown under common wipe causes: the boss cast right before the first death, or
-// (when nothing was cast) the boss and roughly how much HP it had left.
 internal sealed record WipePoint(int Phase, string? Cast, string? Boss, int HpBucket, int Count);
 
 internal sealed record DutyProgress(
@@ -42,107 +40,191 @@ internal sealed record DutyProgress(
     IReadOnlyList<WipePoint> WipePoints)
 {
     public ProgressionPull Best => Pulls[BestIndex];
-
     public DateTimeOffset LastPull => Pulls[^1].EndTime;
 
     internal static IReadOnlyList<DutyProgress> Summarize(IReadOnlyList<ProgressionPull> pulls)
-        => pulls
-            .GroupBy(pull => pull.TerritoryId)
-            .Select(group => Create(group.OrderBy(pull => pull.StartTime).ToArray()))
-            .OrderByDescending(duty => duty.LastPull)
-            .ToArray();
-
-    private static DutyProgress Create(ProgressionPull[] pulls)
     {
-        var best = 0;
-        for (var index = 1; index < pulls.Length; index++)
-            if (pulls[index].Progress >= pulls[best].Progress) best = index;
-        static (int Phase, string? Cast, string? Boss, int Hp) Cause(ProgressionPull pull)
-            => pull.WipeCast is { Length: > 0 } cast
-                ? (pull.Phase, cast, null, 0)
-                : (pull.Phase, null, pull.LastBoss, HpBucket(pull.BossHpFraction));
-        var wipes = pulls
-            .Where(pull => !pull.Cleared)
-            .GroupBy(Cause)
-            .Select(group => new WipePoint(group.Key.Phase, group.Key.Cast, group.Key.Boss, group.Key.Hp, group.Count()))
-            .OrderByDescending(point => point.Count)
-            .ThenByDescending(point => point.Phase)
-            .Take(3)
-            .ToArray();
-        return new DutyProgress(
-            pulls[0].TerritoryId,
-            pulls[^1].DutyName,
-            pulls,
-            pulls.Max(pull => pull.Phase),
-            pulls.Any(pull => pull.Cleared),
-            best,
-            wipes);
+        var summaries = new List<DutyProgress>();
+        foreach (var group in pulls.GroupBy(pull => pull.TerritoryId))
+        {
+            var attempts = ProgressionPull.Chronological(group.ToArray());
+            var best = 0;
+            var bestProgress = attempts[0].Progress;
+            var highestPhase = 1;
+            var cleared = false;
+            var counts = new Dictionary<(int Phase, string? Cast, string? Boss, int Hp), int>();
+            for (var index = 0; index < attempts.Length; index++)
+            {
+                var attempt = attempts[index];
+                highestPhase = Math.Max(highestPhase, attempt.Phase);
+                // Later pulls win ties at equal progress.
+                var progress = attempt.Progress;
+                if (progress >= bestProgress)
+                {
+                    best = index;
+                    bestProgress = progress;
+                }
+                if (attempt.Cleared)
+                {
+                    cleared = true;
+                    continue;
+                }
+
+                (int, string?, string?, int) key = string.IsNullOrEmpty(attempt.WipeCast)
+                    ? (attempt.Phase, null, attempt.LastBoss, HpBucket(attempt.BossHpFraction))
+                    : (attempt.Phase, attempt.WipeCast, null, 0);
+                counts.TryGetValue(key, out var count);
+                counts[key] = count + 1;
+            }
+
+            var common = counts.OrderByDescending(pair => pair.Value)
+                .ThenByDescending(pair => pair.Key.Phase)
+                .Take(3)
+                .Select(pair => new WipePoint(pair.Key.Phase, pair.Key.Cast, pair.Key.Boss, pair.Key.Hp, pair.Value))
+                .ToArray();
+            summaries.Add(new(group.Key, attempts[^1].DutyName, attempts, highestPhase, cleared, best, common));
+        }
+
+        return summaries.OrderByDescending(summary => summary.LastPull).ToArray();
     }
 
-    // Nearest 10 % of boss HP left, so wipes a few percent apart land in the same row.
     internal static int HpBucket(double fraction) => (int)Math.Round(Math.Clamp(fraction, 0, 1) * 10) * 10;
 
     internal double AverageProgress(IEnumerable<ProgressionPull> pulls)
-        => pulls.Select(pull => pull.Cleared ? MaxPhase : pull.Progress).DefaultIfEmpty(0).Average();
+    {
+        var sum = 0d;
+        var count = 0;
+        foreach (var pull in pulls)
+        {
+            sum += pull.Cleared ? MaxPhase : pull.Progress;
+            count++;
+        }
+
+        return count == 0 ? 0 : sum / count;
+    }
 }
 
-public sealed class ProgressionStore
+public sealed class ProgressionStore(
+    JsonFileStore jsonStore,
+    string path,
+    Func<ProgressionPull, ProgressionPull>? upgrade = null)
 {
-    // Weeks of nightly progression stay well under this; the oldest pulls go first.
     internal const int MaximumPulls = 3000;
-
-    private readonly JsonFileStore jsonStore;
-    private readonly string path;
+    private const ConfigureAwaitOptions RunAfter = ConfigureAwaitOptions.ForceYielding | ConfigureAwaitOptions.SuppressThrowing;
     private readonly object gate = new();
+    private Task tail = Task.CompletedTask;
     private ProgressionPull[] pulls = [];
-    private Task pendingSave = Task.CompletedTask;
+    // Only the serialized file operations access this snapshot. UI updates may run ahead of it.
+    private ProgressionPull[]? queued;
+    private volatile bool storageUnavailable;
+    internal bool StorageUnavailable => storageUnavailable;
+    private string PendingPath => path + ".pending";
+    private long additions;
+    private int version;
 
-    // Brings pulls saved by an older version up to date as they load (see FflogsPhases.Restore).
-    private readonly Func<ProgressionPull, ProgressionPull> upgrade;
-
-    public ProgressionStore(JsonFileStore jsonStore, string path, Func<ProgressionPull, ProgressionPull>? upgrade = null)
-    {
-        this.jsonStore = jsonStore;
-        this.path = path;
-        this.upgrade = upgrade ?? (pull => pull);
-    }
-
-    // The UI reads this every frame, so it is an immutable snapshot swapped on change.
     public IReadOnlyList<ProgressionPull> Pulls => Volatile.Read(ref pulls);
+    public int Version => Volatile.Read(ref version);
 
-    public int Version { get; private set; }
-
-    public async Task LoadAsync(CancellationToken cancellationToken)
+    public Task LoadAsync(CancellationToken cancellationToken)
     {
-        var loaded = await jsonStore.ReadAsync<List<ProgressionPull>>(path, cancellationToken).ConfigureAwait(false);
-        if (loaded is null) return;
-        lock (gate)
-        {
-            Volatile.Write(ref pulls, loaded.OrderBy(pull => pull.StartTime).TakeLast(MaximumPulls).Select(upgrade).ToArray());
-            Version++;
-        }
+        lock (gate) return tail = RestoreAsync(tail, additions, cancellationToken);
     }
 
     public void Add(ProgressionPull pull)
     {
-        ProgressionPull[] next;
         lock (gate)
         {
-            next = pulls.Append(pull).TakeLast(MaximumPulls).ToArray();
-            Volatile.Write(ref pulls, next);
-            Version++;
-            // Saves run one after another so an older list never overwrites a newer one.
-            var previous = pendingSave;
-            pendingSave = Task.Run(async () =>
-            {
-                try { await previous.ConfigureAwait(false); } catch { }
-                await jsonStore.WriteAsync(path, next, CancellationToken.None).ConfigureAwait(false);
-            });
+            additions++;
+            Publish(Append(pulls, pull));
+            tail = WriteAsync(tail, pull, additions);
         }
     }
 
     public Task FlushAsync()
     {
-        lock (gate) return pendingSave;
+        lock (gate) return tail;
+    }
+
+    private static ProgressionPull[] Append(ProgressionPull[] source, ProgressionPull next)
+    {
+        var keep = Math.Min(source.Length, MaximumPulls - 1);
+        var result = new ProgressionPull[keep + 1];
+        source.AsSpan(source.Length - keep).CopyTo(result);
+        result[^1] = next;
+        return result;
+    }
+
+    private void Publish(ProgressionPull[] snapshot)
+    {
+        Volatile.Write(ref pulls, snapshot);
+        Interlocked.Increment(ref version);
+    }
+
+    private async Task RestoreAsync(Task previous, long atStart, CancellationToken token)
+    {
+        await previous.ConfigureAwait(RunAfter);
+        try { await ReadHistoryAsync(atStart, token).ConfigureAwait(false); }
+        catch
+        {
+            storageUnavailable = true;
+            throw;
+        }
+    }
+
+    private async Task ReadHistoryAsync(long atStart, CancellationToken token)
+    {
+        queued = null;
+        var saved = await ReadPullsAsync(path, token).ConfigureAwait(false);
+        var pending = await ReadPullsAsync(PendingPath, token).ConfigureAwait(false);
+        if (pending.Length > 0)
+            saved = saved.Concat(pending).DistinctBy(p => (p.TerritoryId, p.StartTime, p.EndTime)).ToArray();
+
+        var restored = ProgressionPull.Chronological(saved);
+        if (restored.Length > MaximumPulls) restored = restored[^MaximumPulls..];
+        if (upgrade is not null)
+            for (var i = 0; i < restored.Length; i++) restored[i] = upgrade(restored[i]);
+
+        if (pending.Length > 0)
+        {
+            await jsonStore.WriteAsync(path, restored, token).ConfigureAwait(false);
+            File.Delete(PendingPath);
+        }
+        queued = restored;
+        storageUnavailable = false;
+        lock (gate)
+        {
+            // A pull can finish while the initial read is still in flight.
+            var extra = (int)Math.Min(additions - atStart, pulls.Length);
+            Publish(extra == 0 ? restored : restored.Concat(pulls.TakeLast(extra)).TakeLast(MaximumPulls).ToArray());
+        }
+    }
+
+    private async Task<ProgressionPull[]> ReadPullsAsync(string file, CancellationToken token)
+    {
+        var data = await jsonStore.ReadAsync<ProgressionPull[]>(file, token).ConfigureAwait(false) ?? [];
+        if (data.Any(p => p is null || p.StartTime == default || p.DutyName is null ||
+            p.Bosses?.All(name => name is not null) != true))
+            throw new System.Text.Json.JsonException("Invalid progression data.");
+        return data;
+    }
+
+    private async Task WriteAsync(Task previous, ProgressionPull pull, long sequence)
+    {
+        await previous.ConfigureAwait(RunAfter);
+        try
+        {
+            if (queued is null) await ReadHistoryAsync(sequence - 1, CancellationToken.None).ConfigureAwait(false);
+            // Reuse the published snapshot unless a later pull has already arrived.
+            lock (gate) queued = sequence == additions ? pulls : Append(queued!, pull);
+            await jsonStore.WriteAsync(path, queued, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            queued = null;
+            storageUnavailable = true;
+            var pending = await ReadPullsAsync(PendingPath, CancellationToken.None).ConfigureAwait(false);
+            await jsonStore.WriteAsync(PendingPath, Append(pending, pull), CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
     }
 }

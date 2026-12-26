@@ -72,14 +72,12 @@ public static class EncounterTextExporter
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(text);
 
-        var target = ResolveLeafEncounter(encounter);
-        var useHealing = preset == EncounterExportPreset.HealerSummary ||
-                         (preset != EncounterExportPreset.SelfOnly &&
-                          MeterSortModeOptions.Normalize(settings.SortMode) == MeterSortMode.Hps);
-        var sortMode = useHealing ? MeterSortMode.Hps : MeterSortMode.Dps;
-        var durationSeconds = useHealing
-            ? Math.Max(1.0, target.Duration.TotalSeconds)
-            : Math.Max(1.0, target.EffectiveDuration.TotalSeconds);
+        var target = EncounterHistoryRules.DisplayRecord(encounter);
+        var sortMode = preset == EncounterExportPreset.HealerSummary
+            ? MeterSortMode.Hps : MeterSortModeOptions.Normalize(settings.SortMode);
+        var useHealing = sortMode == MeterSortMode.Hps;
+        var span = sortMode == MeterSortMode.Dps ? target.EffectiveDuration : target.Duration;
+        var durationSeconds = Math.Max(1.0, span.TotalSeconds);
         var ordered = EncounterWindow.OrderCombatantsForDisplay(target, durationSeconds, sortMode, settings.DpsMetric);
         if (preset == EncounterExportPreset.HealerSummary)
         {
@@ -92,39 +90,45 @@ public static class EncounterTextExporter
 
         var title = SanitizeInline(ResolveTitle(target, localizeZoneName, text));
         var zone = SanitizeInline(localizeZoneName?.Invoke(target.TerritoryId, target.ZoneName) ?? target.ZoneName);
-        var duration = FormatDuration(useHealing ? target.Duration : target.EffectiveDuration);
-        var metricLabel = useHealing ? "HPS" : FormatDpsMetricLabel(settings.DpsMetric);
-        var teamRate = useHealing
-            ? target.TotalHealing / durationSeconds
-            : target.TotalDamage / durationSeconds;
-        var totalAmount = Math.Max(1L, useHealing ? target.TotalHealing : target.TotalDamage);
+        var duration = FormatDuration(span);
+        var metricLabel = sortMode switch
+        {
+            MeterSortMode.Hps => "HPS",
+            MeterSortMode.Taken => "DTPS",
+            _ => FormatDpsMetricLabel(settings.DpsMetric),
+        };
+        long Amount(Combatant player) => sortMode switch
+        {
+            MeterSortMode.Hps => player.TotalHealing,
+            MeterSortMode.Taken => player.TotalDamageTaken,
+            _ => player.TotalDamage,
+        };
+        var totalAmount = target.Combatants.Sum(Amount);
+        var teamRate = totalAmount / durationSeconds;
+        double Share(Combatant player) => Amount(player) * 100.0 / Math.Max(1L, totalAmount);
 
         if (preset == EncounterExportPreset.SelfOnly)
         {
-            var self = ordered.FirstOrDefault(static c => c.IsLocalPlayer) ?? ordered.FirstOrDefault();
+            var self = ordered.FirstOrDefault(static c => c.IsLocalPlayer);
             if (self is null)
             {
-                return $"[{title} ({duration})] {text.Get("暂无玩家数据", "No player data")}";
+                return $"[{title} ({duration})] {text.Get("未识别本人", "Local player not identified")}";
             }
 
-            var selfHps = MeterSortModeOptions.Normalize(settings.SortMode) == MeterSortMode.Hps;
-            var selfSeconds = selfHps ? Math.Max(1.0, target.Duration.TotalSeconds) : Math.Max(1.0, target.EffectiveDuration.TotalSeconds);
-            var selfRate = EncounterWindow.ResolveRate(self, selfSeconds, settings.SortMode, settings.DpsMetric);
-            var selfTotal = Math.Max(1L, selfHps ? target.TotalHealing : target.TotalDamage);
-            var selfShare = (selfHps ? self.TotalHealing : self.TotalDamage) * 100.0 / selfTotal;
+            var selfRate = EncounterWindow.ResolveRate(self, durationSeconds, sortMode, settings.DpsMetric);
+            var selfShare = Share(self);
             var selfName = FormatPlayerLabel(self, target.Combatants, settings, text);
-            var selfMetric = selfHps ? "HPS" : FormatDpsMetricLabel(settings.DpsMetric);
             var sb = new StringBuilder();
             sb.Append('[').Append(title).Append(" (").Append(duration).Append(")] ")
               .Append(selfName).Append(": ")
-              .Append(selfMetric).Append(' ').Append(FormatRate(selfRate))
+              .Append(metricLabel).Append(' ').Append(FormatRate(selfRate))
               .Append(" (").Append(selfShare.ToString("0.0", CultureInfo.InvariantCulture)).Append("%)");
-            if (selfHps && self.TotalHealing > 0)
+            if (useHealing && self.TotalHealing > 0)
             {
                 sb.Append(" · ").Append(text.Get("过量", "OH")).Append(' ')
                   .Append(self.OverhealPercent.ToString("0.0", CultureInfo.InvariantCulture)).Append('%');
             }
-            else if (self.DamageHits > 0)
+            else if (sortMode == MeterSortMode.Dps && self.DamageHits > 0)
             {
                 var crit = Math.Clamp(self.CriticalHits, 0, self.DamageHits) * 100.0 / self.DamageHits;
                 var dh = Math.Clamp(self.DirectHits, 0, self.DamageHits) * 100.0 / self.DamageHits;
@@ -149,7 +153,7 @@ public static class EncounterTextExporter
                 var isLb = MeterService.IsLimitBreak(c);
                 var rankLabel = isLb ? "LB" : (++rank).ToString(CultureInfo.InvariantCulture);
                 var rate = EncounterWindow.ResolveRate(c, durationSeconds, sortMode, settings.DpsMetric);
-                var share = (useHealing ? c.TotalHealing : c.TotalDamage) * 100.0 / totalAmount;
+                var share = Share(c);
                 renderedRows.Add(RenderRowTemplate(rowTpl, target, c, rankLabel, rate, share, durationSeconds, settings, text));
             }
 
@@ -179,7 +183,7 @@ public static class EncounterTextExporter
                 var isLb = MeterService.IsLimitBreak(c);
                 var rankLabel = isLb ? "LB" : (++rank).ToString(CultureInfo.InvariantCulture);
                 var rate = EncounterWindow.ResolveRate(c, durationSeconds, sortMode, settings.DpsMetric);
-                var share = (useHealing ? c.TotalHealing : c.TotalDamage) * 100.0 / totalAmount;
+                var share = Share(c);
                 var name = FormatPlayerLabel(c, target.Combatants, settings, text);
                 sb.Append(rankLabel).Append(". ").Append(name)
                   .Append("  ").Append(FormatRate(rate))
@@ -192,7 +196,7 @@ public static class EncounterTextExporter
                           .Append(c.OverhealPercent.ToString("0.0", CultureInfo.InvariantCulture)).Append('%');
                     }
                 }
-                else if (c.DamageHits > 0)
+                else if (sortMode == MeterSortMode.Dps && c.DamageHits > 0)
                 {
                     var crit = Math.Clamp(c.CriticalHits, 0, c.DamageHits) * 100.0 / c.DamageHits;
                     var dh = Math.Clamp(c.DirectHits, 0, c.DamageHits) * 100.0 / c.DamageHits;
@@ -220,7 +224,7 @@ public static class EncounterTextExporter
             var isLb = MeterService.IsLimitBreak(c);
             var rankLabel = isLb ? "LB" : (++summaryRank).ToString(CultureInfo.InvariantCulture);
             var rate = EncounterWindow.ResolveRate(c, durationSeconds, sortMode, settings.DpsMetric);
-            var share = (useHealing ? c.TotalHealing : c.TotalDamage) * 100.0 / totalAmount;
+            var share = Share(c);
             var name = FormatPlayerLabel(c, target.Combatants, settings, text);
             var part = $"{rankLabel}. {name} {FormatCompact(rate)} ({share:0.0}%)";
             if (preset == EncounterExportPreset.HealerSummary && c.TotalHealing > 0)
@@ -379,9 +383,6 @@ public static class EncounterTextExporter
 
         return $"{job} {displayName}";
     }
-
-    private static Encounter ResolveLeafEncounter(Encounter encounter)
-        => encounter.SegmentRecords.Count > 0 ? encounter.SegmentRecords[^1] : encounter;
 
     private static string ResolveTitle(
         Encounter encounter,

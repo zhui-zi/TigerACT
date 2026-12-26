@@ -110,7 +110,7 @@ public sealed partial class Plugin
                     ImGui.EndTable();
                 }
                 if (configuration.EncounterResetMode == EncounterResetMode.AfterCombat)
-                    Slider("等待时间", configuration.EncounterResetSeconds, 0, 120, v => configuration.EncounterResetSeconds = v, "%d 秒");
+                    Slider("等待时间", configuration.EncounterResetSeconds, 0, PluginConfiguration.MaximumDelaySeconds, v => configuration.EncounterResetSeconds = v, "%d 秒");
                 ImGui.EndDisabled();
             }
         }
@@ -136,7 +136,7 @@ public sealed partial class Plugin
                 ImGui.Dummy(new Vector2(0, 3f * UiScale));
                 var limit = configuration.HistoryLimit;
                 FieldLabel("保留场次", 16f);
-                if (ImGui.SliderInt("##保留场次", ref limit, 1, 200, "%d 场")) configuration.HistoryLimit = limit;
+                if (ImGui.SliderInt("##保留场次", ref limit, 1, PluginConfiguration.MaximumHistoryLimit, "%d 场")) configuration.HistoryLimit = limit;
                 if (ImGui.IsItemDeactivatedAfterEdit())
                 {
                     SaveConfiguration();
@@ -146,7 +146,7 @@ public sealed partial class Plugin
             }
         }
 
-        using (var fusionCard = BeginCard("settings-fusion", "界面自动隐藏", "同时作用于输出悬浮窗、Cactbot 与自定义悬浮窗"))
+        using (var fusionCard = BeginCard("settings-fusion", "悬浮窗显示", "自动隐藏同时作用于输出悬浮窗、Cactbot 与自定义悬浮窗"))
         {
             if (fusionCard.Open)
             {
@@ -157,6 +157,15 @@ public sealed partial class Plugin
                     GameUiFusionPolicy.SyncDalamudUiHideFlags(services.PluginInterface.UiBuilder, fusion);
                 }
 
+                if (fusion.RenderMode == OverlayRenderMode.NativeInGame)
+                {
+                    Pick("网页帧率", fusion.OffscreenOverlayTargetFps, [(15, "15 FPS"), (30, "30 FPS"), (60, "60 FPS")],
+                        fps =>
+                        {
+                            fusion.OffscreenOverlayTargetFps = fps;
+                            actRuntime.ApplyGameUiFusionSettings();
+                        }, 10f);
+                }
                 if (BeginGrid("##global-fusion", 2, 15f))
                 {
                     ImGui.TableNextColumn();

@@ -140,6 +140,11 @@ public sealed partial class Plugin
 
     private async Task StartHostAsync(ActHostSupervisor host, bool manual, CancellationToken token)
     {
+        lock (hostStateLock)
+        {
+            if (hostZone is { } zone) host.PublishZone(zone.TerritoryId, zone.ZoneName);
+            if (hostCombatFinished is { } finished) host.PublishEncounter(finished);
+        }
         await parserResources.EnsureAsync(token).ConfigureAwait(false);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));

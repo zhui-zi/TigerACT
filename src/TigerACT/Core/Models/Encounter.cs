@@ -20,6 +20,13 @@ public sealed record Encounter(
 
     public bool IsImported { get; init; }
 
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    internal DateTime ImportedAtUtc { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsImportedDuty { get; init; }
+
     public uint? TerritoryId { get; init; }
 
     public TimeSpan? CombatDuration { get; init; }

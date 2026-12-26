@@ -4,125 +4,69 @@ namespace TigerACT.Core.State;
 
 public sealed class EncounterStateStore
 {
-    private readonly object syncRoot = new();
-    private EncounterSnapshot snapshot = EncounterSnapshot.Empty;
-    private Encounter? latestDisplayableEncounter;
-    private Encounter? latestParserDisplayableEncounter;
+    private readonly Lock gate = new();
+    private volatile EncounterSnapshot snapshot = EncounterSnapshot.Empty;
+    private Encounter? party;
+    private Encounter? parsed;
 
-    public EncounterSnapshot GetSnapshot()
-    {
-        lock (syncRoot)
-        {
-            return snapshot;
-        }
-    }
+    public EncounterSnapshot GetSnapshot() => snapshot;
 
     public Encounter? GetDisplayEncounter(bool parserView = false)
     {
-        lock (syncRoot)
+        lock (gate)
         {
             var current = snapshot.Current;
-            if (HasDisplayData(current, parserView))
-            {
-                return current;
-            }
+            if (parserView) return parsed ?? current;
+            if (party is not null) return party;
 
-            var retained = parserView ? latestParserDisplayableEncounter : latestDisplayableEncounter;
-            if (retained is not null)
-            {
-                return retained;
-            }
-
-            // With "Everyone" parsed, strangers fighting nearby open an encounter that holds none
-            // of the party. The party view has no row for it, so showing it only ran an empty
-            // timer over "waiting for player data"; the parse-scope view still lists those players.
-            return !parserView && HasOnlyOutsiderActivity(current) ? null : current;
+            // A nearby fight outside the party must not start the party timer.
+            return current?.ParsedPlayers is { } players &&
+                   players.Any(Active) && !current.Combatants.Any(Active) ? null : current;
         }
     }
-
-    private static bool HasOnlyOutsiderActivity(Encounter? encounter)
-        => encounter is { ParsedPlayers: { } parsed } &&
-           !encounter.Combatants.Any(static player => player.TotalDamage > 0 || player.TotalHealing > 0 || player.Deaths > 0) &&
-           parsed.Any(static player => player.TotalDamage > 0 || player.TotalHealing > 0 || player.Deaths > 0);
 
     public void Replace(Encounter? current, IReadOnlyList<Encounter> recent)
-    {
-        lock (syncRoot)
-        {
-            RememberDisplayableEncounter(current);
-            snapshot = new EncounterSnapshot(current, recent.ToArray(), DateTimeOffset.UtcNow);
-        }
-    }
+        => Publish(current, recent.ToArray());
 
-    public void UpdateCurrent(Encounter? current)
-    {
-        lock (syncRoot)
-        {
-            RememberDisplayableEncounter(current);
-            snapshot = snapshot with
-            {
-                Current = current,
-                CreatedAt = DateTimeOffset.UtcNow,
-            };
-        }
-    }
+    public void UpdateCurrent(Encounter? current) => Publish(current, null);
 
     public void UpdateRecent(IReadOnlyList<Encounter> recent)
     {
-        lock (syncRoot)
-        {
-            snapshot = snapshot with
-            {
-                Recent = recent.ToArray(),
-                CreatedAt = DateTimeOffset.UtcNow,
-            };
-        }
+        var copy = recent.ToArray();
+        lock (gate)
+            snapshot = new(snapshot.Current, copy, DateTimeOffset.UtcNow);
     }
 
     public void ResetCurrent()
     {
-        lock (syncRoot)
+        lock (gate)
         {
-            latestDisplayableEncounter = null;
-            latestParserDisplayableEncounter = null;
-            snapshot = snapshot with
-            {
-                Current = null,
-                CreatedAt = DateTimeOffset.UtcNow,
-            };
+            party = parsed = null;
+            snapshot = new(null, snapshot.Recent, DateTimeOffset.UtcNow);
         }
     }
 
-    private void RememberDisplayableEncounter(Encounter? encounter)
+    private void Publish(Encounter? current, Encounter[]? recent)
     {
-        Remember(ref latestDisplayableEncounter, encounter, false);
-        Remember(ref latestParserDisplayableEncounter, encounter, true);
+        // Compute each view once per combat update, independently of UI frame rate.
+        var showParty = current is not null && (current.TotalDamage > 0 || current.TotalHealing > 0);
+        var showParsed = current is not null && (current.ParsedPlayers ?? current.Combatants).Any(HasOutput);
+        lock (gate)
+        {
+            var now = DateTimeOffset.UtcNow;
+            party = showParty ? current : Finish(party, current, now);
+            parsed = showParsed ? current : Finish(parsed, current, now);
+            snapshot = new(current, recent ?? snapshot.Recent, now);
+        }
     }
 
-    private static void Remember(ref Encounter? previous, Encounter? encounter, bool parserView)
+    private static Encounter? Finish(Encounter? last, Encounter? next, DateTimeOffset now)
     {
-        if (HasDisplayData(encounter, parserView))
-        {
-            previous = encounter;
-            return;
-        }
-
-        if (previous is not { IsActive: true } retained)
-        {
-            return;
-        }
-
-        var endTime = encounter?.Id == retained.Id && encounter.EndTime is { } completedAt
-            ? completedAt
-            : DateTimeOffset.UtcNow;
-        previous = retained with
-        {
-            EndTime = endTime < retained.StartTime ? retained.StartTime : endTime,
-        };
+        if (last is null || !last.IsActive) return last;
+        var end = next?.Id == last.Id ? next.EndTime ?? now : now;
+        return last with { EndTime = end < last.StartTime ? last.StartTime : end };
     }
 
-    private static bool HasDisplayData(Encounter? encounter, bool parserView = false)
-        => encounter is not null &&
-           (parserView ? (encounter.ParsedPlayers ?? encounter.Combatants).Any(player => player.TotalDamage > 0 || player.TotalHealing > 0)
-               : encounter.TotalDamage > 0 || encounter.TotalHealing > 0);
+    private static bool HasOutput(Combatant row) => row.TotalDamage > 0 || row.TotalHealing > 0;
+    private static bool Active(Combatant row) => row.Deaths > 0 || HasOutput(row);
 }

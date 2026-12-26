@@ -63,6 +63,13 @@ public enum MeterColumns
 public sealed class MeterSettings
 {
     internal const int DefaultWidth = 480;
+    internal const int MinimumFontPercent = 70;
+    internal const int MaximumFontPercent = 200;
+    internal const int MinimumOpacityPercent = 5;
+    internal const float DefaultOpacity = 0.83f;
+    internal const int MinimumRefreshMs = 50;
+    internal const int MaximumRefreshMs = 1000;
+    internal const int DefaultRefreshMs = 150;
     internal const int MinimumWidth = 280;
     internal const int MaximumWidth = 1080;
     internal const MeterColumns SupportColumns = MeterColumns.Effective | MeterColumns.Overheal |
@@ -78,9 +85,9 @@ public sealed class MeterSettings
     public bool ClickThroughWhenLocked { get; set; } = true;
     public bool AutoHideOutOfCombat { get; set; }
     public int AutoHideDelaySeconds { get; set; } = 10;
-    public float BackgroundOpacity { get; set; } = 0.83f;
+    public float BackgroundOpacity { get; set; } = DefaultOpacity;
     public float FontScale { get; set; } = 1;
-    public int RefreshIntervalMs { get; set; } = 150;
+    public int RefreshIntervalMs { get; set; } = DefaultRefreshMs;
     public DpsMetric DpsMetric { get; set; } = DpsMetric.EncDps;
     public MeterSortMode SortMode { get; set; }
     public PlayerIdentityMode PlayerIdentityMode { get; set; }

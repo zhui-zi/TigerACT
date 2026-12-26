@@ -46,19 +46,6 @@ internal static class ProfileTests
         if (next.Meter.Height != 282)
             throw new Exception("Existing profile was not returned directly");
 
-        var previousDefault = new PluginConfiguration { Version = 2, CactbotVoiceOnly = true };
-        previousDefault.Normalize();
-        if (previousDefault.CactbotVoiceOnly) throw new Exception("First Raidboss activation would be hidden");
-        var custom = previousDefault.GetOverlayWindowSettings("custom-test");
-        custom.DisplayName = "测试悬浮窗";
-        custom.SourceUrl = "https://example.com/overlay";
-        custom.ZoomFactor = 9f;
-        custom.AutoHideDelaySeconds = 999;
-        previousDefault.Normalize();
-        if (custom.ZoomFactor != 2.5f || custom.AutoHideDelaySeconds != 120)
-            throw new Exception("Overlay window settings were not clamped during Normalize");
-        if (!previousDefault.RemoveOverlayWindow("custom-test") || previousDefault.OverlayWindows.ContainsKey("custom-test"))
-            throw new Exception("RemoveOverlayWindow did not remove custom overlay");
-        Console.WriteLine("PASS  TigerACT fresh defaults, config reload, overlay placement and normalization");
+        Console.WriteLine("PASS  TigerACT profile loading, migration, settings and overlay placement");
     }
 }
