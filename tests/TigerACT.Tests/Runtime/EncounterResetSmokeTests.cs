@@ -1,0 +1,226 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using Advanced_Combat_Tracker;
+using Dalamud.Plugin.Services;
+using TigerACT.ActRuntime;
+using TigerACT.Plugin;
+using Newtonsoft.Json;
+using TigerACT.Core.State;
+using TigerACT.Encounters;
+using TigerACT.Infrastructure.Logging;
+using TigerACT.Infrastructure.Storage;
+using TigerACT.Parser;
+
+internal static class EncounterResetSmokeTests
+{
+    private static readonly DateTimeOffset At = new(2026, 9, 21, 12, 0, 0, TimeSpan.Zero);
+    private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Instance;
+
+    public static void Run()
+    {
+        RuntimeBoundaries();
+        Console.WriteLine("Statistics reset: independent ACT statistics, extension lifecycle and finalization lock order passed.");
+    }
+
+    private static void RuntimeBoundaries()
+    {
+        var previous = ActGlobals.oFormActMain;
+        ActGlobals.Init();
+        var form = (FormActMain)RuntimeHelpers.GetUninitializedObject(typeof(FormActMain)); GC.SuppressFinalize(form);
+        ActGlobals.oFormActMain = form;
+        typeof(FormActMain).GetField("inCombat", Flags)!.SetValue(form, true);
+        Advanced_Combat_Tracker.Resources.NotActMainFormatter.SetupEnvironment();
+        var inCombat = true;
+        var partyContinues = false;
+        ActPlayerIdentity[] roster = [new("Self", "", "PLD", true, false)];
+        try
+        {
+            using var runtime = new SelfHostedActRuntime(null!, DispatchProxy.Create<IPluginLog, MeterRuntimeLogProxy>(), null!,
+                () => true, () => "Self", () => roster, () => null, null!, DispatchProxy.Create<IFramework, NoOpPluginLogProxy>(), null!,
+                () => new(134, 0, EncounterMode.DutyAttempt, inCombat, false, false), null!, null!, null!, _ => null,
+                () => partyContinues, _ => new(), () => new Dictionary<string, HtmlOverlayWindowSettings>(), () => { },
+                () => false, (_, _) => false, getEncounterResetOptions: () => new(EncounterResetMode.AfterCombat, 5));
+            var snapshots = new List<(ActEncounterSnapshot Data, bool Finished)>();
+            var pluginEvents = new List<bool>(); var resets = 0;
+            runtime.EncounterChanged += (data, finished) => snapshots.Add((data, finished));
+            runtime.PluginCombatStateChanged += pluginEvents.Add;
+            runtime.StatisticsReset += _ => resets++;
+            runtime.UpdateFrameworkState(At);
+            var original = new EncounterData("Self", "Boss room", null!);
+            original.StartTimes.Add(At.LocalDateTime); original.Active = true;
+            void Hit(int seconds, long damage, int swingType = 2)
+            {
+                var swing = new MasterSwing(swingType, false, damage, At.AddSeconds(seconds).LocalDateTime, seconds, "Hit", "Self", "damage", "Boss");
+                original.AddCombatAction(swing);
+                typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!.Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+                Check(ReferenceEquals(swing.ParentEncounter, original), "Statistics changed the shared ACT action's owner.");
+            }
+            Hit(0, 100); Hit(2, 200); runtime.UpdateFrameworkState(At.AddSeconds(2));
+            var firstId = snapshots[^1].Data.Id;
+            inCombat = false; runtime.UpdateFrameworkState(At.AddSeconds(3));
+            partyContinues = true; runtime.UpdateFrameworkState(At.AddSeconds(10));
+            Check(resets == 0, "Local death reset the surviving party's statistics.");
+            partyContinues = false; runtime.UpdateFrameworkState(At.AddSeconds(11));
+            var eventsBeforeReset = pluginEvents.Count;
+            runtime.UpdateFrameworkState(At.AddSeconds(16));
+            Check(resets == 1 && snapshots[^1].Finished && snapshots[^1].Data.Combatants.Single().TotalDamage == 300,
+                "Timeout failed to finish the first statistics segment.");
+            Check(pluginEvents.Count == eventsBeforeReset && form.InCombat && original.Active,
+                "A statistics timeout changed shared ACT combat state or sent an extension combat event.");
+            inCombat = true; runtime.UpdateFrameworkState(At.AddSeconds(17));
+            Hit(18, 50); Hit(20, 25);
+            var next = snapshots[^1].Data.Combatants.Single();
+            Check(snapshots[^1].Data.Id != firstId && next.TotalDamage == 75 && next.HighestDamage == 50 && next.DamageHits == 2,
+                $"The new segment reused prior totals, hit maxima or counts: {JsonConvert.SerializeObject(next)}.");
+            Check(original.Items["SELF"].Damage == 375 && pluginEvents.All(finished => !finished), "Reset mutated original ACT data or ended an extension encounter.");
+            var encounterLock = typeof(SelfHostedActRuntime).GetField("encounterSync", Flags)!.GetValue(runtime)!;
+            Exception? endFailure = null;
+            var ending = new Thread(() =>
+            {
+                try { typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [original]); }
+                catch (Exception ex) { endFailure = ex; }
+            }) { IsBackground = true };
+            bool lockOrderCorrect;
+            lock (form.AfterCombatActionDataLock)
+            {
+                ending.Start();
+                Check(SpinWait.SpinUntil(() => (ending.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(2)),
+                    "ACT end did not reach the held action-data lock.");
+                // A snapshot already owns ActionDataLock; its next encounter lock
+                // must stay available while the end callback waits on that snapshot.
+                lockOrderCorrect = Monitor.TryEnter(encounterLock, TimeSpan.FromMilliseconds(200));
+                if (lockOrderCorrect) Monitor.Exit(encounterLock);
+            }
+            Check(ending.Join(TimeSpan.FromSeconds(2)), "The real ACT end deadlocked with a snapshot reader.");
+            if (endFailure is not null) throw endFailure;
+            Check(lockOrderCorrect, "Private ACT finalization inverted the snapshot lock order.");
+            Check(pluginEvents.Count(finished => finished) == 1 && snapshots[^1].Finished && snapshots[^1].Data.Combatants.Single().TotalDamage == 75,
+                "The real ACT end was lost or duplicated after a statistics reset.");
+
+            roster = [roster[0] with { EntityId = 0x10000001 }];
+            runtime.UpdateFrameworkState(At.AddSeconds(30));
+            VerifyLimitBreakFallback(runtime, roster[0], snapshots);
+            VerifyHealingSnapshots(runtime, snapshots);
+        }
+        finally { ActGlobals.oFormActMain = previous; }
+    }
+
+    private static void VerifyHealingSnapshots(SelfHostedActRuntime runtime,
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots)
+    {
+        foreach (var raw in new[] { false, true })
+        {
+            var start = At.AddSeconds(raw ? 60 : 40);
+            runtime.UpdateFrameworkState(start);
+            var fight = new EncounterData("Self", "Boss room", null!) { Active = true };
+            fight.StartTimes.Add(start.LocalDateTime);
+            void Swing(int offset, int type, long amount, string target)
+            {
+                var swing = new MasterSwing(type, false, amount, start.AddSeconds(offset).LocalDateTime,
+                    offset, "Skill", "Self", type == 3 ? "healing" : "damage", target);
+                fight.AddCombatAction(swing);
+                typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!
+                    .Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+            }
+
+            Swing(0, 2, 100, "Boss");
+            if (raw)
+            {
+                var at = start.AddSeconds(1);
+                var tick = $"24|{at:O}|10000001|Self|HoT|9E|1F4|800|1000|0|0|||0|0|0|0|10000001|Self|0";
+                typeof(SelfHostedActRuntime).GetMethod("OnBeforeLogLineRead", Flags)!
+                    .Invoke(runtime, [false, new LogLineEventArgs(tick, 24, at.LocalDateTime, "Boss room", true)]);
+            }
+            Swing(1, 3, 900, "Self");
+            Swing(2, 2, 100, "Boss");
+            Check(fight.Items["SELF"].Healed == 900, "ACT healing fixture mismatch.");
+            var live = snapshots[^1];
+            typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [fight]);
+            Check(!live.Finished && snapshots[^1].Finished, "Missing live or final healing snapshot.");
+            foreach (var data in new[] { live.Data, snapshots[^1].Data })
+            {
+                var expected = raw ? 500 : 900;
+                var member = data.Combatants.Single();
+                Check(member.TotalHealing == expected && member.TotalHealingTaken == expected &&
+                      member.TotalOverheal == (raw ? 300 : 0) && member.HealHits == 1 &&
+                      data.ParsedPlayers!.Single().TotalHealing == expected &&
+                      data.ActionSummaries.Single(s => s.Kind == ActActionSummaryKind.OutgoingHealing).TotalHealing == expected,
+                    "Live or final healing totals diverged from their skill breakdown.");
+            }
+        }
+    }
+
+    private static void VerifyLimitBreakFallback(SelfHostedActRuntime runtime, ActPlayerIdentity player,
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots)
+    {
+        var encounter = new EncounterData("Self", "Boss room", null!) { Active = true };
+        encounter.StartTimes.Add(At.AddSeconds(30).LocalDateTime);
+        void Hit(int second, string actor, long damage)
+        {
+            var swing = new MasterSwing(2, false, damage, At.AddSeconds(second).LocalDateTime, second,
+                actor == "Self" ? "Hit" : "Braver", actor, "damage", "Boss");
+            encounter.AddCombatAction(swing);
+            typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!.Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+        }
+
+        Hit(30, "Self", 50);
+        // Without the action table, the packet ledger attributes the same hit to the caster.
+        var ledger = (EffectiveDamageLedger)typeof(SelfHostedActRuntime).GetField("effectiveDamageLedger", Flags)!.GetValue(runtime)!;
+        var fields = Enumerable.Repeat(string.Empty, 46).ToArray();
+        "21|time|10000001|Self|AB|Braver|40000010|Boss|03|00640000".Split('|').CopyTo(fields, 0);
+        fields[24] = "1000";
+        fields[44] = "1234";
+        ledger.Observe(new ParsedLogLine(At.AddSeconds(31), fields));
+        ledger.ObserveRawLine(At.AddSeconds(31), "37|time|40000010|Boss|1234|900");
+        Check(ledger.TryResolveDamage(player, out var personal) && personal == 100, "Missing caster damage in the fixture.");
+        Hit(31, "Limit Break", 100);
+        encounter.SetAllies(encounter.Items.Values.Where(c => c.Name != "Boss").ToList());
+        typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [encounter]);
+        var result = snapshots[^1].Data;
+        Check(snapshots[^1].Finished && result.Combatants.Single(c => c.Name == "Limit Break").TotalDamage == 100 &&
+              result.Combatants.Single(c => c.Name == "Self").TotalDamage == 50 && result.ParsedPlayers!.Sum(c => c.TotalDamage) == 150,
+            "Party and parser totals must count the ACT Limit Break only once.");
+        Check(result.ActionSummaries.Sum(s => s.TotalDamage) == 150, "Limit Break attribution diverged in skill details.");
+    }
+
+    internal static async Task AdapterAsync(string testRoot)
+    {
+        foreach (var mode in Enum.GetValues<EncounterMode>())
+        {
+            var log = DispatchProxy.Create<IPluginLog, MeterRuntimeLogProxy>();
+            var framework = DispatchProxy.Create<IFramework, NoOpPluginLogProxy>();
+            var state = new EncounterModeSnapshot(134, 0, mode, true, false, false);
+            var config = new PluginConfiguration { EncounterResetMode = EncounterResetMode.AfterCombat, EncounterResetSeconds = 60 };
+            var paths = new PluginPaths(Path.Combine(testRoot, "reset-adapter-" + mode, "TigerACT"));
+            var store = new EncounterStateStore(); var logger = new PluginLogger(log);
+            await using var history = new EncounterService(new EncounterRepository(new JsonFileStore(), paths), store, config, logger, paths);
+            var runtime = new SelfHostedActRuntime(null!, log, null!, () => true, () => "Self", () => [], () => null,
+                null!, framework, null!, () => state, null!, null!, null!, _ => null, () => false, _ => new(),
+                () => new Dictionary<string, HtmlOverlayWindowSettings>(), () => { }, () => false, (_, _) => false);
+            await using var adapter = new IinactAdapter(runtime, logger, store, history, () => paths.CombatLogDirectory,
+                framework, () => state, () => true, () => true, getEncounterResetOptions: () => new(config.EncounterResetMode, config.EncounterResetSeconds));
+            ActEncounterSnapshot Snapshot(Guid id, int at, long damage, bool finished) => new(id, At.AddSeconds(at), finished ? At.AddSeconds(at + 5) : null,
+                "Room", "Boss", [new("Self", "Self", "PLD", true, damage, 0, 0)])
+                { EncounterMode = mode, CombatDuration = TimeSpan.FromSeconds(5), TerritoryId = 134 };
+            void Publish(ActEncounterSnapshot snapshot, bool finished) => typeof(SelfHostedActRuntime).GetMethod("DispatchEncounter", Flags)!.Invoke(runtime, [snapshot, finished, false]);
+            void Reset(int at) => ((Action<DateTimeOffset>)typeof(SelfHostedActRuntime).GetField("StatisticsReset", Flags)!.GetValue(runtime)!).Invoke(At.AddSeconds(at));
+            var first = Guid.NewGuid(); var second = Guid.NewGuid();
+            Publish(Snapshot(first, 0, 100, true), true); Publish(Snapshot(second, 20, 200, true), true);
+            Check(store.GetDisplayEncounter()!.TotalDamage == 300, $"{mode}: a short combat gap reset before the selected timeout.");
+            Reset(90);
+            Check(store.GetDisplayEncounter() is null && store.GetDisplayEncounter(true) is null, $"{mode}: expired statistics remained visible.");
+            Publish(Snapshot(Guid.NewGuid(), 100, 50, false), false);
+            Publish(Snapshot(first, 0, 100, true), true);
+            Check(store.GetDisplayEncounter()!.TotalDamage == 50, $"{mode}: a late old callback restored previous totals.");
+            Reset(170);
+            await history.DisposeAsync();
+            var recent = store.GetSnapshot().Recent;
+            Check(mode == EncounterMode.OpenWorld ? recent.Count == 2 && recent.Sum(item => item.TotalDamage) == 350
+                : recent.Count == 1 && recent[0].SegmentRecords.Count == 2 && recent[0].SegmentRecords.Sum(item => item.TotalDamage) == 350,
+                $"{mode}: reset discarded history or merged separate results.");
+        }
+        Console.WriteLine("Statistics adapter: all three encounter modes, short-gap accumulation, timeout clearing, late snapshots and per-reset history passed.");
+    }
+
+    private static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
+}

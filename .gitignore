@@ -1,0 +1,15 @@
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.nupkg
+*.snupkg
+*.zip
+artifacts/
+TestResults/
+dist/
+vendor/IINACT/external_dependencies/
+AGENTS.md
+DEVELOPMENT.md
