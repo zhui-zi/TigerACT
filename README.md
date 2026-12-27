@@ -4,11 +4,120 @@
   <img src="assets/icon.png" alt="TigerACT" width="128" height="128" />
 </p>
 
+<p align="center">
+  <a href="#简体中文">简体中文</a> · <a href="#english">English</a>
+</p>
+
+---
+
+## 简体中文
+
+面向 Dalamud API 15（Windows x64）的原生 ImGui 战斗统计、ACT 日志记录与扩展宿主插件，提供简体中文界面。
+
+主窗口、统计悬浮窗及悬浮窗控制项会自动跟随当前 Dalamud 主题；职业配色、统计悬浮窗透明度、Raidboss 播报与网页内容则保留各自样式。
+
+### 安装
+
+1. 打开 **卫月设置（Dalamud 设置）→ 实验性 → 自定义插件库**，添加以下地址：
+   ```text
+   https://raw.githubusercontent.com/zhui-zi/DalamudPlugins/main/pluginmaster.json
+   ```
+2. 停用其他游戏内 ACT 解析插件（如 IINACT）。如果外部 ACT 加载了 Deucalion，请先关闭外部 ACT 并重启游戏，再使用标准抓包模式。自动模式在检测到 Deucalion 已加载时会改用兼容抓包模式，兼容模式生成的日志无法上传至 FF Logs。
+3. 在插件安装器中搜索 **TigerACT** 并安装，随后输入 `/tigeract` 打开主界面。
+
+#### 运行要求
+
+- **Windows x64** 与 **Dalamud API 15**
+- **x64 .NET 10 Desktop Runtime**（用于 ACT 扩展、FF Logs 上传与 MCP）
+- **Microsoft Edge WebView2**（用于 Cactbot 与自定义网页悬浮窗）
+- 首次使用时需能够访问 GitHub 与 NuGet，以下载固定版本的解析器与扩展资源
+
+### 功能特性
+
+- **原生统计悬浮窗**：基于 ImGui 的悬浮窗，支持伤害、承伤、治疗、技能明细、截图用随机 NPC 匿名化、精简模式与鼠标穿透锁定。
+- **日志与回放**：记录 ACT Network 日志、追踪副本开荒进度，支持回放单个日志或单日志 ZIP 压缩包。历史索引缺失或损坏时会自动从有效的战斗快照重建；存储暂不可用时，新记录会暂存于 `.pending` 文件中等待写入。
+- **Cactbot 与网页悬浮窗**：内置 Cactbot（Raidboss 时间轴/播报及其他模块），并支持自定义 WebView2 悬浮窗与 OverlayPlugin 模板。网页捕获帧率可在设置中选择 15、30（默认）或 60 FPS。
+- **ACT 扩展**：按需启动的独立进程宿主，支持 Triggernometry、PostNamazu、Simulant、SilverDasher，以及手动导入第三方 `IActPluginV1` `.dll`/`.zip` 插件。托管更新失败且存在备份时，会自动回滚至先前的可用版本；若将回放日志行发送至触发器，回放结束后会自动重启宿主。
+- **TTS 与音频**：支持 Windows 语音合成与自定义音频输出设备路由。
+- **FF Logs**：国服 / 国际服默认以私密（Private）方式上传；从历史记录上传前需确认战斗、日志文件与可见性。实时记录（Live Logging）遇到步骤中断时会在当前报告内重试，并保留已确认的片段。统计悬浮窗与历史记录中的可选 DPS 百分位估算使用单独的 API 凭据，保存在本地插件配置中。
+
+#### 只读 MCP
+
+打开 **基础设置 → AI 接入（MCP）**，即可复制当前配置对应的 Codex 命令或 Antigravity 配置。
+移动插件目录或更改日志目录后，请刷新客户端配置。
+如需手动配置，可将本地 stdio 客户端指向解压后插件目录中的 `mcp\TigerACT.Mcp.exe`，并保持整个 `mcp` 文件夹完整。Codex 可执行：
+
+```powershell
+codex mcp add tigeract -- 'C:\Plugins\TigerACT\mcp\TigerACT.Mcp.exe'
+```
+
+Antigravity 可将以下配置合并至 `mcp_config.json` 并按实际路径调整：
+
+```json
+{
+  "mcpServers": {
+    "tigeract": { "command": "C:\\Plugins\\TigerACT\\mcp\\TigerACT.Mcp.exe", "args": [] }
+  }
+}
+```
+
+- `get_status` 返回实时连接状态与本地数据可用情况；`get_current_encounter` 要求插件在同一 Windows 用户及配置下运行。
+- `list_encounters` 按时间倒序返回单次开怪记录。可将 `encounter_id` 传入 `get_encounter`、`get_death_recap` 或 `get_action_summary`；后两者可通过 `player` 参数传入 `self` 或返回的匿名代号进行筛选。较早的记录可能仅保留汇总数据。
+- `get_progression` 会按所选页面归类常见灭团点，首次死亡附近的读条可作为时间轴线索。
+- `query_log` 按 `start_time` 与 `end_time`（带时区偏移的 ISO 8601 格式，跨度最长 1 小时）以及可选的角色代号与技能名筛选战斗事件。下结论前请先检查 `scan_truncated` 与 `has_more`。
+
+已保存的本地数据支持离线查询。服务端优先读取 XIVLauncherCN 配置，其次读取 XIVLauncher 配置。
+如需指定自定义本地路径，可使用启动参数 `--profile <TigerACT 配置目录绝对路径>` 与 `--log-directory <Network 日志目录绝对路径>`。
+默认使用稳定的匿名代号替代角色名，除非启动时附加 `--show-names`。客户端可能会将查询返回的数据发送给模型服务商。
+MCP 工具不会执行游戏命令、上传报告、修改设置或返回原始日志行。
+
+#### SilverDasher 分发说明
+
+SilverDasher 为闭源项目，其作者已直接授权本 TigerACT 发行版进行分发。该授权不可转让给衍生分支（fork）或第三方，且该插件不在 TigerACT 的 AGPL 许可证覆盖范围内。仅本发行版用户可使用其缓存进行安装与更新。
+
+开发者及自动化代理不得重新分发 SilverDasher、镜像或盗链其缓存、提取分发凭据，也不得将该服务用于构建、测试或其他项目。如有需要，请另行向作者申请授权并自行安排分发；测试请使用本地测试夹具（fixtures）。
+
+### 命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `/tigeract` | 切换主窗口显示 |
+| `/tigeract meter` | 切换战斗统计悬浮窗 |
+| `/tigeract history` | 查看战斗历史、开荒进度与日志回放 |
+| `/tigeract logs` | 打开 ACT 日志目录 |
+| `/tigeract fflogs` | 打开 FF Logs 上传与实时记录 |
+| `/tigeract cactbot` | 配置 Cactbot 模块与布局 |
+| `/tigeract overlays` | 管理自定义 ACT 网页 / HTML 悬浮窗 |
+| `/tigeract tts` | 配置语音播报与音频输出 |
+| `/tigeract plugins` | 管理与配置 ACT 扩展插件 |
+| `/tigeract clear` | 切回实时数据并重置当前战斗 |
+
+### 构建
+
+需要 PowerShell 7.3+、.NET 10 SDK 及 Dalamud API 15 开发文件。
+
+```powershell
+./build.ps1
+./build.ps1 -TestGroup unit
+./build.ps1 -Coverage
+./build.ps1 -DalamudPath 'C:\path\to\Hooks\dev' -Test
+```
+
+`-Test` 会运行 xUnit 与 Release 集成检查；`-Coverage` 会将单元测试覆盖率报告输出至 `artifacts/coverage/coverage.cobertura.xml`。
+
+### 许可证
+
+基于 [GNU AGPL-3.0](LICENSE) 开源；第三方组件各自保留其原有许可证。
+
+---
+
+## English
+
 A native ImGui combat meter, ACT log recorder, and extension host for Dalamud API 15 (Windows x64), with a Simplified Chinese interface.
 
 The main window, meter, and overlay controls follow the active Dalamud theme. Job colors, meter opacity, Raidboss alerts, and web content retain their own styling.
 
-## Install
+### Install
 
 1. Open **Dalamud Settings → Experimental → Custom Plugin Repositories** and add:
    ```text
@@ -17,14 +126,14 @@ The main window, meter, and overlay controls follow the active Dalamud theme. Jo
 2. Disable other in-game ACT parsers (such as IINACT). If external ACT loaded Deucalion, close external ACT and restart the game before using standard capture. Automatic mode uses fallback capture while Deucalion is loaded. Fallback logs cannot be uploaded to FF Logs.
 3. Search for **TigerACT** in the Plugin Installer, install it, and run `/tigeract`.
 
-### Requirements
+#### Requirements
 
 - **Windows x64** and **Dalamud API 15**
 - **x64 .NET 10 Desktop Runtime** (for ACT extensions, FF Logs upload and MCP)
 - **Microsoft Edge WebView2** (for Cactbot and custom web overlays)
 - Access to GitHub and NuGet on first use to download pinned parser and extension assets
 
-## Features
+### Features
 
 - **Native Meter**: ImGui overlay with damage, damage taken, healing, skill breakdowns, random NPC aliases for screenshots, compact mode, and click-through lock.
 - **Logs & Replay**: Records ACT Network logs, tracks progression, and replays logs or single-log ZIP archives. Missing or damaged history indexes rebuild from valid fight snapshots. New records wait in `.pending` files while storage is unavailable.
@@ -33,7 +142,7 @@ The main window, meter, and overlay controls follow the active Dalamud theme. Jo
 - **TTS & Audio**: Windows speech synthesis and configurable audio output routing.
 - **FF Logs**: CN/Global uploads are private by default. Confirm the fight, log file, and visibility before uploading from history. Live logging retries interrupted steps within the current report and keeps confirmed segments. Optional DPS percentile estimates in the meter and history use separate API credentials stored in the local plugin configuration.
 
-### Read-only MCP
+#### Read-only MCP
 
 Open **Basic Settings → AI Integration (MCP)** to copy the Codex command or Antigravity configuration for this profile.
 Refresh the client configuration after moving the plugin or changing the log directory.
@@ -65,13 +174,13 @@ Use startup arguments `--profile <absolute TigerACT profile directory>` and
 Names use stable aliases unless started with `--show-names`. The client can send returned data to its model provider.
 Tools cannot execute game commands, upload reports, change settings or return raw log lines.
 
-### SilverDasher distribution
+#### SilverDasher distribution
 
 SilverDasher is closed source. Its author directly authorized this TigerACT distribution. The authorization does not transfer to forks or third parties. The plugin is outside TigerACT's AGPL license. Only users of this distribution may use its cache for installation and updates.
 
 Developers and automated agents must not redistribute SilverDasher, mirror or hotlink the cache, extract distribution credentials, or use the service for builds, tests or other projects. Obtain separate permission from the author and arrange your own distribution. Use local fixtures for tests.
 
-## Commands
+### Commands
 
 | Command | Action |
 | --- | --- |
@@ -86,7 +195,7 @@ Developers and automated agents must not redistribute SilverDasher, mirror or ho
 | `/tigeract plugins` | Manage and configure ACT extensions |
 | `/tigeract clear` | Return to live data and reset the current encounter |
 
-## Build
+### Build
 
 Requires PowerShell 7.3+, the .NET 10 SDK, and Dalamud API 15 development files.
 
@@ -99,6 +208,6 @@ Requires PowerShell 7.3+, the .NET 10 SDK, and Dalamud API 15 development files.
 
 `-Test` runs xUnit and the release integration checks. `-Coverage` writes the unit test report to `artifacts/coverage/coverage.cobertura.xml`.
 
-## License
+### License
 
 Licensed under [GNU AGPL-3.0](LICENSE). Third-party components retain their respective licenses.
