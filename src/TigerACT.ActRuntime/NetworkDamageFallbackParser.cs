@@ -86,7 +86,8 @@ internal static class NetworkDamageFallbackParser
         out NetworkDamageFallbackEvent damageEvent)
     {
         damageEvent = default;
-        if (!uint.TryParse(
+        if (!ParsedLogLine.HasPeriodicSource(fields[5]) ||
+            !uint.TryParse(
                 fields[17],
                 NumberStyles.HexNumber,
                 CultureInfo.InvariantCulture,

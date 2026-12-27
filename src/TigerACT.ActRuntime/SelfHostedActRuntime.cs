@@ -3193,6 +3193,9 @@ public sealed class SelfHostedActRuntime : IDisposable
             }
             foreach (var item in damageBatch)
             {
+                if (item.ConfirmsSharedDamageTime)
+                    encounterDurationTracker.ObserveConfirmedDamage(item.Timestamp, item.SourceId, item.SourceName,
+                        item.OwnerId, item.TargetId, item.TargetName);
                 if (item.IsLimitBreak)
                 {
                     encounterDetailTracker.ObserveEffectiveDamage(item, null);
@@ -3517,11 +3520,6 @@ public sealed class SelfHostedActRuntime : IDisposable
                             : lastRelevantCombatAction
                         : null;
                     var measurementEndTime = endTime ?? eventClock.Now;
-                    var damageMetricDuration = encounterDurationTracker
-                        .ResolveDamageMetricDurationSeconds(
-                            measurementEndTime,
-                            useObservedDamageEnd: finished);
-                    var effectiveEncounterSeconds = Math.Max(1, damageMetricDuration);
                     var identities = gameStateProvider.Identities;
                     // The largest live roster seen in this pull is the slot count. Cached
                     // identities only fill temporarily empty slots and never expand the party.
@@ -3538,6 +3536,9 @@ public sealed class SelfHostedActRuntime : IDisposable
                         effectiveDamageLedger.PrepareFinalSnapshot();
                         ObserveCommittedDamageEvents(identities);
                     }
+                    var damageMetricDuration = encounterDurationTracker.ResolveDamageMetricDurationSeconds(
+                        measurementEndTime, useObservedDamageEnd: finished);
+                    var effectiveEncounterSeconds = Math.Max(1, damageMetricDuration);
                     var resolved = ResolveEncounterCombatants(encounter, identities, cachedIdentities,
                         activeEncounterPartyCapacity, activeEncounterMode);
                     // Without action IDs the ledger may assign an ACT Limit Break to the caster as well.

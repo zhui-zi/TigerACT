@@ -58,13 +58,13 @@ namespace TigerACT.Host.FflogsUpload
             return path;
         }
 
-        // Reads only complete UTF-8 lines and returns the byte position immediately after the
-        // last returned newline. A partial trailing line is retried from its start next time.
+        // Live reads retry an unterminated line from its original byte offset.
         public static async Task<LogFileBatch> ReadBatchSharedAsync(
             string path,
             long position,
             int maximumLineCount = DefaultBatchLineCount,
-            int maximumByteCount = DefaultBatchByteCount)
+            int maximumByteCount = DefaultBatchByteCount,
+            bool includeFinalLine = false)
         {
             if (maximumLineCount <= 0) throw new ArgumentOutOfRangeException(nameof(maximumLineCount));
             if (maximumByteCount <= 0) throw new ArgumentOutOfRangeException(nameof(maximumByteCount));
@@ -105,7 +105,7 @@ namespace TigerACT.Host.FflogsUpload
 
                             if (value == (byte)'\n')
                             {
-                                lines.Add(DecodeLine(lineBuffer));
+                                lines.Add(DecodeLine(lineBuffer, committedPosition));
                                 lineBuffer.SetLength(0);
                                 committedPosition = readPosition;
                                 if (lines.Count >= maximumLineCount) break;
@@ -118,20 +118,26 @@ namespace TigerACT.Host.FflogsUpload
                         }
                     }
 
-                    // Match Archon: do not commit an unterminated trailing line. A live file can
-                    // complete it on the next poll without feeding a split line to the parser.
                     var endOfFile = readPosition >= snapshotLength;
+                    if (includeFinalLine && endOfFile && lineBuffer.Length > 0)
+                    {
+                        lines.Add(DecodeLine(lineBuffer, committedPosition));
+                        committedPosition = readPosition;
+                    }
                     return new LogFileBatch(lines, startingPosition, committedPosition, endOfFile);
                 }
             }
         }
 
-        private static string DecodeLine(MemoryStream lineBuffer)
+        private static string DecodeLine(MemoryStream lineBuffer, long lineStart)
         {
             var buffer = lineBuffer.GetBuffer();
             var length = (int)lineBuffer.Length;
             if (length > 0 && buffer[length - 1] == (byte)'\r') length--;
-            return Encoding.UTF8.GetString(buffer, 0, length).Replace("\0", "").Trim();
+            var bytes = buffer.AsSpan(0, length);
+            if (lineStart == 0 && bytes.StartsWith(Encoding.UTF8.Preamble))
+                bytes = bytes[Encoding.UTF8.Preamble.Length..];
+            return Encoding.UTF8.GetString(bytes).Replace("\0", "").Trim();
         }
     }
 }

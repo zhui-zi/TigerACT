@@ -11,6 +11,39 @@ public sealed class PeriodicDamageTests
         new("Healer", "", "WHM", false, false) { EntityId = 0x10000002 },
     ];
 
+    [Theory]
+    [InlineData("0", false)]
+    [InlineData("0000", false)]
+    [InlineData("2ED", true)]
+    public void OnlyTaggedTicksIdentifyAnAttacker(string status, bool tagged)
+    {
+        var at = DateTimeOffset.UnixEpoch;
+        var line = $"24|{at:O}|40000001|Target|DoT|{status}|64|500|500|0|0|||0|0|0|0|10000001|Caster|0";
+        Assert.Equal(tagged, NetworkDamageFallbackParser.TryParse(line, out var damage));
+        if (tagged) Assert.Equal(100, damage.Damage);
+
+        var tracker = new EncounterDurationTracker();
+        tracker.StartEncounter(at, Party);
+        tracker.ObserveConfirmedDamage(at, "10000001", "Caster", "", "40000001", "Target");
+        tracker.ObserveRawLine(at.AddSeconds(9), line, Party);
+        Assert.Equal(tagged ? 9 : 0, tracker.ResolveDamageMetricDurationSeconds(at.AddSeconds(9), true));
+    }
+
+    [Theory]
+    [InlineData("0", "DoT")]
+    [InlineData("2ED", "Boss")]
+    public void IncomingTicksKeepDamageWithoutInventingASource(string status, string attacker)
+    {
+        var at = DateTimeOffset.UnixEpoch;
+        var details = new EncounterDetailTracker();
+        details.StartEncounter(Party);
+        details.ObserveRawLine(at,
+            $"24|{at:O}|10000001|Caster|DoT|{status}|64|500|500|0|0|||0|0|0|0|40000001|Boss|0", Party);
+        var row = Assert.Single(details.BuildSnapshot(EncounterMode.DutyAttempt).ActionSummaries);
+        Assert.Equal(100, row.TotalDamage);
+        Assert.Equal(attacker, row.CounterpartyName);
+    }
+
     private static void Tick(EffectiveDamageLedger ledger, DateTimeOffset at, int amount, int hp = 500)
         => ledger.ObserveRawLine(at, $"24|{at:O}|40000001|Target|DoT|0|{amount:X}|{hp}|500|0|0|||0|0|0|0|10000001|Caster|0");
 
@@ -44,6 +77,27 @@ public sealed class PeriodicDamageTests
         var totals = ledger.GetSnapshot().OwnerTotals;
         Assert.Equal(100, totals["10000001"]);
         Assert.Equal(13, totals["10000002"]);
+        var events = new List<EffectiveDamageEvent>();
+        ledger.CopyCommittedEvents(0, events);
+        Assert.Equal("10000001", Assert.Single(events, item => item.ConfirmsSharedDamageTime).SourceId);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(500, true)]
+    public void SharedDamageClockUsesTheConfirmedOwnerAndRespectsHpFloors(int hp, bool confirmsTime)
+    {
+        var ledger = new EffectiveDamageLedger();
+        ledger.StartEncounter(Party);
+        var at = DateTimeOffset.UnixEpoch;
+        Tick(ledger, at, 100, hp);
+        Estimate(ledger, at, 1, 100);
+        ledger.PrepareFinalSnapshot();
+        var events = new List<EffectiveDamageEvent>();
+        ledger.CopyCommittedEvents(0, events);
+        var tick = Assert.Single(events);
+        Assert.Equal("10000002", tick.SourceId);
+        Assert.Equal(confirmsTime, tick.ConfirmsSharedDamageTime);
     }
 
     [Theory]

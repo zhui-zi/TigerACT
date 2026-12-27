@@ -6,6 +6,10 @@ internal readonly record struct ParsedLogLine(DateTimeOffset Timestamp, string[]
 {
     public ParsedLogLine(DateTimeOffset timestamp, string raw) : this(timestamp, Split(raw)) { }
 
+    // A zero status reports a pooled tick. Its source fields do not identify the attacker.
+    internal static bool HasPeriodicSource(string status)
+        => uint.TryParse(status, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id) && id != 0;
+
     internal static string[] Split(string line)
     {
         if (string.IsNullOrEmpty(line)) return [];

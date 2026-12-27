@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using TigerACT.Core.Models;
 using TigerACT.Infrastructure.Storage;
@@ -61,7 +62,16 @@ public sealed class EncounterRepository(JsonFileStore jsonStore, PluginPaths pat
         return (recovered.Values.OrderByDescending(item => item.StartTime).ToArray(), recovered.Count > 0);
     }
 
-    internal static bool TryReadId(string fileName, out Guid id)
+    internal static bool TryReadSnapshotId(string fileName, out Guid id)
+    {
+        id = default;
+        var separator = fileName.LastIndexOf('-');
+        return separator > 0 && DateTime.TryParseExact(fileName.AsSpan(0, separator), "yyyyMMdd-HHmmss",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out _) &&
+            TryReadId(fileName, out id);
+    }
+
+    private static bool TryReadId(string fileName, out Guid id)
     {
         var stem = Path.GetFileNameWithoutExtension(fileName.AsSpan());
         var separator = stem.LastIndexOf('-');
@@ -86,7 +96,7 @@ public sealed class EncounterRepository(JsonFileStore jsonStore, PluginPaths pat
 
     internal Task SaveSnapshotAsync(string directory, Encounter encounter)
     {
-        var name = $"{encounter.StartTime.LocalDateTime:yyyyMMdd-HHmmss}-{encounter.Id:N}.json";
+        var name = FormattableString.Invariant($"{encounter.StartTime.LocalDateTime:yyyyMMdd-HHmmss}-{encounter.Id:N}.json");
         return jsonStore.WriteAsync(Path.Combine(directory, name), encounter, CancellationToken.None);
     }
 }

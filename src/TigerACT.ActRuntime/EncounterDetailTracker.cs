@@ -736,8 +736,7 @@ internal sealed class EncounterDetailTracker
             var hpAfter = targetHp.HasValue && targetMaxHp is > 0
                 ? Math.Min(targetMaxHp.Value, targetHp.Value + amount)
                 : targetHp;
-            if (!uint.TryParse(fields[5], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var status) ||
-                status == 0)
+            if (!ParsedLogLine.HasPeriodicSource(fields[5]))
             {
                 ObserveCombinedHealingUnsafe(timestamp, targetId, targetPlayer, amount, overheal, hpAfter, targetMaxHp);
                 return;
@@ -751,8 +750,9 @@ internal sealed class EncounterDetailTracker
             return;
         }
 
-        var sourceId = NormalizeActorId(fields[17]);
-        var sourceName = fields[18].Trim();
+        var tagged = ParsedLogLine.HasPeriodicSource(fields[5]);
+        var sourceId = tagged ? NormalizeActorId(fields[17]) : string.Empty;
+        var sourceName = tagged ? fields[18].Trim() : string.Empty;
         var ownerId = ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
         if (!IncludesEventUnsafe(sourceId, ownerId, targetId)) return;
         var sourcePlayer = ResolveTrackedPlayerUnsafe(sourceId, ownerId, sourceName);

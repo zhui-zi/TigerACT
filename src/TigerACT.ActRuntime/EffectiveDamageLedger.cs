@@ -451,14 +451,15 @@ internal sealed class EffectiveDamageLedger
         var rawEffectiveDamage = Math.Min(Math.Max(0, rawAmount), Math.Max(0, currentHp));
         targetEffectiveHp[targetId] = Math.Max(0, currentHp - rawEffectiveDamage);
 
-        var taggedSource = uint.TryParse(fields[5], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var status) &&
-                           status != 0 ? NormalizeActorId(fields[17]) : string.Empty;
+        var taggedSource = ParsedLogLine.HasPeriodicSource(fields[5]) ? NormalizeActorId(fields[17]) : string.Empty;
         var tick = new PendingPeriodicDamage(
             timestamp,
             targetId,
             targetName,
             rawEffectiveDamage,
             IsLethal: currentHp > 0 && currentHp == targetCurrentHp && rawEffectiveDamage == currentHp,
+            ConfirmsSharedDamageTime: taggedSource.Length == 0 && targetCurrentHp is not <= 1 &&
+                !partyActorIds.Contains(targetId),
             taggedSource, fields[18], rawAmount);
         // Consume HP in wire order, but match explicit ticks before the pool at the same instant.
         var pool = taggedSource.Length == 0 ? -1 : pendingPeriodicEffects.FindIndex(other =>
@@ -587,7 +588,8 @@ internal sealed class EffectiveDamageLedger
                 effectiveAmount,
                 item.Critical,
                 item.DirectHit,
-                IsPeriodic: true));
+                IsPeriodic: true,
+                ConfirmsSharedDamageTime: periodic.ConfirmsSharedDamageTime));
         }
         return committedEvents.Count != previousCount;
     }
@@ -769,6 +771,7 @@ internal sealed class EffectiveDamageLedger
         string TargetName,
         long RawEffectiveDamage,
         bool IsLethal,
+        bool ConfirmsSharedDamageTime,
         string TaggedSource,
         string SourceName,
         long RawAmount)
@@ -805,7 +808,8 @@ internal sealed record EffectiveDamageEvent(
     bool Critical,
     bool DirectHit,
     bool IsPeriodic,
-    bool IsLimitBreak = false);
+    bool IsLimitBreak = false,
+    bool ConfirmsSharedDamageTime = false);
 
 internal sealed record EffectiveDamageLedgerSnapshot(
     long SourceDamage,

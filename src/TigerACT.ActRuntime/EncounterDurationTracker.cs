@@ -406,6 +406,7 @@ internal sealed class EncounterDurationTracker
     {
         if (fields.Count < 19 ||
             !string.Equals(fields[4], "DoT", StringComparison.Ordinal) ||
+            !ParsedLogLine.HasPeriodicSource(fields[5]) ||
             !long.TryParse(fields[6], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var amount) ||
             amount <= 0)
         {
@@ -547,7 +548,7 @@ internal sealed class EncounterDurationTracker
         {
             target.MembershipStart = presenceStart;
         }
-        target.LastDamage = timestamp;
+        if (timestamp > target.LastDamage) target.LastDamage = timestamp;
 
         var activityKey = !string.IsNullOrWhiteSpace(ownerId)
             ? NormalizeActorId(ownerId)

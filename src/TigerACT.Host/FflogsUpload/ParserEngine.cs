@@ -370,7 +370,7 @@ namespace TigerACT.Host.FflogsUpload
             {
                 UploadLog.Info($"[Parser] Processing log: {Path.GetFileName(logPath)}");
                 long? startDateMs = null;
-                var firstBatch = await LogFileHelper.ReadBatchSharedAsync(logPath, 0).ConfigureAwait(false);
+                var firstBatch = await LogFileHelper.ReadBatchSharedAsync(logPath, 0, includeFinalLine: true).ConfigureAwait(false);
                 foreach (var line in firstBatch.Lines)
                 {
                     var t = TryParseLineTime(line);
@@ -489,7 +489,7 @@ namespace TigerACT.Host.FflogsUpload
                     await onFightComplete(masterTable, fight, segmentId, startTime, endTime).ConfigureAwait(false);
                 };
 
-                var firstBatch = await LogFileHelper.ReadBatchSharedAsync(logPath, 0).ConfigureAwait(false);
+                var firstBatch = await LogFileHelper.ReadBatchSharedAsync(logPath, 0, includeFinalLine: true).ConfigureAwait(false);
                 foreach (var line in firstBatch.Lines)
                 {
                     var t = TryParseLineTime(line);
@@ -503,7 +503,7 @@ namespace TigerACT.Host.FflogsUpload
                 while (true)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var batch = await LogFileHelper.ReadBatchSharedAsync(logPath, position).ConfigureAwait(false);
+                    var batch = await LogFileHelper.ReadBatchSharedAsync(logPath, position, includeFinalLine: true).ConfigureAwait(false);
                     if (batch.Lines.Count > 0)
                     {
                         EnsureUploadableBatch(batch);
@@ -632,7 +632,7 @@ namespace TigerACT.Host.FflogsUpload
             {
                 // A batch is at most 5000 lines, so a cancelled parse stops within one of them.
                 cancellationToken.ThrowIfCancellationRequested();
-                var batch = await LogFileHelper.ReadBatchSharedAsync(logPath, position).ConfigureAwait(false);
+                var batch = await LogFileHelper.ReadBatchSharedAsync(logPath, position, includeFinalLine: true).ConfigureAwait(false);
                 if (batch.Lines.Count > 0)
                 {
                     EnsureUploadableBatch(batch);

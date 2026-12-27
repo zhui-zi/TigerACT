@@ -137,7 +137,8 @@ public sealed class EncounterService(
         var untracked = new List<FileInfo>();
         foreach (var file in snapshots)
         {
-            if (!EncounterRepository.TryReadId(file.Name, out var id) || (!active.Contains(id) && !known.Contains(id)))
+            if (!EncounterRepository.TryReadSnapshotId(file.Name, out var id)) continue;
+            if (!active.Contains(id) && !known.Contains(id))
                 untracked.Add(file);
             else if (!active.Contains(id))
                 RemoveSnapshot(file);

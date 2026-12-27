@@ -18,6 +18,31 @@ public sealed class HistoryPersistenceTests : IDisposable
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     [Fact]
+    public async Task RetentionOnlyPrunesSnapshotFiles()
+    {
+        var paths = new PluginPaths(root.FullName);
+        var repo = new EncounterRepository(json, paths);
+        var expired = Fight(1);
+        await repo.SaveRecentAsync([expired], Token);
+        await repo.SaveSnapshotAsync(paths.EncounterLogDirectory, expired);
+        var notes = Path.Combine(paths.EncounterLogDirectory, "notes.json");
+        var copy = Path.Combine(paths.EncounterLogDirectory, $"backup-{expired.Id:N}.json");
+        await File.WriteAllTextAsync(notes, "{}", Token);
+        await File.WriteAllTextAsync(copy, "{}", Token);
+        var orphan = Path.Combine(paths.EncounterLogDirectory, $"20260101-000000-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(orphan, "{}", Token);
+        File.SetLastWriteTimeUtc(notes, DateTime.UnixEpoch);
+        var service = CreateService(paths, limit: 1);
+        await service.InitializeAsync(Token);
+        service.QueueFinishedEncounter(Fight(2));
+        await service.DisposeAsync();
+        Assert.True(File.Exists(notes));
+        Assert.True(File.Exists(copy));
+        Assert.True(File.Exists(orphan));
+        Assert.Empty(Directory.GetFiles(paths.EncounterLogDirectory, $"????????-??????-{expired.Id:N}.json"));
+    }
+
+    [Fact]
     public async Task RepeatedDutyWritesReplaceTheSameSnapshotAndFlushBeforeShutdown()
     {
         var paths = new PluginPaths(root.FullName);

@@ -81,7 +81,7 @@ internal static class EncounterHistorySmokeTests
         if (Directory.Exists(root)) Directory.Delete(root, true);
         var paths = new PluginPaths(root);
         Directory.CreateDirectory(paths.EncounterLogDirectory);
-        // Files history has never heard of keep the old newest-N rule instead of being wiped.
+        // Unindexed snapshots have a separate allowance. Other files are outside retention.
         var foreign = Path.Combine(paths.EncounterLogDirectory, "notes.json");
         var orphan = Path.Combine(paths.EncounterLogDirectory, $"20200101-000000-{Guid.NewGuid():N}.json");
         await File.WriteAllTextAsync(foreign, "{}");

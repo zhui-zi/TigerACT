@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 
 namespace TigerACT.ActRuntime;
@@ -73,7 +74,7 @@ public sealed class LogReplayController : IDisposable
     private CancellationToken? overlayOwner;
     private Task activeTask = Task.CompletedTask;
     private LogReplayStatus status = LogReplayStatus.Empty;
-    private volatile bool paused;
+    private bool paused;
     private double playbackSpeed = 1.0;
     private string? activeSourcePath;
     private ImportedLogEncounter? activeEncounter;
@@ -247,6 +248,7 @@ public sealed class LogReplayController : IDisposable
             }
 
             paused = true;
+            Monitor.PulseAll(syncRoot);
             status = status with { State = LogReplayState.Paused };
         }
     }
@@ -262,6 +264,7 @@ public sealed class LogReplayController : IDisposable
 
             paused = false;
             status = status with { State = LogReplayState.Playing };
+            Monitor.PulseAll(syncRoot);
         }
     }
 
@@ -271,6 +274,7 @@ public sealed class LogReplayController : IDisposable
         lock (syncRoot)
         {
             playbackSpeed = normalized;
+            Monitor.PulseAll(syncRoot);
             activeOptions = activeOptions with { Speed = normalized };
             status = status with { Speed = normalized };
         }
@@ -367,6 +371,7 @@ public sealed class LogReplayController : IDisposable
         var firstTimestamp = ExtractFirstTimestamp(fightLines) ?? encounter.Snapshot.StartTime;
         var totalDuration = encounter.Snapshot.CombatDuration ?? TimeSpan.Zero;
         DateTimeOffset? previousLineTime = null;
+        double pendingMs = 0;
         var lastMeterEmit = DateTimeOffset.MinValue;
 
         for (var i = 0; i < fightLines.Count; i++)
@@ -378,39 +383,14 @@ public sealed class LogReplayController : IDisposable
             if (i < clampedStart)
             {
                 preview?.ObserveLine(rawLine, i);
-                if (lineTime != default)
-                {
-                    previousLineTime = lineTime;
-                }
                 continue;
             }
 
-            while (paused)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                Thread.Sleep(30);
-            }
-
-            var speed = Volatile.Read(ref playbackSpeed);
-            if (speed > 0 && previousLineTime is { } prev && lineTime > prev)
-            {
-                var delta = lineTime - prev;
-                if (delta > MaximumSingleStepWait)
-                {
-                    delta = MaximumSingleStepWait;
-                }
-
-                var waitMs = delta.TotalMilliseconds / speed;
-                if (waitMs >= 4)
-                {
-                    WaitInterruptible(TimeSpan.FromMilliseconds(waitMs), cancellationToken);
-                }
-            }
-
-            if (lineTime != default)
-            {
+            if (previousLineTime is { } prev && lineTime > prev)
+                pendingMs += Math.Min((lineTime - prev).TotalMilliseconds, MaximumSingleStepWait.TotalMilliseconds);
+            pendingMs = WaitInterruptible(pendingMs, cancellationToken);
+            if (lineTime != default && (previousLineTime is null || lineTime > previousLineTime))
                 previousLineTime = lineTime;
-            }
 
             var now = DateTimeOffset.Now;
             var effectiveTime = options.RebaseTimestamps || lineTime == default ? now : lineTime;
@@ -418,6 +398,7 @@ public sealed class LogReplayController : IDisposable
                 ? NetworkLogImporter.RebaseLogLineTimestamp(rawLine, effectiveTime)
                 : rawLine;
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (options.DispatchToOverlays || options.DispatchToExternalHosts)
             {
                 dispatchLine(effectiveTime, dispatchedLine, options.DispatchToOverlays, options.DispatchToExternalHosts);
@@ -456,7 +437,7 @@ public sealed class LogReplayController : IDisposable
                     TotalLines = fightLines.Count,
                     Elapsed = elapsed,
                     TotalDuration = totalDuration > TimeSpan.Zero ? totalDuration : elapsed,
-                    Speed = speed,
+                    Speed = playbackSpeed,
                     LastLinePreview = TrimPreview(rawLine),
                 };
             }
@@ -475,24 +456,28 @@ public sealed class LogReplayController : IDisposable
         }
     }
 
-    private void WaitInterruptible(TimeSpan duration, CancellationToken cancellationToken)
+    private double WaitInterruptible(double remainingMs, CancellationToken cancellationToken)
     {
-        var remainingMs = duration.TotalMilliseconds;
-        while (remainingMs > 0)
+        lock (syncRoot)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (paused)
+            while (true)
             {
-                Thread.Sleep(30);
-                continue;
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (paused)
+                {
+                    Monitor.Wait(syncRoot);
+                    continue;
+                }
 
-            var slice = (int)Math.Min(remainingMs, 50);
-            if (slice > 0)
-            {
-                cancellationToken.WaitHandle.WaitOne(slice);
+                var speed = playbackSpeed;
+                if (speed == 0) return 0;
+                // Carry fractional delays and timer overshoot across dense log lines.
+                var delay = (int)(remainingMs / speed);
+                if (delay < 1) return remainingMs;
+                var started = Stopwatch.GetTimestamp();
+                Monitor.Wait(syncRoot, delay);
+                remainingMs -= Stopwatch.GetElapsedTime(started).TotalMilliseconds * speed;
             }
-            remainingMs -= Math.Max(slice, 1);
         }
     }
 
@@ -520,6 +505,7 @@ public sealed class LogReplayController : IDisposable
             }
         }
 
+        if (current <= endLine) throw new InvalidDataException("日志已变更，请重新导入。");
         return lines;
     }
 
@@ -566,6 +552,7 @@ public sealed class LogReplayController : IDisposable
         try
         {
             activeCts.Cancel();
+            Monitor.PulseAll(syncRoot);
         }
         catch (ObjectDisposedException)
         {
