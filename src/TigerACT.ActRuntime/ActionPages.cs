@@ -37,12 +37,13 @@ internal sealed class ActionPages<T> : IReadOnlyList<T>
         }
     }
 
-    internal ActionPages<T> Filter(IReadOnlySet<string> ids)
+    internal ActionPages<T> Filter(IReadOnlySet<string> ids, IReadOnlySet<string>? excludeOutgoingDamage = null)
     {
         List<ActionPage<T>>? keep = null;
         for (var i = 0; i < Pages.Length; i++)
         {
-            if (ids.Contains(Pages[i].Actor)) keep?.Add(Pages[i]);
+            if (ids.Contains(Pages[i].Actor) && (Pages[i].Kind != ActActionSummaryKind.OutgoingDamage ||
+                excludeOutgoingDamage?.Contains(Pages[i].Actor) != true)) keep?.Add(Pages[i]);
             else if (keep is null)
             {
                 keep = new(Pages.Length);

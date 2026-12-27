@@ -36,6 +36,7 @@ internal sealed class EffectiveDamageLedger
     private readonly List<EffectiveDamageEvent> committedEvents = [];
     private long limitBreakDamage;
     private bool encounterActive;
+    internal bool HasActionConfirmation { get; private set; }
 
     public EffectiveDamageLedger(
         Func<string, string, bool>? includeCombatEvent = null,
@@ -51,6 +52,7 @@ internal sealed class EffectiveDamageLedger
         lock (syncRoot)
         {
             pendingActions.Clear();
+            HasActionConfirmation = false;
             pendingPeriodicEffects.Clear();
             lastSingleEffects.Clear();
             normalizedCandidates.Clear();
@@ -102,6 +104,7 @@ internal sealed class EffectiveDamageLedger
         lock (syncRoot)
         {
             encounterActive = false;
+            HasActionConfirmation = false;
             partyActorIds.Clear();
             partySource = null;
             partyEntityIds.Clear();
@@ -142,7 +145,7 @@ internal sealed class EffectiveDamageLedger
             swing.Victim,
             swing.AttackType,
             (long)swing.Damage,
-            RaidDpsEstimator.IsDamageSwing(swing),
+            swing.SwingType == (int)FFXIV_ACT_Plugin.Parse.SwingType.DoT && RaidDpsEstimator.IsDamageSwing(swing),
             attackerIdentity is not null,
             victimIdentity is not null,
             swing.Critical,
@@ -163,12 +166,13 @@ internal sealed class EffectiveDamageLedger
                 return;
             }
             UpdatePartyActorsUnsafe(identities);
-            item = ResolveNormalizedSourceIdentity(item, identities);
             FlushPeriodicEffectsUnsafe(item.Timestamp);
-            if (item.IsDamageSwing || item.Amount <= 0 || item.IsPartyTarget)
+            // Direct hits are confirmed by EffectResult. Only simulated DoTs weight a shared tick.
+            if (!item.IsPeriodic || item.Amount <= 0 || item.IsPartyTarget)
             {
                 return;
             }
+            item = ResolveNormalizedSourceIdentity(item, identities);
             if (pendingActions.Values
                 .SelectMany(static queue => queue)
                 .Any(action => MatchesAction(item, action)))
@@ -191,7 +195,7 @@ internal sealed class EffectiveDamageLedger
     public bool ObserveRawLine(DateTimeOffset timestamp, string rawLine)
         => Observe(new ParsedLogLine(timestamp, rawLine));
 
-    internal bool Observe(in ParsedLogLine line)
+    internal bool Observe(in ParsedLogLine line, IReadOnlyList<ActPlayerIdentity>? identities = null)
     {
         var (timestamp, fields) = line;
         if (fields.Length < 2)
@@ -201,6 +205,7 @@ internal sealed class EffectiveDamageLedger
 
         lock (syncRoot)
         {
+            if (identities is not null) UpdatePartyActorsUnsafe(identities);
             if (fields[0] == "03")
             {
                 var changed = encounterActive && FlushPeriodicEffectsUnsafe(timestamp);
@@ -383,6 +388,7 @@ internal sealed class EffectiveDamageLedger
         }
 
         var item = queue.Dequeue();
+        HasActionConfirmation = true;
         if (queue.Count == 0)
         {
             pendingActions.Remove(key);
@@ -404,6 +410,9 @@ internal sealed class EffectiveDamageLedger
             if (effectiveDamage > 0 && IncludesEventUnsafe(item.SourceId, item.OwnerId, item.TargetId))
             {
                 limitBreakDamage += effectiveDamage;
+                committedEvents.Add(new(item.Timestamp, item.SourceId, item.SourceName, item.OwnerId,
+                    item.TargetId, item.TargetName, item.AbilityName, effectiveDamage, item.Critical,
+                    item.DirectHit, IsPeriodic: false, IsLimitBreak: true));
             }
             return effectiveDamage > 0;
         }
@@ -442,12 +451,20 @@ internal sealed class EffectiveDamageLedger
         var rawEffectiveDamage = Math.Min(Math.Max(0, rawAmount), Math.Max(0, currentHp));
         targetEffectiveHp[targetId] = Math.Max(0, currentHp - rawEffectiveDamage);
 
-        pendingPeriodicEffects.Add(new PendingPeriodicDamage(
+        var taggedSource = uint.TryParse(fields[5], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var status) &&
+                           status != 0 ? NormalizeActorId(fields[17]) : string.Empty;
+        var tick = new PendingPeriodicDamage(
             timestamp,
             targetId,
             targetName,
             rawEffectiveDamage,
-            IsLethal: currentHp > 0 && currentHp == targetCurrentHp && rawEffectiveDamage == currentHp));
+            IsLethal: currentHp > 0 && currentHp == targetCurrentHp && rawEffectiveDamage == currentHp,
+            taggedSource, fields[18], rawAmount);
+        // Consume HP in wire order, but match explicit ticks before the pool at the same instant.
+        var pool = taggedSource.Length == 0 ? -1 : pendingPeriodicEffects.FindIndex(other =>
+            other.Timestamp == timestamp && other.TargetId == targetId && other.TaggedSource.Length == 0);
+        if (pool >= 0) pendingPeriodicEffects.Insert(pool, tick);
+        else pendingPeriodicEffects.Add(tick);
         return rawEffectiveDamage > 0;
     }
 
@@ -505,6 +522,22 @@ internal sealed class EffectiveDamageLedger
                     periodic.TargetId,
                     periodic.TargetName))
             .ToArray();
+        if (periodic.TaggedSource.Length != 0)
+        {
+            var tagged = candidates.FirstOrDefault(item =>
+                item.SourceId == periodic.TaggedSource && item.Amount == periodic.RawAmount);
+            if (tagged is null)
+            {
+                var owner = ownerIdsByActorId.GetValueOrDefault(periodic.TaggedSource, string.Empty);
+                if (!IsPartyOwnedUnsafe(periodic.TaggedSource, owner) || partyActorIds.Contains(periodic.TargetId))
+                    return false;
+                var count = committedEvents.Count;
+                AddDamageUnsafe(new(periodic.Timestamp, periodic.TaggedSource, periodic.SourceName, owner,
+                    periodic.TargetId, periodic.TargetName, "DoT", periodic.RawEffectiveDamage, false, false, true));
+                return count != committedEvents.Count;
+            }
+            candidates = [tagged];
+        }
         foreach (var candidate in candidates)
         {
             normalizedCandidates.Remove(candidate);
@@ -735,7 +768,10 @@ internal sealed class EffectiveDamageLedger
         string TargetId,
         string TargetName,
         long RawEffectiveDamage,
-        bool IsLethal)
+        bool IsLethal,
+        string TaggedSource,
+        string SourceName,
+        long RawAmount)
     {
         public int Removals { get; set; }
         public NormalizedDamageCandidate? RemovedEffect { get; set; }
@@ -751,7 +787,7 @@ internal sealed record NormalizedDamageCandidate(
     string TargetName,
     string AbilityName,
     long Amount,
-    bool IsDamageSwing,
+    bool IsPeriodic,
     bool IsPartyOwned,
     bool IsPartyTarget,
     bool Critical = false,
@@ -768,7 +804,8 @@ internal sealed record EffectiveDamageEvent(
     long Amount,
     bool Critical,
     bool DirectHit,
-    bool IsPeriodic);
+    bool IsPeriodic,
+    bool IsLimitBreak = false);
 
 internal sealed record EffectiveDamageLedgerSnapshot(
     long SourceDamage,

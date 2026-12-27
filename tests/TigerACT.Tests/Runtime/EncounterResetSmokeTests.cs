@@ -10,6 +10,7 @@ using TigerACT.Encounters;
 using TigerACT.Infrastructure.Logging;
 using TigerACT.Infrastructure.Storage;
 using TigerACT.Parser;
+using SwingType = FFXIV_ACT_Plugin.Parse.SwingType;
 
 internal static class EncounterResetSmokeTests
 {
@@ -102,8 +103,66 @@ internal static class EncounterResetSmokeTests
             VerifyLimitBreakFallback(runtime, roster[0], snapshots);
             VerifyHealingSnapshots(runtime, snapshots);
             VerifyHitCounts(runtime, snapshots);
+            VerifyConfirmedHits(runtime, snapshots);
+            VerifyParserSwings(roster);
         }
         finally { ActGlobals.oFormActMain = previous; }
+    }
+
+    private static void VerifyParserSwings(ActPlayerIdentity[] roster)
+    {
+        var previousBlockIsHit = ActGlobals.blockIsHit;
+        try
+        {
+            FFXIV_ACT_Plugin.ACT_UIMods.UpdateACTTables(false);
+            var self = roster[0];
+            var details = new EncounterDetailTracker();
+            var ledger = new EffectiveDamageLedger();
+            details.StartEncounter(roster);
+            ledger.StartEncounter(roster);
+            var fight = new EncounterData("Self", "Field", null!) { Active = true };
+            fight.StartTimes.Add(At.LocalDateTime);
+            void Swing(SwingType type, int amount, bool heal = false)
+            {
+                var swing = new MasterSwing((int)type, false, amount, At.LocalDateTime, (int)type,
+                    type.ToString(), "Self", heal ? "healing" : "damage", heal ? "Self" : "Target");
+                fight.AddCombatAction(swing);
+                details.ObserveCombatAction(swing, roster, self, heal ? self : null);
+                ledger.ObserveCombatAction(swing, roster, self, heal ? self : null);
+            }
+
+            ledger.ObserveRawLine(At, $"24|{At:O}|40000001|Target|DoT|0|1E|900|1000|0|0|||0|0|0|0|10000001|Self|0");
+            Swing(SwingType.Autoattack, 70);
+            ActGlobals.blockIsHit = true;
+            Swing(SwingType.Autoattack, 0);
+            ActGlobals.blockIsHit = false;
+            Swing(SwingType.Autoattack, 0);
+            Swing(SwingType.Autoattack, -1);
+            Swing(SwingType.Damage, 200);
+            Swing(SwingType.DoT, 30);
+            Swing(SwingType.Action, 100);
+            Swing(SwingType.Healing, 40, true);
+            Swing(SwingType.HoT, 20, true);
+            Swing(SwingType.Status, 100, true);
+            var rows = details.BuildSnapshot(EncounterMode.OpenWorld).ActionSummaries;
+            var damage = rows.Where(row => row.Kind == ActActionSummaryKind.OutgoingDamage).ToArray();
+            Check(damage.Length == 3 && damage.Sum(row => row.TotalDamage) == 300 &&
+                  fight.Items["SELF"].Damage == 300, "ACT field damage and skill totals diverged.");
+            Check(damage.Single(row => row.ActionName == "Autoattack") is
+                { Uses: 2, MinAmount: 0, MaxAmount: 70 }, "Blocked hits and misses were counted incorrectly.");
+            Check(rows.Where(row => row.Kind == ActActionSummaryKind.OutgoingHealing).Sum(row => row.TotalHealing) == 60,
+                "Non-healing parser events entered the healing breakdown.");
+            var events = new List<EffectiveDamageEvent>();
+            ledger.PrepareFinalSnapshot();
+            ledger.CopyCommittedEvents(0, events);
+            Check(events is [{ IsPeriodic: true, Amount: 30, AbilityName: "DoT" }],
+                "Direct attacks or non-damage actions changed the shared tick.");
+        }
+        finally
+        {
+            ActGlobals.blockIsHit = previousBlockIsHit;
+            Advanced_Combat_Tracker.Resources.NotActMainFormatter.SetupEnvironment();
+        }
     }
 
     private static void VerifyHitCounts(SelfHostedActRuntime runtime,
@@ -139,6 +198,39 @@ internal static class EncounterResetSmokeTests
                 "Hit rates must use the same swing list in party and parser snapshots.");
         Check(snapshots[^1].Finished && result.Combatants.Count == 1 && result.ParsedPlayers!.Count == 1,
             "The final hit snapshot is missing.");
+    }
+
+    private static void VerifyConfirmedHits(SelfHostedActRuntime runtime,
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots)
+    {
+        var start = At.AddSeconds(125);
+        runtime.UpdateFrameworkState(start);
+        var fight = new EncounterData("Self", "Boss room", null!) { Active = true };
+        fight.StartTimes.Add(start.LocalDateTime);
+        var ledger = (EffectiveDamageLedger)typeof(SelfHostedActRuntime).GetField("effectiveDamageLedger", Flags)!.GetValue(runtime)!;
+        for (var i = 0; i < 2; i++)
+        {
+            var at = start.AddSeconds(i);
+            var name = i == 0 ? "Confirmed" : "Pending";
+            var swing = new MasterSwing(2, i == 0, i == 0 ? 100 : 500, at.LocalDateTime, i, name, "Self", "damage", "Boss");
+            fight.AddCombatAction(swing);
+            typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!
+                .Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+            var fields = Enumerable.Repeat(string.Empty, 46).ToArray();
+            $"21|time|10000001|Self|AB|{name}|40000010|Boss|6003|{(i == 0 ? 100 : 500):X4}0000".Split('|').CopyTo(fields, 0);
+            fields[24] = "65";
+            fields[44] = $"123{i}";
+            ledger.Observe(new ParsedLogLine(at, fields));
+            if (i == 0) ledger.ObserveRawLine(at, "37|time|40000010|Boss|1230|0");
+        }
+        typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [fight]);
+        var result = snapshots[^1].Data;
+        foreach (var member in result.Combatants.Concat(result.ParsedPlayers!))
+            Check(member is { TotalDamage: 65, DamageHits: 1, CriticalHits: 1, DirectHits: 1, CriticalDirectHits: 1,
+                HighestDamage: 65, HighestDamageAction: "Confirmed" }, "Unconfirmed or excess damage affected duty hit statistics.");
+        Check(result.ActionSummaries.Single(s => s.Kind == ActActionSummaryKind.OutgoingDamage) is
+            { TotalDamage: 65, Uses: 1, Crits: 1, DirectHits: 1, CriticalDirectHits: 1, MaxAmount: 65 },
+            "Confirmed duty hit statistics diverged from skill details.");
     }
 
     private static void VerifyHealingSnapshots(SelfHostedActRuntime runtime,

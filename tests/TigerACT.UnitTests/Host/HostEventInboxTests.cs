@@ -52,14 +52,15 @@ public sealed class HostEventInboxTests
         await Write(HostMessageTypes.CombatStarted, new { });
         Assert.Equal(HostMessageTypes.CombatStarted, (await inbox.Reader.ReadAsync(token)).Envelope.Type);
         var deadline = DateTimeOffset.UtcNow.AddSeconds(2);
-        for (var i = 0; i < 127; i++)
+        const int batches = 147;
+        for (var i = 0; i < batches; i++)
             await Write(HostMessageTypes.LogBatch, new[] { new HostLogEvent(DateTimeOffset.UtcNow, $"line-{i}", false) }, deadline);
         await Write(HostMessageTypes.CombatEnded, new { });
         var completion = new HostCommandResult(true, "completed", null);
         await Write(HostMessageTypes.CommandResult, completion, DateTimeOffset.UnixEpoch, "expired");
         await Write(HostMessageTypes.CommandResult, completion, deadline, "current");
         Assert.Equal("current", await reply.Task.WaitAsync(token));
-        for (var i = 0; i < 127; i++)
+        for (var i = 0; i < batches; i++)
         {
             var frame = await inbox.Reader.ReadAsync(token);
             Assert.Equal(HostMessageTypes.LogBatch, frame.Envelope.Type);

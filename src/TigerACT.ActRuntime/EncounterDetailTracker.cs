@@ -159,10 +159,10 @@ internal sealed class EncounterDetailTracker
         }
     }
 
-    public void ObserveEffectiveDamage(EffectiveDamageEvent item, ActPlayerIdentity owner)
+    public void ObserveEffectiveDamage(EffectiveDamageEvent item, ActPlayerIdentity? owner)
     {
         ArgumentNullException.ThrowIfNull(item);
-        ArgumentNullException.ThrowIfNull(owner);
+        if (!item.IsLimitBreak) ArgumentNullException.ThrowIfNull(owner);
         if (item.Amount <= 0)
         {
             return;
@@ -175,12 +175,12 @@ internal sealed class EncounterDetailTracker
                 return;
             }
 
-            RegisterTrackedIdentityUnsafe(owner);
+            if (owner is not null) RegisterTrackedIdentityUnsafe(owner);
             var actionName = NormalizeActionName(item.AbilityName, item.IsPeriodic ? "DoT" : "Attack");
             AddActionSampleUnsafe(
                 effectiveOutgoingDamage,
                 new ActionBucketKey(
-                    owner.CombatantId,
+                    item.IsLimitBreak ? ChineseCombatChatContext.LimitBreakActorName : owner!.CombatantId,
                     ActActionSummaryKind.OutgoingDamage,
                     actionName,
                     string.Empty),
@@ -234,7 +234,9 @@ internal sealed class EncounterDetailTracker
             }
 
             var amount = (long)swing.Damage;
-            if (amount <= 0)
+            var damageSwing = RaidDpsEstimator.IsDamageSwing(swing);
+            // ACT counts a blocked outgoing hit in the rate denominator when blockIsHit is set.
+            if (amount < 0 || amount == 0 && (!damageSwing || !ActGlobals.blockIsHit || victimIdentity is not null))
             {
                 return;
             }
@@ -247,7 +249,7 @@ internal sealed class EncounterDetailTracker
                 ChineseCombatChatContext.LimitBreakActorName,
                 StringComparison.OrdinalIgnoreCase);
 
-            if (RaidDpsEstimator.IsDamageSwing(swing))
+            if (damageSwing)
             {
                 if ((attackerIdentity is not null || isLimitBreak) && victimIdentity is null)
                 {
@@ -429,16 +431,26 @@ internal sealed class EncounterDetailTracker
                 var received = rawHealingCount > 0 ? rawIncomingHealing : swingIncomingHealing;
                 var pages = new List<ActionPage<ActActionSummarySnapshot>>(
                     swingOutgoingDamage.Count + healing.Count + incoming.Count + received.Count);
+                var totals = new Dictionary<string, CombatantDetailTotals>(StringComparer.OrdinalIgnoreCase);
                 if (effective)
-                    foreach (var group in effectiveOutgoingDamage.Values) pages.Add(group.Publish());
+                {
+                    foreach (var (id, group) in effectiveOutgoingDamage)
+                    {
+                        pages.Add(group.Publish());
+                        totals[id] = new() { EffectiveHits = group.DamageHits };
+                    }
+                }
                 foreach (var (id, group) in swingOutgoingDamage)
                     if (!effective || !effectiveOutgoingDamage.ContainsKey(id)) pages.Add(group.Publish());
 
-                var totals = new Dictionary<string, CombatantDetailTotals>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (id, group) in healing)
                 {
                     pages.Add(group.Publish());
-                    totals[id] = new(0, 0, group.Amount, group.Overheal, group.Uses, group.Crits);
+                    totals[id] = totals.GetValueOrDefault(id) with
+                    {
+                        TotalHealing = group.Amount, TotalOverheal = group.Overheal,
+                        HealHits = group.Uses, CriticalHeals = group.Crits,
+                    };
                 }
                 foreach (var (id, group) in incoming)
                 {
@@ -1061,7 +1073,10 @@ internal sealed class EncounterDetailTracker
     }
 
     private static bool IsHealingSwing(MasterSwing swing)
-        => CombatantData.HealingSwingTypes.Contains(swing.SwingType) || swing.SwingType == 4;
+        // FFXIV also lists status and dispel events in HealingSwingTypes.
+        => CombatantData.SwingTypeToDamageTypeDataLinksOutgoing.TryGetValue(swing.SwingType, out var groups)
+            ? groups.Contains(CombatantData.DamageTypeDataOutgoingHealing)
+            : swing.SwingType == (int)FFXIV_ACT_Plugin.Parse.SwingType.Healing;
 
     private static long ResolveSwingOverheal(MasterSwing swing, long healAmount)
     {
@@ -1157,6 +1172,11 @@ internal sealed class EncounterDetailTracker
         public long Overheal { get; private set; }
         public int Uses { get; private set; }
         public int Crits { get; private set; }
+        private int directHits;
+        private int criticalDirectHits;
+        private long highest;
+        private string highestAction = string.Empty;
+        public DamageHitSummary DamageHits => new(Uses, Crits, directHits, criticalDirectHits, highestAction, highest);
 
         public void Add(ActionBucketKey key, long amount, long overheal, bool damage, bool crit, bool direct)
         {
@@ -1172,6 +1192,14 @@ internal sealed class EncounterDetailTracker
             if (!damage) Overheal += Math.Clamp(overheal, 0, amount);
             Uses++;
             if (crit) Crits++;
+            if (kind != ActActionSummaryKind.OutgoingDamage) return;
+            if (direct) directHits++;
+            if (crit && direct) criticalDirectHits++;
+            if (amount > highest)
+            {
+                highest = amount;
+                highestAction = key.ActionName;
+            }
         }
 
         public ActionPage<ActActionSummarySnapshot> Publish()
@@ -1292,7 +1320,14 @@ internal readonly record struct CombatantDetailTotals(
     long TotalHealing,
     long TotalOverheal,
     int HealHits,
-    int CriticalHeals);
+    int CriticalHeals)
+{
+    public DamageHitSummary EffectiveHits { get; init; }
+}
+
+internal readonly record struct DamageHitSummary(
+    int DamageHits, int CriticalHits, int DirectHits, int CriticalDirectHits,
+    string? HighestDamageAction, long HighestDamage);
 
 internal sealed record EncounterDetailSnapshot(
     IReadOnlyDictionary<string, CombatantDetailTotals> TotalsByCombatant,

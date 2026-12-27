@@ -160,6 +160,8 @@ public sealed partial class Plugin
             return;
         }
         _ = hostSupervisor?.PublishSilverDasherNetwork(connection, epoch, message);
+        if (hostSupervisor is { IsRunning: true } host && FieldInstanceReader.Read(message) is { } field)
+            host.PublishFieldInstance(field);
     }
 
     private void OnEncounterChangedForHost(bool finished)

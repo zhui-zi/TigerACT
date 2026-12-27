@@ -18,12 +18,33 @@ public sealed class PeriodicDamageTests
     {
         var actor = Party[player];
         ledger.ObserveNormalizedDamage(new(at, actor.EntityId.ToString("X8"), actor.Name, "",
-            "40000001", "Target", "Dot (*)", amount, false, true, false), Party);
+            "40000001", "Target", "Dot (*)", amount, true, true, false), Party);
     }
 
     private static void RemoveEffect(EffectiveDamageLedger ledger, DateTimeOffset at,
         string source = "10000002", string target = "40000001", string effect = "Dot")
         => ledger.ObserveRawLine(at, $"30|{at:O}|123|{effect}|0.00|{source}|Player|{target}|Target|00|0|0|");
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void ExplicitAndSharedDamageAtTheSameInstantKeepTheirOwnSources(bool taggedFirst, bool estimated)
+    {
+        var ledger = new EffectiveDamageLedger();
+        ledger.StartEncounter(Party);
+        var at = DateTimeOffset.UnixEpoch;
+        void Tagged() => ledger.ObserveRawLine(at,
+            $"24|{at:O}|40000001|Target|DoT|2ED|D|500|500|0|0|||0|0|0|0|10000002|Healer|0");
+        if (taggedFirst) Tagged();
+        Tick(ledger, at, 100);
+        if (!taggedFirst) Tagged();
+        Estimate(ledger, at, 0, 90);
+        if (estimated) Estimate(ledger, at, 1, 13);
+        var totals = ledger.GetSnapshot().OwnerTotals;
+        Assert.Equal(100, totals["10000001"]);
+        Assert.Equal(13, totals["10000002"]);
+    }
 
     [Theory]
     [InlineData(565, 323)]
@@ -172,7 +193,7 @@ public sealed class PeriodicDamageTests
         Tick(ledger, at, 39);
         Estimate(ledger, at, 0, 14);
         ledger.ObserveNormalizedDamage(new(at, "10000003", "Other", "",
-            "40000001", "Target", "Other (*)", 28, false, false, false), Party);
+            "40000001", "Target", "Other (*)", 28, true, false, false), Party);
         var result = ledger.GetSnapshot();
         Assert.Equal(13, result.OwnerDamage);
         Assert.Single(result.OwnerTotals);

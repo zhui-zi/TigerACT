@@ -235,8 +235,16 @@ internal static class NativeUiTests
                 Combatants = sample.Combatants.Select((c, i) => c with { IsLocalPlayer = i == 0 }).ToArray(),
                 SegmentRecords = [sample with { ActionSummaries = [] }, sample with { Id = Guid.NewGuid(), ActionSummaries = [] }],
             };
+            var cardHeights = (Dictionary<string, float>)Field("cardHeights").GetValue(plugin)!;
+            store.Replace(sample, [sample]);
+            Render("history-single", 1);
+            var singleHeight = cardHeights["history-list"];
             store.Replace(sample, [run]);
             Render("history-summary", 1);
+            Render("history-collapsed", 1, click: new(350, 202));
+            if (cardHeights["history-list"] != singleHeight)
+                throw new Exception("A collapsed history group must match the height of a single fight.");
+            Render("history-expanded", 1, click: new(822, 202));
             Render("history-summary-detail", 1, click: new(356, 224));
             if (Field("detail").GetValue(plugin) is not Encounter summary || summary.Id != run.Id || summary.ActionSummaries.Count == 0)
                 throw new Exception("Field summary did not open the parent skill rows.");

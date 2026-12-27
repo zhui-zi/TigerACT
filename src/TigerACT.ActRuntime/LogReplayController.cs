@@ -623,7 +623,7 @@ public sealed class LogReplayController : IDisposable
                 encounter.StartLineNumber,
                 encounter.ContextHeaderLines,
                 roster,
-                resolveStatusName, isLimitBreakAction);
+                resolveStatusName, isLimitBreakAction, encounter.DamageShares, encounter.UseConfirmedDamage);
         }
 
         public void ObserveLine(string rawLine, int offset)

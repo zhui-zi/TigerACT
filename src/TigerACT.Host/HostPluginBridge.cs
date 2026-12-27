@@ -212,11 +212,12 @@ public static partial class HostPluginBridge
             return payload;
         }
 
+        var initZone = $"0x{HostFieldInstance.InitZoneOpcode:X4}";
         var replacements = new Dictionary<string, (string Chinese, string Global)>(
             StringComparer.Ordinal)
         {
             // CN 7.59 and Global 7.58 hotfix share the 2026.11.25 build.
-            ["InitZone"] = ("0x00CA", "0x00CA"),
+            ["InitZone"] = (initZone, initZone),
             ["FateInfo"] = ("0x031D", "0x031D"),
             ["ActorControlSelf"] = ("0x034E", "0x034E"),
         };
@@ -933,7 +934,8 @@ public static partial class HostPluginBridge
                 "Triggernometry applied narrow U6b compatibility fixes for entity timing and MapEffect instance fields.");
         }
 
-        return patched;
+        return PatchTriggernometryTriggerSegment(
+            patched, "c539ea4e-73b1-4121-843c-4c6772cdbf40", PatchFieldInstanceTrigger);
     }
 
     public static void SendPostNamazuQueue(object module, string payload)
@@ -1443,17 +1445,20 @@ public static partial class HostPluginBridge
         }
     }
 
-    internal static void PublishTriggernometryZoneChange(uint territoryId, string zoneName)
+    private static object? TriggernometryZoneListener()
     {
-        ResetTriggernometryLogWaits();
-        object? plugin;
         lock (TriggerZoneListenerLock)
         {
-            plugin = triggerZoneListener?.TryGetTarget(out var current) == true
+            return triggerZoneListener?.TryGetTarget(out var current) == true
                 ? current
                 : null;
         }
+    }
 
+    internal static void PublishTriggernometryZoneChange(uint territoryId, string zoneName)
+    {
+        ResetTriggernometryLogWaits();
+        var plugin = TriggernometryZoneListener();
         if (plugin is null)
         {
             return;
@@ -1604,7 +1609,11 @@ public static partial class HostPluginBridge
 
         try
         {
-            listener.Start();
+            if (OperatingSystem.IsWindows() && listener.Prefixes.Count == 1 && !listener.IsListening &&
+                listener.Prefixes.Single().StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase))
+                StartLoopbackListener(listener, Thread.Sleep);
+            else
+                listener.Start();
             if (useLoopback)
             {
                 Console.WriteLine(
@@ -1621,6 +1630,35 @@ public static partial class HostPluginBridge
 
         Console.WriteLine(
             $"PostNamazu HTTP listener started: {string.Join(",", listener.Prefixes.Cast<string>())}");
+    }
+
+    internal static void StartLoopbackListener(HttpListener listener, Action<int> delay)
+    {
+        // A failed Start closes the listener. Register the prefix separately so a short
+        // port conflict can be retried on the same listener held by PostNamazu.
+        var prefix = listener.Prefixes.Single();
+        listener.Prefixes.Clear();
+        try
+        {
+            listener.Start();
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    listener.Prefixes.Add(prefix);
+                    return;
+                }
+                catch (HttpListenerException ex) when (ex.ErrorCode == 32 && attempt < 5)
+                {
+                    delay(50 << attempt);
+                }
+            }
+        }
+        catch
+        {
+            listener.Close();
+            throw;
+        }
     }
 
     private static bool ShouldUsePostNamazuLoopbackFallback(

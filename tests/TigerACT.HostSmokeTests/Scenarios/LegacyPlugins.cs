@@ -7,6 +7,7 @@ internal sealed partial class HostScenarios
     async Task ValidateLegacyPluginsLoadOutOfProcessAsync()
     {
         await PrepareLegacySmokeConfigurationAsync();
+        await AddFieldInstanceFixtureAsync();
         var (host, pipe, session) = await StartConnectedHostAsync(
             loadPlugins: true,
             faultInjection: true);
@@ -114,6 +115,16 @@ internal sealed partial class HostScenarios
                         new HostCombatEvent(false, DateTimeOffset.UtcNow)),
                     CancellationToken.None);
                 await ReadAndCompleteExpectedTtsAsync("ACTCOMPAT_COMBAT_END");
+                await HostFrameCodec.WriteAsync(pipe.Writer, HostEnvelope.Create(
+                    session, clientSequence++, HostMessageTypes.FieldInstance, HostMessagePriority.Data,
+                    new HostFieldInstance(1346, 42, 0, DateTimeOffset.UtcNow)), CancellationToken.None);
+                await HostFrameCodec.WriteAsync(pipe.Writer, HostEnvelope.Create(
+                    session, clientSequence++, HostMessageTypes.ZoneChanged, HostMessagePriority.Data,
+                    new HostZoneEvent(1346, "Field Smoke Zone", DateTimeOffset.UtcNow)), CancellationToken.None);
+                await ReadAndCompleteExpectedTtsAsync("ACTCOMPAT_FIELD_7b:42:0");
+                await HostFrameCodec.WriteAsync(pipe.Writer, HostEnvelope.Create(
+                    session, clientSequence++, HostMessageTypes.ZoneChanged, HostMessagePriority.Data,
+                    new HostZoneEvent(1, "Host Smoke Zone", DateTimeOffset.UtcNow)), CancellationToken.None);
                 ValidateTriggernometryLaunchProcessPatch();
                 var persistedConfiguration = new System.Xml.XmlDocument();
                 persistedConfiguration.Load(Path.Combine(

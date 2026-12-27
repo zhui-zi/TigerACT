@@ -10,6 +10,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
 {
     private const int MaximumLogBatchItems = 128;
     private const int MaximumLogBatchCharacters = 64 * 1024;
+    private const int MaximumBatchesPerFlush = 4;
     // Only the Host that runs Triggernometry needs lines ordered against entity captures.
     private readonly HostEntityEpochClock? entityEpochClock;
     private const int MaximumPendingLogs = HostProtocol.DataQueueCapacity;
@@ -343,6 +344,9 @@ public sealed class ActHostSupervisor : IAsyncDisposable
         PublishSilverDasherZone(lastZone);
     }
 
+    internal void PublishFieldInstance(HostFieldInstance field)
+        => PublishOrderedState(HostMessageTypes.FieldInstance, field);
+
     public bool PublishSilverDasherNetwork(string connection, long epoch, byte[] message)
         => silverDasherEventsEnabled() &&
            state == HostSupervisorState.Running &&
@@ -588,7 +592,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
             "the Host command channel denies arbitrary game commands.");
     }
 
-    private void FlushLogs()
+    internal void FlushLogs()
     {
         if (state != HostSupervisorState.Running || pendingLogs.IsEmpty ||
             !Monitor.TryEnter(logFlushSync))
@@ -598,7 +602,9 @@ public sealed class ActHostSupervisor : IAsyncDisposable
 
         try
         {
-            FlushLogBatchLocked();
+            // Catch up after a delayed timer without monopolizing the transition lock.
+            for (var i = 0; i < MaximumBatchesPerFlush && !pendingLogs.IsEmpty; i++)
+                if (!FlushLogBatchLocked()) break;
         }
         finally
         {
@@ -627,11 +633,13 @@ public sealed class ActHostSupervisor : IAsyncDisposable
             return false;
         }
 
+        // A synchronous extension callback can wait two seconds for its reply. Keep
+        // live lines through one such wait, bounded by the suspect-Host threshold.
         if (!ipc.TryEnqueue(
                 HostMessageTypes.LogBatch,
                 HostMessagePriority.Data,
                 batch,
-                deadline: DateTimeOffset.UtcNow.AddSeconds(2)))
+                deadline: DateTimeOffset.UtcNow + HostProtocol.SuspectAfter))
         {
             Interlocked.Add(ref droppedPendingLogs, batch.Count);
         }

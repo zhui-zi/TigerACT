@@ -296,9 +296,9 @@ internal sealed partial class HostScenarios
     {
         await PrepareLegacySmokeConfigurationAsync();
         // Only the timing triggers are loaded, so no other closed-loop probe can add TTS noise.
-        const string timingConfiguration = """
+        var timingConfiguration = $$$"""
             <?xml version="1.0" encoding="utf-8"?>
-            <Configuration DebugLevel="Verbose" LogNormalEvents="false" FfxivLogNetwork="false" ShowWelcome="false" WarnAdmin="true" UpdateNotifications="Yes" UpdateCheckMethod="External" UpdateExternalChannelUrl="http://127.0.0.1:1/should-not-run.xml" StartupTriggerType="Trigger" StartupTriggerId="00000000-0000-0000-0000-000000000000" TtsMethod="ACT" StartEndpointOnLaunch="false" AutosaveEnabled="false" Language="English (en)" PreviousNotifiedPluginVersion="2.1.1.2" PluginVersion="2.1.1.2">
+            <Configuration DebugLevel="Verbose" LogNormalEvents="false" FfxivLogNetwork="false" ShowWelcome="false" WarnAdmin="true" UpdateNotifications="Yes" UpdateCheckMethod="External" UpdateExternalChannelUrl="http://127.0.0.1:1/should-not-run.xml" StartupTriggerType="Trigger" StartupTriggerId="00000000-0000-0000-0000-000000000000" TtsMethod="ACT" StartEndpointOnLaunch="false" AutosaveEnabled="false" Language="English (en)" PreviousNotifiedPluginVersion="{{{TriggernometryVersion}}}" PluginVersion="2.1.1.2">
               <Root Id="2f6f2d0e-7a3e-4f71-9c0e-4d7f7d3c1a10" Enabled="true" Name="Timing probe">
                 <Triggers>
                   <Trigger Enabled="true" Id="9d0c3b1e-0f5a-4f0f-8a64-1f2b9a6c0b01" Name="Refire window in game time" RegularExpression="ACTCOMPAT_REFIRE_(?&lt;n&gt;\d+)" Source="Log" PeriodRefire="Deny" RefirePeriodExpression="1000">

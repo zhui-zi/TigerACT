@@ -25,6 +25,8 @@ internal sealed class EncounterModeStateProvider
     private EncounterModeSnapshot snapshot;
     private bool dynamicEventReadFaulted;
 
+    public IReadOnlySet<uint> DutyDamageTerritories { get; }
+
     public EncounterModeStateProvider(
         IDataManager dataManager,
         IClientState clientState,
@@ -46,6 +48,10 @@ internal sealed class EncounterModeStateProvider
                 .ToHashSet();
             explorationTerritories = territoryRows
                 .Where(row => IsExplorationIntendedUse(row.TerritoryIntendedUse.RowId))
+                .Select(static row => row.RowId)
+                .ToHashSet();
+            DutyDamageTerritories = territoryRows
+                .Where(row => row.ContentFinderCondition.RowId != 0 && !explorationTerritories.Contains(row.RowId))
                 .Select(static row => row.RowId)
                 .ToHashSet();
 
@@ -83,6 +89,7 @@ internal sealed class EncounterModeStateProvider
             // the plugin from loading after a game update.
             knownTerritories = new HashSet<uint>();
             explorationTerritories = new HashSet<uint>();
+            DutyDamageTerritories = new HashSet<uint>();
             internalMapsByTerritory = new Dictionary<uint, IReadOnlySet<uint>>();
             baldesionArsenalMaps = new HashSet<uint>();
             largeScaleDynamicEventIds = new HashSet<ushort>();

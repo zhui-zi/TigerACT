@@ -225,6 +225,7 @@ public sealed partial class Plugin
                 ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, UiTheme.Col(headerBg));
 
                 ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
                 ColorLine(UiTheme.TextMuted, $"{entry.StartTime.LocalDateTime:MM-dd HH:mm}");
 
                 ImGui.TableNextColumn();
@@ -362,8 +363,9 @@ public sealed partial class Plugin
     {
         var pos = ImGui.GetCursorScreenPos();
         var availX = MathF.Max(20f, ImGui.GetContentRegionAvail().X);
+        var frameH = ImGui.GetFrameHeight();
         var lineH = ImGui.GetTextLineHeight();
-        var clicked = ImGui.InvisibleButton("##run-toggle", new Vector2(availX, lineH));
+        var clicked = ImGui.InvisibleButton("##run-toggle", new Vector2(availX, frameH));
         var hovered = ImGui.IsItemHovered();
         var draw = ImGui.GetWindowDrawList();
 
@@ -371,12 +373,12 @@ public sealed partial class Plugin
         {
             draw.AddRectFilled(
                 pos - new Vector2(3f * UiScale, 1f),
-                pos + new Vector2(availX, lineH + 1f),
+                pos + new Vector2(availX, frameH + 1f),
                 UiTheme.Col(UiTheme.WithAlpha(UiTheme.TextPrimary, UiTheme.IsLightTheme ? 0.06f : 0.07f)),
                 3f * UiScale);
         }
 
-        // Crisp left-aligned disclosure chevron
+        pos.Y += (frameH - lineH) * 0.5f;
         var chevCenter = new Vector2(pos.X + 5f * UiScale, pos.Y + lineH * 0.52f);
         var chevSize = 3.4f * UiScale;
         var chevCol = UiTheme.Col(hovered || expanded ? UiTheme.Accent : UiTheme.TextSecondary);
@@ -466,7 +468,7 @@ public sealed partial class Plugin
                 : title;
 
         ImGui.AlignTextToFramePadding();
-        if (ImGui.Selectable($"{displayLabel}##pull", false, ImGuiSelectableFlags.None, new Vector2(0, frameH)))
+        if (ImGui.Selectable($"{displayLabel}##pull"))
             ShowDetail(e);
         Hint($"{title} · {zone}\n总伤害 {e.TotalDamage:N0} · 点击查看战斗明细");
         ImGui.TableNextColumn();
@@ -890,7 +892,8 @@ public sealed partial class Plugin
             {
                 import = await NetworkLogImporter.ImportFileAsync(file,
                     actRuntime.ResolveStatusName, cancellationToken: session.Token,
-                    isLimitBreakAction: actRuntime.IsLimitBreakAction).ConfigureAwait(false);
+                    isLimitBreakAction: actRuntime.IsLimitBreakAction,
+                    dutyDamageTerritories: encounterModeStateProvider.DutyDamageTerritories).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (session.IsCancellationRequested) { }
         }, () => Volatile.Write(ref importing, 0));

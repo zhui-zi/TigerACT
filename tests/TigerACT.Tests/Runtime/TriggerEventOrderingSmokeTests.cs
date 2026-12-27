@@ -31,6 +31,7 @@ internal static class TriggerEventOrderingSmokeTests
         await Case("combat-follows-earlier-logs", () => CombatFollowsEarlierLogsAsync(testRoot));
         await Case("combat-cycle-is-not-coalesced", () => CombatCycleIsNotCoalescedAsync(testRoot));
         await Case("noisy-combat-keeps-both-edges", () => NoisyCombatKeepsBothEdgesAsync(testRoot));
+        await Case("log-burst-survives-callback-wait", () => LogBurstSurvivesCallbackWaitAsync(testRoot));
         await Case("log-lines-name-the-next-entity-capture", () => LogLinesNameTheNextEntityCaptureAsync(testRoot));
         return failures;
     }
@@ -117,6 +118,39 @@ internal static class TriggerEventOrderingSmokeTests
                     combat.Contains(HostMessageTypes.CombatEnded) &&
                     combat[^1] == HostMessageTypes.CombatEnded,
                 $"noisy alternation was not bounded to its latest state with both edges; sent=[{string.Join(",", combat)}]");
+        }
+        finally
+        {
+            await StopAsync(running);
+        }
+    }
+
+    private static async Task LogBurstSurvivesCallbackWaitAsync(string root)
+    {
+        var running = CreateRunningSupervisor(root, "log-burst");
+        try
+        {
+            const int batches = 147;
+            const int lines = batches * 128;
+            for (var i = 0; i < lines; i++)
+            {
+                running.Supervisor.PublishLog(DateTimeOffset.Now, i.ToString(), "test", false);
+                if ((i + 1) % 512 == 0) running.Supervisor.FlushLogs();
+            }
+            running.Supervisor.FlushLogs();
+            await Task.Delay(TimeSpan.FromMilliseconds(2100));
+            var sent = await DrainAsync(running.Queue);
+            Require(sent.Count == batches, $"expected {batches} log batches, got {sent.Count}");
+            var expected = 0;
+            foreach (var batch in sent)
+            {
+                Require(batch.Type == HostMessageTypes.LogBatch &&
+                        batch.Deadline <= batch.CreatedAt + HostProtocol.SuspectAfter,
+                    "live logs exceeded the stale-event limit");
+                foreach (var line in batch.Payload.EnumerateArray())
+                    Require(line.GetProperty("Line").GetString() == (expected++).ToString(), "log order changed");
+            }
+            Require(expected == lines, $"expected {lines} lines, got {expected}");
         }
         finally
         {

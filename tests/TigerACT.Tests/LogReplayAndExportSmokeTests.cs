@@ -10,10 +10,112 @@ internal static class LogReplayAndExportSmokeTests
     internal static async Task RunAsync(string testRoot)
     {
         VerifyOwnership();
+        await VerifySharedDamageAsync();
+        await VerifyDutyDamageAsync();
         await VerifyIdentityAndInterruptionAsync(testRoot);
         await VerifyLogImporterAndSinglePullExportAsync(testRoot);
         await VerifyLogReplayControllerAsync(testRoot);
         Console.WriteLine("PASS  Log import, pet and limit break attribution, single-pull export, and replay");
+    }
+
+    private static async Task VerifySharedDamageAsync()
+    {
+        var t = BaseTime;
+        string Actor(string id, string name, string job)
+            => $"03|{t:O}|{id}|{name}|{job}|64|00000000|01|Home|0|0|100000|100000|10000|10000|0|0|0|0|0|0|0|0|deadbeef";
+        string Apply(string source, string name)
+            => $"26|{t.AddSeconds(3):O}|4CC|Higanbana|60.00|{source}|{name}|40001001|Target|00|100000|100000|deadbeef";
+        string Tick(int at, string status, string damage)
+            => $"24|{t.AddSeconds(at):O}|40001001|Target|DoT|{status}|{damage}|90000|100000|0|0|||0|0|0|0|10000003|Other|0|100000|100000|10000|10000|||0|0|0|0|deadbeef";
+        string[] lines =
+        [
+            $"01|{t:O}|04D6|Test|deadbeef", $"02|{t:O}|10000001|Alice|deadbeef",
+            Actor("10000001", "Alice", "22"), Actor("10000002", "Bob", "22"),
+            Actor("10000003", "Other", "13"), Actor("40001001", "Target", "00"),
+            $"11|{t:O}|3|10000001|10000002|10000003|deadbeef",
+            BuildActionLine("21", t.AddSeconds(1), "10000001", "Alice", "1D3F", "Hit",
+                "40001001", "Target", "03", "00640000", 99000, 100000, "00000101"),
+            Tick(2, "0", "123"), Apply("10000001", "Alice"), Apply("10000002", "Bob"),
+            Tick(6, "0", "64"), Tick(6, "2ED", "D"), Tick(9, "0", "64"),
+        ];
+        var pull = NetworkLogImporter.ImportLines(lines).Encounters.Single();
+        var players = pull.Snapshot.Combatants;
+        Check(players.Single(p => p.Name == "Other") is { TotalDamage: 13, DamageHits: 1 },
+            "An unattributed or concurrent tick leaked into the tagged ground effect.");
+        Check(players.Single(p => p.Name == "Alice") is { TotalDamage: > 100, DamageHits: 3 } &&
+              players.Single(p => p.Name == "Bob") is { TotalDamage: > 0, DamageHits: 2 },
+            "Shared damage was not assigned to both active casters, including the final deferred tick.");
+        ActEncounterSnapshot? preview = null;
+        using var replay = new LogReplayController((_, _, _, _) => { }, snapshot => preview = snapshot, () => { });
+        replay.StartFromLines(lines, pull, new LogReplayOptions(Speed: 0, DispatchToOverlays: false,
+            DispatchToExternalHosts: false, UpdateLiveMeter: true, RebaseTimestamps: false, StopOnLiveCombat: true));
+        await replay.WaitForCompletionAsync();
+        Check(replay.Status.State == LogReplayState.Completed && preview is not null &&
+              preview.ActionSummaries.OrderBy(row => (row.CombatantId, row.ActionName))
+                  .SequenceEqual(pull.Snapshot.ActionSummaries.OrderBy(row => (row.CombatantId, row.ActionName))),
+            "Replay recalculated the imported tick estimates.");
+    }
+
+    private static async Task VerifyDutyDamageAsync()
+    {
+        var t = BaseTime;
+        var duties = new HashSet<uint> { 0x4D6 };
+        static bool IsLimitBreak(uint id, string _) => id == 0x5000;
+        string Hit(double seconds, string packet, string action)
+            => BuildActionLine("21", t.AddSeconds(seconds), "10000001", "Alice", action, "Hit",
+                "40001001", "Target", "03", "00640000", 150, 150, packet);
+        string Result(double seconds, string packet, int hp)
+            => $"37|{t.AddSeconds(seconds):O}|40001001|Target|{packet}|{hp}|150|10000|10000|0||0|0|0|0|0";
+        string[] lines =
+        [
+            $"01|{t:O}|0081|Town|deadbeef",
+            Hit(1, "00000101", "07"),
+            $"01|{t.AddSeconds(1.2):O}|04D6|Duty|deadbeef",
+            $"02|{t.AddSeconds(1.2):O}|10000001|Alice|deadbeef",
+            $"03|{t.AddSeconds(1.2):O}|10000001|Alice|15|64|00000000|01|Home|0|0|100000|100000|10000|10000|0|0|0|0|0|0|0|0|deadbeef",
+            $"11|{t.AddSeconds(1.2):O}|1|10000001|deadbeef",
+            Result(1.5, "00000101", 50),
+            Hit(3, "00000102", "5000"), Result(3.1, "00000102", 0),
+            Hit(4, "00000103", "07"), Result(4.2, "00000104", 0),
+        ];
+        var pull = NetworkLogImporter.ImportLines(lines, isLimitBreakAction: IsLimitBreak,
+            dutyDamageTerritories: duties).Encounters.Single();
+        var players = pull.Snapshot.Combatants;
+        Check(pull.Snapshot.TerritoryId == 0x4D6 && pull.StartLineNumber == 1 &&
+              players.Single(p => p.IsLocalPlayer) is { Job: "WAR", TotalDamage: 100, DamageHits: 1 } &&
+              players.Single(p => p.Name == ChineseCombatChatContext.LimitBreakActorName).TotalDamage == 50,
+            "Late zone header, unconfirmed action or lethal Limit Break was miscounted.");
+        ActEncounterSnapshot? preview = null;
+        using var replay = new LogReplayController((_, _, _, _) => { }, s => preview = s, isLimitBreakAction: IsLimitBreak);
+        replay.StartFromLines(lines, pull, new LogReplayOptions(0, false, false, true, false, true));
+        await replay.WaitForCompletionAsync();
+        Check(preview is not null && preview.ActionSummaries.SequenceEqual(pull.Snapshot.ActionSummaries) &&
+              preview.Combatants.Sum(c => c.TotalDamage) == 150, "Preview lost duty confirmation or ownership.");
+
+        var missing = NetworkLogImporter.ImportLines(lines.Where(l => !l.StartsWith("37|", StringComparison.Ordinal)),
+            dutyDamageTerritories: duties).Encounters;
+        Check(missing.Count == 2 && missing[0].Snapshot.TerritoryId == 0x81 &&
+              missing.Sum(p => p.Snapshot.Combatants.Sum(c => c.TotalDamage)) == 300,
+            "Unconfirmed zone transition or missing EffectResult changed raw totals.");
+        var field = NetworkLogImporter.ImportLines(lines, dutyDamageTerritories: new HashSet<uint> { 0x123 }).Encounters;
+        Check(field.Count == 2 && field.Sum(p => p.Snapshot.Combatants.Sum(c => c.TotalDamage)) == 300,
+            "A field encounter used the duty ledger.");
+
+        string Heal(double seconds)
+            => BuildActionLine("21", t.AddSeconds(seconds), "10000001", "Alice", "0087", "Cure",
+                "10000001", "Alice", "04", "00640000", 150, 150, "00000105");
+        string[] healing =
+        [
+            .. lines[2..6], Heal(2), Heal(6), $"260|{t.AddSeconds(6.4):O}|1|0|1|0|deadbeef",
+            Heal(9), Hit(16, "00000106", "07"), Result(16.3, "00000106", 50),
+        ];
+        var healed = NetworkLogImporter.ImportLines(healing, dutyDamageTerritories: duties).Encounters.Single();
+        Check(healed.StartLineNumber == 5 && healed.Snapshot.Combatants.Single() is
+            { TotalDamage: 100, TotalHealing: 200, TotalHealingTaken: 200, TotalOverheal: 200 },
+            "Duty opening heals were dropped or included an earlier out-of-combat cast.");
+        replay.StartFromLines(healing, healed, new LogReplayOptions(0, false, false, true, false, true));
+        await replay.WaitForCompletionAsync();
+        Check(preview?.Combatants.Single().TotalHealing == 200, "Preview lost opening heals.");
     }
 
     private static async Task VerifyLogImporterAndSinglePullExportAsync(string testRoot)

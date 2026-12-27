@@ -42,6 +42,7 @@ public static class HostMessageTypes
     public const string LogBatch = "event.log.batch";
     public const string CombatLogDirectory = "state.combat-log-directory";
     public const string ZoneChanged = "event.zone";
+    public const string FieldInstance = "event.field-instance";
     public const string CombatStarted = "event.combat.start";
     public const string CombatEnded = "event.combat.end";
     public const string FfxivEntities = "state.ffxiv.entities";
@@ -194,6 +195,12 @@ public sealed record HostZoneEvent(
     uint TerritoryId,
     string ZoneName,
     DateTimeOffset Timestamp);
+
+public sealed record HostFieldInstance(ushort TerritoryId, ushort ServerId, ushort Instance, DateTimeOffset Timestamp)
+{
+    public const ushort InitZoneOpcode = 0x00CA;
+    public static bool IsField(uint territory) => territory is 732 or 763 or 795 or 827 or 1252 or 1346;
+}
 
 public sealed record HostSilverDasherNetworkEvent(
     string Connection,

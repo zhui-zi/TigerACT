@@ -35,6 +35,7 @@ internal sealed class LegacyPluginRuntime : IDisposable
     private SilverDasherDataSubscription? silverDasherSubscription;
     private SilverDasherWindowsNotifier? silverDasherWindowsNotifier;
     private long acceptedLogLines;
+    private readonly FieldInstanceTracker fieldInstances = new();
     private bool pendingCombatStart;
     private bool disposed;
 
@@ -272,8 +273,9 @@ internal sealed class LegacyPluginRuntime : IDisposable
         // The game-side parser has already produced this ACT-formatted line.
     }
 
-    public void ChangeZone(uint territoryId, string zoneName)
+    public void ChangeZone(HostZoneEvent zone)
     {
+        var (territoryId, zoneName, _) = zone;
         // Lines still held for an entity capture were produced before this transition.
         HostPluginBridge.FlushTriggernometryLogOrder();
         var target = actMain;
@@ -288,6 +290,14 @@ internal sealed class LegacyPluginRuntime : IDisposable
         // event afterward so plugins still observe the original queued event order.
         HostPluginBridge.PublishTriggernometryZoneChange(territoryId, zoneName);
         SimulantCompatibility.NotifyZoneChanged(territoryId, zoneName);
+        if (fieldInstances.Enter(zone) is { } field)
+            HostPluginBridge.PublishTriggernometryFieldInstance(field, zoneName);
+    }
+
+    public void AcceptFieldInstance(HostFieldInstance field)
+    {
+        if (fieldInstances.Observe(field) is { } zone)
+            HostPluginBridge.PublishTriggernometryFieldInstance(field, zone.ZoneName);
     }
 
     public void SetCombatState(bool inCombat)
@@ -399,6 +409,20 @@ internal sealed class LegacyPluginRuntime : IDisposable
             "success",
             "DeInitPlugin was requested without blocking FFXIV.");
         plugins.Clear();
+        // DeInit can still call into the ACT UI after its bounded join expires.
+        var unloaded = Task.WhenAll(snapshot.Select(static plugin => plugin.Unloaded));
+        if (unloaded.IsCompleted)
+        {
+            StopActUi();
+        }
+        else
+        {
+            unloaded.ConfigureAwait(false).GetAwaiter().OnCompleted(StopActUi);
+        }
+    }
+
+    private void StopActUi()
+    {
         var form = actMain;
         if (form is not null && form.IsHandleCreated)
         {
@@ -406,7 +430,10 @@ internal sealed class LegacyPluginRuntime : IDisposable
             {
                 try
                 {
-                    ActGlobals.Dispose();
+                    if (ReferenceEquals(ActGlobals.oFormActMain, form))
+                    {
+                        ActGlobals.Dispose();
+                    }
                 }
                 finally
                 {
@@ -835,8 +862,6 @@ internal sealed class LegacyPluginHandle : IDisposable
     private readonly Form configurationForm;
     private readonly Thread uiThread;
     private readonly ActPluginData pluginData;
-    private readonly AssemblyLoadContext loadContext;
-    private readonly Func<AssemblyLoadContext, AssemblyName, Assembly?> resolveHandler;
     private readonly HashSet<string> seenDiagnostics = new(StringComparer.Ordinal);
     private readonly Queue<string> seenDiagnosticOrder = new();
     private bool disposed;
@@ -848,8 +873,7 @@ internal sealed class LegacyPluginHandle : IDisposable
         Form configurationForm,
         Thread uiThread,
         ActPluginData pluginData,
-        AssemblyLoadContext loadContext,
-        Func<AssemblyLoadContext, AssemblyName, Assembly?> resolveHandler,
+        Task unloaded,
         string status)
     {
         Id = id;
@@ -858,14 +882,15 @@ internal sealed class LegacyPluginHandle : IDisposable
         this.configurationForm = configurationForm;
         this.uiThread = uiThread;
         this.pluginData = pluginData;
-        this.loadContext = loadContext;
-        this.resolveHandler = resolveHandler;
+        Unloaded = unloaded;
         Status = status;
     }
 
     public string Id { get; }
 
     public string Status { get; }
+
+    public Task Unloaded { get; }
 
     public bool OpenConfiguration()
     {
@@ -964,6 +989,7 @@ internal sealed class LegacyPluginHandle : IDisposable
             return null;
         }
 
+        var unloaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         loadContext.Resolving += Resolve;
         var thread = new Thread(() =>
         {
@@ -1071,6 +1097,11 @@ internal sealed class LegacyPluginHandle : IDisposable
                 }
                 ready.Set();
             }
+            finally
+            {
+                loadContext.Resolving -= Resolve;
+                unloaded.TrySetResult();
+            }
         })
         {
             IsBackground = true,
@@ -1086,7 +1117,6 @@ internal sealed class LegacyPluginHandle : IDisposable
 
         if (failure is not null)
         {
-            loadContext.Resolving -= Resolve;
             ExceptionDispatchInfo.Capture(failure).Throw();
         }
 
@@ -1097,8 +1127,7 @@ internal sealed class LegacyPluginHandle : IDisposable
             form!,
             thread,
             pluginData!,
-            loadContext,
-            Resolve,
+            unloaded.Task,
             finalStatus);
     }
 
@@ -1404,9 +1433,7 @@ internal sealed class LegacyPluginHandle : IDisposable
         if (!uiThread.Join(unloadTimeout))
         {
             Console.Error.WriteLine(
-                $"Legacy plugin '{Id}' UI thread is hung; Host process termination will contain it.");
+                $"Legacy plugin '{Id}' is still unloading; deferring ACT UI shutdown.");
         }
-
-        loadContext.Resolving -= resolveHandler;
     }
 }

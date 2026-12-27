@@ -68,9 +68,11 @@ internal sealed partial class HostScenarios
                 heartbeat.LastReceivedSequence == 2,
                 "Host did not acknowledge receipt of the expired frame.");
             Assert(
+                heartbeat.WorkingSetBytes > 0 &&
+                heartbeat.ThreadCount > 0 &&
                 heartbeat.PrivateBytes > 0 &&
                 heartbeat.AvailablePhysicalMemoryBytes > 0,
-                "Host heartbeat did not publish private bytes and system memory headroom.");
+                "Host heartbeat did not publish process counters and system memory headroom.");
             await HostFrameCodec.WriteAsync(
                 pipe.Writer,
                 HostEnvelope.Create(

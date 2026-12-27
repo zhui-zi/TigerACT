@@ -3193,6 +3193,11 @@ public sealed class SelfHostedActRuntime : IDisposable
             }
             foreach (var item in damageBatch)
             {
+                if (item.IsLimitBreak)
+                {
+                    encounterDetailTracker.ObserveEffectiveDamage(item, null);
+                    continue;
+                }
                 ActPlayerIdentity? owner = null;
                 if (uint.TryParse(
                         item.OwnerId,
@@ -3539,12 +3544,12 @@ public sealed class SelfHostedActRuntime : IDisposable
                     // Keep both rosters and skill details on the same damage source for this snapshot.
                     var useActAttribution = limitBreakActionIds.Count == 0 &&
                         resolved.Any(static row => row.Identity is null && row.Combatant.Damage > 0);
-                    var useEffectResultDamage = !useActAttribution && Day0ParserPolicy.ShouldUseEffectResultConfirmedDamage(
-                        activeEncounterMode, CaptureStatus.IsClientHookActive);
-                    var detailSnapshot = encounterDetailTracker.BuildSnapshot(activeEncounterMode, useActAttribution: useActAttribution);
+                    var useEffectResultDamage = !useActAttribution && (!finished || effectiveDamageLedger.HasActionConfirmation) &&
+                        Day0ParserPolicy.ShouldUseEffectResultConfirmedDamage(activeEncounterMode, CaptureStatus.IsClientHookActive);
+                    var detailSnapshot = encounterDetailTracker.BuildSnapshot(activeEncounterMode, useActAttribution: !useEffectResultDamage);
+                    HashSet<string>? noConfirmedDamage = null;
                     ActCombatantSnapshot ToSnapshot((CombatantData Combatant, ActPlayerIdentity? Identity) item)
                     {
-                        var hitCounts = GetDamageHitCounts(item.Combatant, out var highestDamage);
                         var displayName = item.Identity?.DisplayName ?? item.Combatant.Name;
                         var actorName = item.Identity?.Name ?? item.Combatant.Name;
                         var detailTotals = detailSnapshot.TotalsByCombatant.GetValueOrDefault(displayName);
@@ -3561,9 +3566,11 @@ public sealed class SelfHostedActRuntime : IDisposable
                         var hasEffectiveLimitBreakDamage = isLimitBreakRow &&
                                                            effectiveDamageLedger.TryResolveLimitBreakDamage(
                                                                out effectiveDamage);
-                        var totalDamage = (hasEffectiveDamage || hasEffectiveLimitBreakDamage) && useEffectResultDamage
-                            ? effectiveDamage
-                            : item.Combatant.Damage;
+                        var confirmed = (hasEffectiveDamage || hasEffectiveLimitBreakDamage) && useEffectResultDamage;
+                        var totalDamage = confirmed ? effectiveDamage : item.Combatant.Damage;
+                        var hitCounts = confirmed ? detailTotals.EffectiveHits : GetDamageHitCounts(item.Combatant);
+                        if (confirmed && effectiveDamage == 0 && item.Combatant.Damage > 0)
+                            (noConfirmedDamage ??= new(StringComparer.OrdinalIgnoreCase)).Add(displayName);
                         var totalHealing = detailTotals.TotalHealing;
                         var isLocalPlayer = item.Identity?.IsLocalPlayer == true ||
                                             string.Equals(
@@ -3600,8 +3607,8 @@ public sealed class SelfHostedActRuntime : IDisposable
                                     effectiveEncounterSeconds)
                                 : 0,
                             hitCounts.DirectHits,
-                            highestDamage.Action,
-                            highestDamage.Amount,
+                            hitCounts.HighestDamageAction ?? string.Empty,
+                            hitCounts.HighestDamage,
                             item.Identity?.PartyGroup ?? 0,
                             detailTotals.TotalDamageTaken,
                             detailTotals.TotalHealingTaken,
@@ -3619,7 +3626,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                         var visibleIds = combatants.Concat(parsedPlayers)
                             .Select(static combatant => combatant.Id)
                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                        var visibleSummaries = detailSnapshot.ActionSummaries.Filter(visibleIds);
+                        var visibleSummaries = detailSnapshot.ActionSummaries.Filter(visibleIds, noConfirmedDamage);
                         var visibleDeaths = detailSnapshot.DeathEvents
                             .Where(death => visibleIds.Contains(death.CombatantId))
                             .ToArray();
@@ -3737,7 +3744,8 @@ public sealed class SelfHostedActRuntime : IDisposable
         }
 
         static IReadOnlyList<ActCombatantSnapshot> MergeRows(IReadOnlyList<ActCombatantSnapshot> primaryRows,
-            IReadOnlyList<ActCombatantSnapshot> fallbackRows, IReadOnlyList<ActCombatantSnapshot>? parsed = null)
+            IReadOnlyList<ActCombatantSnapshot> fallbackRows, IReadOnlyList<ActCombatantSnapshot>? parsed = null,
+            IReadOnlyList<ActCombatantSnapshot>? originalParsed = null)
         {
             var merged = primaryRows.ToList();
             foreach (var raw in fallbackRows.Where(static combatant =>
@@ -3746,19 +3754,35 @@ public sealed class SelfHostedActRuntime : IDisposable
                 var index = merged.FindIndex(primaryCombatant =>
                     string.Equals(primaryCombatant.Id, raw.Id, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(primaryCombatant.Name, raw.Name, StringComparison.OrdinalIgnoreCase));
-                if (index >= 0 && merged[index].TotalDamage > 0) continue;
-
                 // A missing ally can still have a complete ACT row, including healing
                 // and incoming damage. Only project players already in the fallback party.
-                var fallbackCombatant = parsed?.FirstOrDefault(row =>
-                    string.Equals(row.Id, raw.Id, StringComparison.OrdinalIgnoreCase)) ?? raw;
+                var parsedRow = parsed?.FirstOrDefault(row =>
+                    string.Equals(row.Id, raw.Id, StringComparison.OrdinalIgnoreCase));
                 if (index < 0)
                 {
-                    merged.Add(fallbackCombatant);
+                    merged.Add(parsedRow ?? raw);
                     continue;
                 }
 
                 var primaryCombatant = merged[index];
+                if (primaryCombatant == parsedRow) continue;
+                // An incomplete party row must not retain stale healing or incoming totals
+                // when ACT has the matching player. A raw-only row cannot replace ACT data.
+                if (parsedRow is not null && string.Equals(parsedRow.Id, primaryCombatant.Id, StringComparison.OrdinalIgnoreCase) &&
+                    originalParsed?.Any(row => string.Equals(row.Id, parsedRow.Id, StringComparison.OrdinalIgnoreCase) &&
+                        (row.TotalDamage > 0 || primaryCombatant.TotalDamage == 0)) == true)
+                {
+                    merged[index] = parsedRow with
+                    {
+                        Name = primaryCombatant.Name,
+                        Job = string.IsNullOrEmpty(primaryCombatant.Job) ? parsedRow.Job : primaryCombatant.Job,
+                        IsLocalPlayer = primaryCombatant.IsLocalPlayer || parsedRow.IsLocalPlayer,
+                        PartyGroup = primaryCombatant.PartyGroup,
+                    };
+                    continue;
+                }
+                if (primaryCombatant.TotalDamage > 0) continue;
+                var fallbackCombatant = parsedRow ?? raw;
                 merged[index] = primaryCombatant with
                 {
                     TotalDamage = fallbackCombatant.TotalDamage,
@@ -3795,7 +3819,7 @@ public sealed class SelfHostedActRuntime : IDisposable
         {
             StartTime = startTime,
             EndTime = endTime,
-            Combatants = MergeRows(primary.Combatants, fallback.Combatants, parsedPlayers),
+            Combatants = MergeRows(primary.Combatants, fallback.Combatants, parsedPlayers, primary.ParsedPlayers),
             ParsedPlayers = parsedPlayers,
             ActionSummaries = mergedSummaries,
             DeathEvents = primary.DeathEvents.Count > 0 ? primary.DeathEvents : fallback.DeathEvents,
@@ -4060,16 +4084,17 @@ public sealed class SelfHostedActRuntime : IDisposable
            (left.EntityId != 0 && left.EntityId == right.EntityId) ||
            string.Equals(left.DisplayName, right.DisplayName, StringComparison.OrdinalIgnoreCase);
 
-    private CombatantHitCounts GetDamageHitCounts(CombatantData combatant, out HighestDamageHit highestDamage)
+    private DamageHitSummary GetDamageHitCounts(CombatantData combatant)
     {
         var allDamage = GetAllOutgoingDamage(combatant);
         if (allDamage is null)
         {
-            highestDamage = new HighestDamageHit(string.Empty, 0);
-            return new CombatantHitCounts(
+            return new DamageHitSummary(
                 Math.Max(0, combatant.Hits),
                 Math.Max(0, combatant.CritHits),
                 0,
+                0,
+                string.Empty,
                 0);
         }
 
@@ -4112,13 +4137,13 @@ public sealed class SelfHostedActRuntime : IDisposable
 
         counter.ProcessedSwings = itemCount;
         damageHitCounters[combatant.Name] = counter;
-        highestDamage = new HighestDamageHit(counter.HighestDamageAction, counter.HighestDamage);
-
-        return new CombatantHitCounts(
+        return new DamageHitSummary(
             counter.Hits,
             counter.CriticalHits,
             counter.DirectHits,
-            counter.CriticalDirectHits);
+            counter.CriticalDirectHits,
+            counter.HighestDamageAction,
+            counter.HighestDamage);
     }
 
     internal static HighestDamageHit GetHighestDamageHit(CombatantData combatant)
@@ -4231,12 +4256,6 @@ public sealed class SelfHostedActRuntime : IDisposable
 
         public void Dispose() => cancellation.Dispose();
     }
-
-    private readonly record struct CombatantHitCounts(
-        int DamageHits,
-        int CriticalHits,
-        int DirectHits,
-        int CriticalDirectHits);
 
     private void TrackPlayerDeaths(IReadOnlyList<ActPlayerIdentity> identities)
     {

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO.Pipes;
 using System.IO;
 using System.Collections.Concurrent;
@@ -372,14 +371,24 @@ internal static class Program
                             {
                                 if (Volatile.Read(ref pluginRuntimeReady) == 1)
                                 {
-                                    pluginRuntime?.ChangeZone(zone.TerritoryId, zone.ZoneName);
+                                    pluginRuntime?.ChangeZone(zone);
                                 }
                                 else
                                 {
-                                    startupEvents.AddEvent(runtime => runtime.ChangeZone(
-                                        zone.TerritoryId,
-                                        zone.ZoneName));
+                                    startupEvents.AddEvent(runtime => runtime.ChangeZone(zone));
                                 }
+                            }
+                        }
+                        break;
+                    case HostMessageTypes.FieldInstance:
+                        if (envelope.Payload.Deserialize<HostFieldInstance>() is { } field)
+                        {
+                            lock (criticalStateSync)
+                            {
+                                if (Volatile.Read(ref pluginRuntimeReady) == 1)
+                                    pluginRuntime?.AcceptFieldInstance(field);
+                                else
+                                    startupEvents.AddEvent(runtime => runtime.AcceptFieldInstance(field));
                             }
                         }
                         break;
@@ -612,29 +621,40 @@ internal static class Program
     {
         while (!cancellationToken.WaitHandle.WaitOne(HostProtocol.HeartbeatInterval))
         {
-            using var process = Process.GetCurrentProcess();
             var heartbeat = HostEnvelope.Create(
-                    options.SessionId,
-                    nextSequence(),
-                    HostMessageTypes.Heartbeat,
-                    HostMessagePriority.Control,
-                    new HostHeartbeat(
-                        lastReceivedSequence(),
-                        outbound.Count,
-                        0,
-                        0,
-                        process.WorkingSet64,
-                        process.PrivateMemorySize64,
-                        SystemMemoryInfo.GetAvailablePhysicalMemoryBytes(),
-                        process.Threads.Count,
-                        pluginHealth(),
-                        pluginStages()));
+                options.SessionId,
+                nextSequence(),
+                HostMessageTypes.Heartbeat,
+                HostMessagePriority.Control,
+                BuildHeartbeat(lastReceivedSequence(), outbound.Count, pluginHealth, pluginStages));
             if (!TryAddOutbound(outbound, heartbeat))
             {
                 Console.Error.WriteLine(
                     "ACT Host heartbeat queue is full; supervisor will treat this as unhealthy.");
             }
         }
+    }
+
+    internal static HostHeartbeat BuildHeartbeat(long received, int queued,
+        Func<IReadOnlyList<HostPluginHealth>> pluginHealth, Func<IReadOnlyList<HostPluginStage>> pluginStages)
+    {
+        var counters = SystemMemoryInfo.ReadHostCounters();
+        var available = SystemMemoryInfo.GetAvailablePhysicalMemoryBytes();
+        IReadOnlyList<HostPluginHealth> health;
+        IReadOnlyList<HostPluginStage> stages;
+        try
+        {
+            health = pluginHealth();
+            stages = pluginStages();
+        }
+        catch (OutOfMemoryException)
+        {
+            // The supervisor still needs the progress and memory sample to recover the Host.
+            health = [];
+            stages = [];
+        }
+        return new(received, queued, 0, 0, counters.WorkingSet, counters.PrivateBytes, available,
+            counters.ThreadCount, health, stages);
     }
 
     private static void WriteLoop(

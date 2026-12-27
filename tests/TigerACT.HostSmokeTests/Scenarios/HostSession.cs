@@ -32,6 +32,10 @@ internal sealed partial class HostScenarios
         }
     }
 
+    // Exercise version migration with the changelog already acknowledged.
+    private Version TriggernometryVersion =>
+        System.Reflection.AssemblyName.GetAssemblyName(triggernometryAssembly!).Version!;
+
     async Task PrepareLegacySmokeConfigurationAsync()
     {
         var configurationDirectory = Path.Combine(configRoot!, "Config");
@@ -39,9 +43,9 @@ internal sealed partial class HostScenarios
         var configurationPath = Path.Combine(
             configurationDirectory,
             "Triggernometry.config.xml");
-        const string configuration = """
+        var configuration = $$$"""
             <?xml version="1.0" encoding="utf-8"?>
-            <Configuration DebugLevel="Verbose" LogNormalEvents="true" FfxivLogNetwork="true" ShowWelcome="false" WarnAdmin="true" UpdateNotifications="Yes" UpdateCheckMethod="External" UpdateExternalChannelUrl="http://127.0.0.1:1/should-not-run.xml" StartupTriggerType="Trigger" StartupTriggerId="00000000-0000-0000-0000-000000000000" TtsMethod="ACT" StartEndpointOnLaunch="false" AutosaveEnabled="false" Language="English (en)" PreviousNotifiedPluginVersion="2.1.1.2" PluginVersion="2.1.1.2">
+            <Configuration DebugLevel="Verbose" LogNormalEvents="true" FfxivLogNetwork="true" ShowWelcome="false" WarnAdmin="true" UpdateNotifications="Yes" UpdateCheckMethod="External" UpdateExternalChannelUrl="http://127.0.0.1:1/should-not-run.xml" StartupTriggerType="Trigger" StartupTriggerId="00000000-0000-0000-0000-000000000000" TtsMethod="ACT" StartEndpointOnLaunch="false" AutosaveEnabled="false" Language="English (en)" PreviousNotifiedPluginVersion="{{{TriggernometryVersion}}}" PluginVersion="2.1.1.2">
               <Root Id="5eef94df-0eaf-41c7-9364-73857a7825e8" Enabled="true" Name="Host smoke">
                 <Triggers>
                   <Trigger Enabled="true" Id="7bddbd49-ec9e-47ea-b6a3-2613cd86128c" Name="Standard log closed loop" RegularExpression="ACTCOMPAT_SMOKE_LINE" Source="Log">

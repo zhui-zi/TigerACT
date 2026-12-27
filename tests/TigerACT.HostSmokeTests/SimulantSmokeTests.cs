@@ -393,6 +393,39 @@ internal static class SimulantSmokeTests
             var hostType = assembly.GetType("Simulant.Core.PluginHost")!;
             var host = hostType.GetProperty("Instance")!.GetValue(null)!;
             var internalInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+            void Unload()
+            {
+                if (standaloneOnly)
+                {
+                    runtime.Dispose();
+                    return;
+                }
+
+                // Keep the last dependency alive past its join timeout.
+                var handles = (IList)runtimeType.GetField("plugins", internalInstance)!.GetValue(runtime)!;
+                var trigger = handles[0]!;
+                var form = (System.Windows.Forms.Form)trigger.GetType()
+                    .GetField("configurationForm", internalInstance)!.GetValue(trigger)!;
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                form.Invoke((Action)(() => form.Disposed += (_, _) =>
+                {
+                    entered.TrySetResult();
+                    release.Task.Wait(TimeSpan.FromSeconds(5));
+                }));
+                try
+                {
+                    runtime.Dispose();
+                    Assert(entered.Task.Wait(TimeSpan.FromSeconds(3)), "Triggernometry did not reach final cleanup.");
+                    Assert(ActGlobals.oFormActMain is { IsDisposed: false }, "ACT exited before plugin cleanup.");
+                }
+                finally
+                {
+                    release.TrySetResult();
+                }
+                Assert(SpinWait.SpinUntil(() => ActGlobals.oFormActMain is null, TimeSpan.FromSeconds(3)),
+                    "ACT remained alive after plugin cleanup.");
+            }
             var isStandalone = assembly.GetName().Version >= new Version(0, 4, 0, 0);
             if (isStandalone)
             {
@@ -437,7 +470,7 @@ internal static class SimulantSmokeTests
                 var xInterop = assembly.GetType("Simulant.ACT.XivPluginInterop")!;
                 Assert(xInterop.GetField("plugin", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null) is not null,
                     "WatchGameProcessAsync did not bind XivPluginInterop.plugin.");
-                runtime.Dispose();
+                Unload();
                 Assert((bool)hostType.GetProperty("Disposed")!.GetValue(host)!, "Original Dispose was skipped.");
                 Assert(hostType.GetProperty("Instance")!.GetValue(null) is null, "Original plugin instance survived unload.");
                 Assert(!errors.ToString().Contains("DeInit failed", StringComparison.Ordinal), errors.ToString());
@@ -476,7 +509,7 @@ internal static class SimulantSmokeTests
 
             // No process subscription is registered against the facade. Unloading must still
             // run the rest of upstream Dispose without a null DataSubscription exception.
-            runtime.Dispose();
+            Unload();
             Assert((bool)hostType.GetProperty("Disposed")!.GetValue(host)!, "Original Dispose was skipped.");
             Assert(hostType.GetProperty("Instance")!.GetValue(null) is null, "Original plugin instance survived unload.");
             Assert(!errors.ToString().Contains("DeInit failed", StringComparison.Ordinal), errors.ToString());

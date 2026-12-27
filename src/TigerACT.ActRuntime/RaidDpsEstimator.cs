@@ -454,7 +454,10 @@ internal sealed class RaidDpsEstimator
         => IsDamageSwingType(swing.SwingType);
 
     internal static bool IsDamageSwingType(int swingType)
-        => swingType is 1 or 2;
+        // FFXIV replaces ACT's default damage types when it installs its tables.
+        => CombatantData.DamageSwingTypes.Count == 0
+            ? swingType is 1 or 2
+            : CombatantData.DamageSwingTypes.Contains(swingType);
 
     internal static bool IsContextualGuaranteedCriticalStatus(uint statusId)
         => statusId == LifeSurgeStatusId;

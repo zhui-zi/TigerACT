@@ -10,7 +10,7 @@
 
   <ItemGroup>
     <!-- Verify the shipped parser's filtering behavior, including its live settings mediator. -->
-    <Reference Include="FFXIV_ACT_Plugin.Config;FFXIV_ACT_Plugin.Common;FFXIV_ACT_Plugin.Logfile">
+    <Reference Include="FFXIV_ACT_Plugin;FFXIV_ACT_Plugin.Config;FFXIV_ACT_Plugin.Common;FFXIV_ACT_Plugin.Logfile;FFXIV_ACT_Plugin.Parse">
       <HintPath>../../vendor/IINACT/external_dependencies/%(Identity).dll</HintPath>
       <Private>true</Private>
     </Reference>

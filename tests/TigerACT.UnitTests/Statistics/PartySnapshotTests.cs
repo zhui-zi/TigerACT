@@ -61,15 +61,23 @@ public sealed class PartySnapshotTests
         var outside = healer with { Id = "Heal@Other", Name = "Heal@Other", TotalDamage = 900 };
         var primary = new ActEncounterSnapshot(Guid.NewGuid(), at, at.AddMinutes(1), "Zone", "Enemy", [self])
             { ParsedPlayers = [self, healer, outside] };
-        if (partial) primary = primary with { Combatants = [self, healer with { TotalDamage = 0 }] };
+        if (partial)
+            primary = primary with
+            {
+                Combatants = [self, healer with
+                {
+                    TotalDamage = parsedDamage > 0 ? 320 : 0, TotalHealing = 50, TotalDamageTaken = 1,
+                    TotalHealingTaken = 0, HealHits = 1, TotalOverheal = 0, Deaths = 0, PartyGroup = 2,
+                }],
+            };
         var raw = new ActCombatantSnapshot(healer.Id, healer.Name, "SGE", false, 450, 0, 0);
         var fallback = primary with { Combatants = [self, raw], ParsedPlayers = [self, raw] };
         var result = SelfHostedActRuntime.MergeFallbackDamage(primary, fallback)!;
         Assert.Equal(2, result.Combatants.Count);
         Assert.Equal(3, result.ParsedPlayers!.Count);
         var partyHealer = Assert.Single(result.Combatants, row => row.Id == healer.Id);
-        Assert.Equal(healer with { TotalDamage = expectedDamage }, partyHealer);
-        Assert.Equal(partyHealer, Assert.Single(result.ParsedPlayers, row => row.Id == healer.Id));
+        Assert.Equal(healer with { TotalDamage = expectedDamage, PartyGroup = partial ? 2 : 0 }, partyHealer);
+        Assert.Equal(partyHealer with { PartyGroup = 0 }, Assert.Single(result.ParsedPlayers, row => row.Id == healer.Id));
         Assert.Contains(outside, result.ParsedPlayers);
     }
 }
