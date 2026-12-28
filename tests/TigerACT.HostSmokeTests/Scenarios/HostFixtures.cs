@@ -30,16 +30,37 @@ internal sealed class BlockingPostNamazuPlugin
     }
 }
 
-public sealed class SilverDasherLoadOrderProbe : IActPluginV1
+public sealed class SilverDasherHostProbe : IActPluginV1
 {
+    internal const string WeaverRequest = "silverdasher-probe:weaver";
+    internal const string WeaverResult = "SilverDasher Weaver probe: ";
+    internal const string WeaverPassed = WeaverResult + "passed";
+
     public void InitPlugin(TabPage pluginScreenSpace, Label pluginStatusText)
     {
         pluginScreenSpace.Text = "Load order probe";
         pluginStatusText.Text = "probe ready";
+        ActGlobals.oFormActMain.OnLogLineRead += OnLog;
+    }
+
+    private static void OnLog(bool imported, LogLineEventArgs args)
+    {
+        if (args.logLine != WeaverRequest) return;
+        // The host isolates callback exceptions. Report failures before the runner times out.
+        try
+        {
+            HostScenarios.ValidateSilverDasherWeaver();
+            Console.WriteLine(WeaverPassed);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"{WeaverResult}failed: {ex.GetBaseException()}");
+        }
     }
 
     public void DeInitPlugin()
     {
+        ActGlobals.oFormActMain.OnLogLineRead -= OnLog;
     }
 }
 

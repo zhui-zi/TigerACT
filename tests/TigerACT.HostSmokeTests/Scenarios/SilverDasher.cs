@@ -124,55 +124,6 @@ internal sealed partial class HostScenarios
             normalizedCeOpcodes["CEDirector"].Value<string>("global") == "0x0304" &&
             normalizedCeOpcodes["CEDirector"].Value<int>("globall") == 48,
             "SilverDasher 0.7 opcode data was not normalized with CEDirector.");
-        var tailorType = rewrittenCore.GetType("SilverDasher.ACT.Doppelgangers.Tailor", throwOnError: true)!;
-        var judge = tailorType.GetMethod(
-                        "Judge",
-                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-                    ?? throw new MissingMethodException(
-                        "SilverDasher.ACT.Doppelgangers.Tailor",
-                        "Judge");
-        Assert(
-            judge.Invoke(null, null) is string { Length: > 0 },
-            "SilverDasher Weaver loaded but did not complete its managed authentication-seal entry point.");
-        var seal = tailorType.GetMethod(
-                       "Seal",
-                       BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
-                       null,
-                       [typeof(string), typeof(string)],
-                       null)
-                   ?? throw new MissingMethodException(
-                       "SilverDasher.ACT.Doppelgangers.Tailor",
-                       "Seal(string,string)");
-        var weave = tailorType.GetMethod(
-                        "Weave",
-                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
-                        null,
-                        [typeof(string), typeof(string)],
-                        null)
-                    ?? throw new MissingMethodException(
-                        "SilverDasher.ACT.Doppelgangers.Tailor",
-                        "Weave(string,string)");
-        string? baselineSeal = null;
-        for (var attempt = 0; attempt < 32; attempt++)
-        {
-            var sealedValue = (string?)seal.Invoke(null, ["0123456789abcdef", "测试角色拉诺西亚"]);
-            Assert(
-                sealedValue is { Length: 44 } && Convert.FromBase64String(sealedValue).Length == 32,
-                $"SilverDasher Tailor.Seal returned corrupted or non-44-char Base64 output: '{sealedValue}'.");
-            baselineSeal ??= sealedValue;
-            Assert(
-                sealedValue == baselineSeal,
-                $"SilverDasher Tailor.Seal was non-deterministic across repeated calls: '{baselineSeal}' vs '{sealedValue}'.");
-        }
-
-        var longSeal = (string?)seal.Invoke(null, ["0123456789abcdef", new string('B', 40)]);
-        Assert(
-            longSeal is { Length: 56 } && Convert.FromBase64String(longSeal).Length == 40,
-            $"SilverDasher Tailor.Seal did not preserve >32-byte Base64 length: '{longSeal}'.");
-        var woven = (string?)weave.Invoke(null, ["{\"id\":100,\"hp\":100,\"map\":1278}", "0123456789abcdef"]);
-        Assert(
-            woven is { Length: > 0 } && Convert.FromBase64String(woven).Length > 0,
-            $"SilverDasher Tailor.Weave did not return valid Base64 output: '{woven}'.");
 
         var cacheRoot = Path.Combine(Path.GetTempPath(), "TigerACT", "silverdasher");
         var patchedLoader = new DirectoryInfo(cacheRoot)
@@ -397,6 +348,62 @@ internal sealed partial class HostScenarios
             Convert.ToHexString(
                 System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(weaverPath))) == weaverHash,
             "SilverDasher runtime rewriting changed the user's original DLL files.");
+    }
+
+    // Weaver must run against the core loaded by the packaged ACT host.
+    internal static void ValidateSilverDasherWeaver()
+    {
+        var rewrittenCore = AppDomain.CurrentDomain.GetAssemblies()
+            .Single(assembly => assembly.GetName().Name == "SilverDasher.Core");
+        var tailorType = rewrittenCore.GetType("SilverDasher.ACT.Doppelgangers.Tailor", throwOnError: true)!;
+        var judge = tailorType.GetMethod(
+                        "Judge",
+                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                    ?? throw new MissingMethodException(
+                        "SilverDasher.ACT.Doppelgangers.Tailor",
+                        "Judge");
+        Assert(
+            judge.Invoke(null, null) is string { Length: > 0 },
+            "SilverDasher Weaver loaded but did not complete its managed authentication-seal entry point.");
+        var seal = tailorType.GetMethod(
+                       "Seal",
+                       BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                       null,
+                       [typeof(string), typeof(string)],
+                       null)
+                   ?? throw new MissingMethodException(
+                       "SilverDasher.ACT.Doppelgangers.Tailor",
+                       "Seal(string,string)");
+        var weave = tailorType.GetMethod(
+                        "Weave",
+                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                        null,
+                        [typeof(string), typeof(string)],
+                        null)
+                    ?? throw new MissingMethodException(
+                        "SilverDasher.ACT.Doppelgangers.Tailor",
+                        "Weave(string,string)");
+        string? baselineSeal = null;
+        for (var attempt = 0; attempt < 32; attempt++)
+        {
+            var sealedValue = (string?)seal.Invoke(null, ["0123456789abcdef", "测试角色拉诺西亚"]);
+            Assert(
+                sealedValue is { Length: 44 } && Convert.FromBase64String(sealedValue).Length == 32,
+                $"SilverDasher Tailor.Seal returned corrupted or non-44-char Base64 output: '{sealedValue}'.");
+            baselineSeal ??= sealedValue;
+            Assert(
+                sealedValue == baselineSeal,
+                $"SilverDasher Tailor.Seal was non-deterministic across repeated calls: '{baselineSeal}' vs '{sealedValue}'.");
+        }
+
+        var longSeal = (string?)seal.Invoke(null, ["0123456789abcdef", new string('B', 40)]);
+        Assert(
+            longSeal is { Length: 56 } && Convert.FromBase64String(longSeal).Length == 40,
+            $"SilverDasher Tailor.Seal did not preserve >32-byte Base64 length: '{longSeal}'.");
+        var woven = (string?)weave.Invoke(null, ["{\"id\":100,\"hp\":100,\"map\":1278}", "0123456789abcdef"]);
+        Assert(
+            woven is { Length: > 0 } && Convert.FromBase64String(woven).Length > 0,
+            $"SilverDasher Tailor.Weave did not return valid Base64 output: '{woven}'.");
     }
 
     static void ValidateSilverDasherZodiarkOpenProcess(byte[] rewrittenImage)
@@ -665,7 +672,7 @@ internal sealed partial class HostScenarios
                     name = "ZZ load order probe",
                     version = "1.0.0",
                     entryAssembly = Path.GetFileName(installedProbe),
-                    entryType = typeof(SilverDasherLoadOrderProbe).FullName,
+                    entryType = typeof(SilverDasherHostProbe).FullName,
                     hostApiVersion = 1,
                 }));
 
@@ -699,7 +706,7 @@ internal sealed partial class HostScenarios
                             new HostPermissionSnapshot(
                                 new Dictionary<string, IReadOnlyList<string>>
                                 {
-                                    ["zz-load-order-probe"] = [],
+                                    ["zz-load-order-probe"] = ["ReadCombatLogs"],
                                     ["silverdasher"] =
                                     [
                                         "ReadCombatLogs",
@@ -759,17 +766,33 @@ internal sealed partial class HostScenarios
                         heartbeatState.Stages.All(stage =>
                             stage.PluginId != "silverdasher" || stage.State != "failed"),
                         "SilverDasher dedicated event frames did not reach the isolated Host.");
+                    const string request = SilverDasherHostProbe.WeaverRequest;
                     await HostFrameCodec.WriteAsync(
                         pipe.Writer,
                         HostEnvelope.Create(
                             session,
                             5,
+                            HostMessageTypes.LogBatch,
+                            HostMessagePriority.Data,
+                            new[] { new HostLogEvent(DateTimeOffset.UtcNow, request, false, request) }),
+                        CancellationToken.None);
+                    await WaitForProcessOutputAsync(host, SilverDasherHostProbe.WeaverResult, TimeSpan.FromSeconds(5));
+                    await HostFrameCodec.WriteAsync(
+                        pipe.Writer,
+                        HostEnvelope.Create(
+                            session,
+                            6,
                             HostMessageTypes.Shutdown,
                             HostMessagePriority.Control,
                             new HostHealth("stopping", "SilverDasher smoke", DateTimeOffset.UtcNow)),
                         CancellationToken.None);
                     await ReadUntilAsync(pipe, HostMessageTypes.ShutdownAck);
                     await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert(host.ExitCode == 0, $"SilverDasher Host exited with code {host.ExitCode}.");
+                    var result = ReadProcessLog(host).Output.Split('\n', StringSplitOptions.TrimEntries)
+                        .Single(line => line.StartsWith(SilverDasherHostProbe.WeaverResult, StringComparison.Ordinal));
+                    Assert(result == SilverDasherHostProbe.WeaverPassed, result);
+                    Console.WriteLine(result);
                 }
                 catch (Exception ex)
                 {
