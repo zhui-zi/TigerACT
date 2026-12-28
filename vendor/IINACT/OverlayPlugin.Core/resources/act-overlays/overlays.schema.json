@@ -1,0 +1,56 @@
+{
+    "$schema": "https://json-schema.org/draft/2019-09/schema",
+    "type": "object",
+    "required": [
+        "version",
+        "overlays"
+    ],
+    "properties": {
+        "version": {
+            "type": "integer",
+            "const": 2
+        },
+        "overlays": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": [
+                    "name",
+                    "uri"
+                ],
+                "properties": {
+                    "name": {
+                        "type": "string"
+                    },
+                    "uri": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "plaintext_uri": {
+                        "type": "string",
+                        "format": "uri"
+                    },
+                    "suggested_width": {
+                      "type": "integer"
+                    },
+                    "suggested_height": {
+                      "type": "integer"
+                    },
+                    "features": {
+                        "type": "array",
+                        "uniqueItems": true,
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "cactbot",
+                                "overlay_ws",
+                                "host_port",
+                                "system"
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
