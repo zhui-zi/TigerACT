@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Windows.Forms;
 using Advanced_Combat_Tracker;
 
 namespace TigerACT.Host;

@@ -10,10 +10,11 @@ public sealed class NetworkActionTests
     private static readonly ActPlayerIdentity[] Party = [Player];
 
     private static ParsedLogLine Action(int second, string effects, string target = "4000000A",
-        string packet = "AA01", int hp = 1000, string action = "1234", string type = "22")
+        string packet = "AA01", int hp = 1000, string action = "1234", string type = "22",
+        string source = "10000001|Player")
     {
         var fields = Enumerable.Repeat(string.Empty, 47).ToArray();
-        $"{type}|time|10000001|Player|{action}|Shot|{target}|Dummy|{effects}".Split('|').CopyTo(fields, 0);
+        $"{type}|time|{source}|{action}|Shot|{target}|Dummy|{effects}".Split('|').CopyTo(fields, 0);
         fields[24] = hp.ToString();
         fields[44] = packet;
         return new ParsedLogLine(Start.AddSeconds(second), fields);
@@ -21,6 +22,58 @@ public sealed class NetworkActionTests
 
     private static ParsedLogLine Result(int second, string target = "4000000a", string packet = "aa01", int hp = 900)
         => new(Start.AddSeconds(second), $"37|time|{target}|Dummy|{packet}|{hp}");
+
+    [Theory]
+    [InlineData("00000000")]
+    [InlineData("invalid!")]
+    [InlineData("1000001")]
+    public void ReusedActorWithoutAnOwnerStopsCreditingTheParty(string missingOwner)
+    {
+        var ledger = new EffectiveDamageLedger();
+        var clock = new EncounterDurationTracker();
+        var details = new EncounterDetailTracker();
+        ledger.StartEncounter(Party);
+        clock.StartEncounter(Start, Party);
+        details.StartEncounter(Party);
+
+        void ObservePet(int second, string owner, bool credited)
+        {
+            var spawn = new ParsedLogLine(Start.AddSeconds(second), $"03|time|4000000b|Pet|00|00|{owner}");
+            var action = Action(second, "03|00640000|04|00320000", source: "4000000B|Pet");
+            var result = Result(second + 1);
+            ledger.Observe(spawn);
+            clock.Observe(spawn, Party);
+            details.Observe(spawn, Party);
+            ledger.Observe(action);
+            clock.Observe(action, Party);
+            Assert.Equal(credited, details.Observe(action, Party));
+            Assert.Equal(credited, ledger.Observe(result));
+            Assert.Equal(credited, clock.Observe(result, Party));
+        }
+
+        ObservePet(1, "10000001", true);
+        ObservePet(3, missingOwner, false);
+        Assert.True(ledger.TryResolveDamage(Player, out var damage));
+        Assert.Equal(100, damage);
+        Assert.Equal(50, details.BuildSnapshot(EncounterMode.DutyAttempt).TotalsByCombatant[Player.CombatantId].TotalHealing);
+    }
+
+    [Theory]
+    [InlineData(26, 900)]
+    [InlineData(45, 777)]
+    [InlineData(47, 777)]
+    public void DeathRecapUsesTheResultOnlyWhenTheBufferedActionHasAPacketId(int fieldCount, long expectedHp)
+    {
+        var details = new EncounterDetailTracker();
+        var hit = Action(1, "03|00640000", target: "10000001", packet: " aa01 ", source: "4000000B|Boss");
+        details.Observe(new ParsedLogLine(hit.Timestamp, hit.Fields[..fieldCount]), Party);
+        details.StartEncounter(Party);
+        details.ObserveRawLine(Start.AddSeconds(2), "37|time|10000001|Player|AA01|777|1000", Party);
+        details.ObserveRawLine(Start.AddSeconds(3), "25|time|10000001|Player|4000000B|Boss", Party);
+
+        var death = Assert.Single(details.BuildSnapshot(EncounterMode.DutyAttempt).DeathEvents);
+        Assert.Equal(expectedHp, Assert.Single(death.RecapEvents!).TargetHpAfter);
+    }
 
     [Fact]
     public void OnePacketCanConfirmMultipleTargetsAndSeveralHitsPerTargetOutOfOrder()
@@ -37,6 +90,9 @@ public sealed class NetworkActionTests
         ledger.StartEncounter(Party);
         clock.StartEncounter(Start, Party);
 
+        var invalidHp = new ParsedLogLine(Start.AddSeconds(2), "37|time|4000000a|Dummy|aa01|bad");
+        Assert.False(ledger.Observe(invalidHp));
+        Assert.False(clock.Observe(invalidHp, Party));
         Assert.False(ledger.Observe(Result(2, packet: "aa02")));
         Assert.False(clock.Observe(Result(2, target: "4000000c"), Party));
         foreach (var line in new[] { Result(3, "4000000b"), Result(4), Result(6) })

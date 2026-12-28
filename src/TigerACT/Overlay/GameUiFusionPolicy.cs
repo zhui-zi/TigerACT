@@ -2,7 +2,6 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Interface;
 using Dalamud.Plugin.Services;
 using TigerACT.ActRuntime;
-using TigerACT.UI;
 
 namespace TigerACT.Overlay;
 

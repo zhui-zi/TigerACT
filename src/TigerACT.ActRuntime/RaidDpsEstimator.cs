@@ -1,5 +1,6 @@
 using Advanced_Combat_Tracker;
 using System.Globalization;
+using static TigerACT.ActRuntime.ParsedLogLine;
 
 namespace TigerACT.ActRuntime;
 
@@ -253,9 +254,6 @@ internal sealed class RaidDpsEstimator
         ObserveStatusFields(timestamp, fields);
         return false;
     }
-
-    public void ObserveStatusLine(DateTimeOffset timestamp, string rawLine)
-        => ObserveStatusFields(timestamp, ParsedLogLine.Split(rawLine));
 
     private void ObserveStatusFields(DateTimeOffset timestamp, string[] fields)
     {
@@ -968,12 +966,6 @@ internal sealed class RaidDpsEstimator
             activePeriodicSnapshots.Remove(pair.Key);
         }
     }
-
-    private static string NormalizeActorId(string value)
-        => uint.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var actorId) &&
-           actorId != 0
-            ? actorId.ToString("X8", CultureInfo.InvariantCulture)
-            : string.Empty;
 
     internal static string NormalizePeriodicEffectName(string effectName)
     {

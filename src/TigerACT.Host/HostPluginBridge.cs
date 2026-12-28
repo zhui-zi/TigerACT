@@ -11,7 +11,6 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Windows.Forms;
 using Advanced_Combat_Tracker;
 using TigerACT.Protocol;
 using Newtonsoft.Json.Linq;
@@ -1079,7 +1078,7 @@ public static partial class HostPluginBridge
     {
         var idAttribute = $"Id=\"{triggerId}\"";
         var searchFrom = 0;
-        var idIndex = -1;
+        int idIndex;
         var triggerStart = -1;
         while ((idIndex = xml.IndexOf(idAttribute, searchFrom, StringComparison.Ordinal)) >= 0)
         {
@@ -1499,6 +1498,14 @@ public static partial class HostPluginBridge
         }
     }
 
+    private static bool ShouldReportDiagnostic(string key, out long repeats)
+    {
+        repeats = DiagnosticRepeats.Count >= 2_048 && !DiagnosticRepeats.ContainsKey(key)
+            ? 1
+            : DiagnosticRepeats.AddOrUpdate(key, 1, static (_, count) => count + 1);
+        return repeats <= 3 || long.IsPow2(repeats);
+    }
+
     public static bool ReportException(
         string pluginId,
         string phase,
@@ -1508,12 +1515,7 @@ public static partial class HostPluginBridge
         var key =
             $"{pluginId}|{phase}|{exception.GetType().FullName}|{exception.Message}|" +
             $"{target?.DeclaringType?.FullName}|{target?.Name}";
-        var repeats = DiagnosticRepeats.Count >= 2_048 &&
-                      !DiagnosticRepeats.ContainsKey(key)
-            ? 1
-            : DiagnosticRepeats.AddOrUpdate(key, 1, static (_, count) => count + 1);
-        var shouldReport = repeats <= 3 || (repeats & (repeats - 1)) == 0;
-        if (!shouldReport)
+        if (!ShouldReportDiagnostic(key, out var repeats))
         {
             return false;
         }
@@ -1554,12 +1556,7 @@ public static partial class HostPluginBridge
     {
         var key =
             $"{pluginId}|{phase}|{exceptionType}|{message}|{sourceType}|{sourceMethod}";
-        var repeats = DiagnosticRepeats.Count >= 2_048 &&
-                      !DiagnosticRepeats.ContainsKey(key)
-            ? 1
-            : DiagnosticRepeats.AddOrUpdate(key, 1, static (_, count) => count + 1);
-        var shouldReport = repeats <= 3 || (repeats & (repeats - 1)) == 0;
-        if (!shouldReport)
+        if (!ShouldReportDiagnostic(key, out var repeats))
         {
             return false;
         }

@@ -1,5 +1,3 @@
-using System.Windows.Forms;
-
 namespace TigerACT.Host;
 
 internal sealed class SilverDasherWindowsNotifier : IDisposable

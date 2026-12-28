@@ -301,20 +301,9 @@ internal static class Program
                             shutdown.Token).ConfigureAwait(false);
                         CompleteOutbound(outbound);
                         await writer.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-                        var postNamazuQueuesStopped = await HostPluginBridge
-                            .StopPostNamazuQueuesAsync()
+                        await StopPluginRuntimeAsync(
+                            "Skipping legacy plugin runtime disposal because a PostNamazu action is still executing; the isolated Host process will exit instead.")
                             .ConfigureAwait(false);
-                        if (postNamazuQueuesStopped &&
-                            Volatile.Read(ref pluginRuntimeReady) == 1 &&
-                            Interlocked.Exchange(ref pluginRuntimeDisposed, 1) == 0)
-                        {
-                            pluginRuntime?.Dispose();
-                        }
-                        else if (!postNamazuQueuesStopped)
-                        {
-                            Console.Error.WriteLine(
-                                "Skipping legacy plugin runtime disposal because a PostNamazu action is still executing; the isolated Host process will exit instead.");
-                        }
                         shutdown.Cancel();
                         return;
                     case HostMessageTypes.CommandRequest:
@@ -512,9 +501,20 @@ internal static class Program
         {
             receiving.Cancel();
             await receive.ConfigureAwait(false);
-            var postNamazuQueuesStopped = await HostPluginBridge
-                .StopPostNamazuQueuesAsync()
+            await StopPluginRuntimeAsync(
+                "Legacy plugin runtime remains undisposed because a PostNamazu action is still executing; process exit is the safe fallback.")
                 .ConfigureAwait(false);
+            CompleteOutbound(outbound);
+            shutdown.Cancel();
+            await Task.WhenAll(
+                    IgnoreCancellationAsync(writer),
+                    IgnoreCancellationAsync(heartbeat))
+                .ConfigureAwait(false);
+        }
+
+        async Task StopPluginRuntimeAsync(string busyMessage)
+        {
+            var postNamazuQueuesStopped = await HostPluginBridge.StopPostNamazuQueuesAsync().ConfigureAwait(false);
             if (postNamazuQueuesStopped &&
                 Volatile.Read(ref pluginRuntimeReady) == 1 &&
                 Interlocked.Exchange(ref pluginRuntimeDisposed, 1) == 0)
@@ -523,15 +523,8 @@ internal static class Program
             }
             else if (!postNamazuQueuesStopped)
             {
-                Console.Error.WriteLine(
-                    "Legacy plugin runtime remains undisposed because a PostNamazu action is still executing; process exit is the safe fallback.");
+                Console.Error.WriteLine(busyMessage);
             }
-            CompleteOutbound(outbound);
-            shutdown.Cancel();
-            await Task.WhenAll(
-                    IgnoreCancellationAsync(writer),
-                    IgnoreCancellationAsync(heartbeat))
-                .ConfigureAwait(false);
         }
     }
 

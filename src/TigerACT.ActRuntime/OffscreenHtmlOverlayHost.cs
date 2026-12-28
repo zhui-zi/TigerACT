@@ -1,10 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Drawing;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Windows.Forms;
 using Dalamud.Plugin.Services;
 using Microsoft.Web.WebView2.Core;
 

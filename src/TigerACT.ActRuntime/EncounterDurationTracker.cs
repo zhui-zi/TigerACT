@@ -1,4 +1,5 @@
 using System.Globalization;
+using static TigerACT.ActRuntime.ParsedLogLine;
 
 namespace TigerACT.ActRuntime;
 
@@ -17,7 +18,7 @@ internal sealed class EncounterDurationTracker
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> ownerIdsByActorId =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<ActionTargetKey, Queue<PendingDamage>> pendingActions = [];
+    private readonly PendingActionQueue<PendingDamage> pendingActions = new();
     private readonly Queue<ParsedLogLine> preEncounterRawLines = new();
     private readonly Dictionary<string, TargetTimeline> targets =
         new(StringComparer.OrdinalIgnoreCase);
@@ -115,7 +116,8 @@ internal sealed class EncounterDurationTracker
             UpdatePartyActorsUnsafe(identities);
             if (fields[0] == "03")
             {
-                ObserveActorUnsafe(timestamp, fields);
+                if (line.UpdateActorOwner(ownerIdsByActorId) is { } actorId)
+                    RememberActorPresenceUnsafe(timestamp, actorId);
                 return false;
             }
             if (fields[0] == "261")
@@ -134,16 +136,6 @@ internal sealed class EncounterDurationTracker
                 return false;
             }
             return ObserveActiveRawLineUnsafe(line);
-        }
-    }
-
-    public double ResolveFightDurationSeconds(DateTimeOffset measurementEndTime)
-    {
-        lock (syncRoot)
-        {
-            return encounterStart != default && measurementEndTime > encounterStart
-                ? (measurementEndTime - encounterStart).TotalSeconds
-                : 0;
         }
     }
 
@@ -200,7 +192,7 @@ internal sealed class EncounterDurationTracker
     {
         lock (syncRoot)
         {
-            RememberActorPresenceUnsafe(timestamp, targetId, targetName);
+            RememberActorPresenceUnsafe(timestamp, ActorKey(targetId, targetName));
         }
     }
 
@@ -250,33 +242,14 @@ internal sealed class EncounterDurationTracker
         };
     }
 
-    private void ObserveActorUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
-    {
-        if (fields.Count < 7 || !IsActorId(fields[2]))
-        {
-            return;
-        }
-        RememberActorPresenceUnsafe(timestamp, fields[2], fields[3]);
-        var actorId = NormalizeActorId(fields[2]);
-        if (IsActorId(fields[6]))
-        {
-            ownerIdsByActorId[actorId] = NormalizeActorId(fields[6]);
-        }
-        else
-        {
-            ownerIdsByActorId.Remove(actorId);
-        }
-    }
-
     private void ObserveActorPresenceUnsafe(
         DateTimeOffset timestamp,
-        IReadOnlyList<string> fields)
+        string[] fields)
     {
-        if (fields.Count < 4 || !IsActorId(fields[3]))
+        if (fields.Length < 4 || ParseFullActorId(fields[3]) is not { } actorId)
         {
             return;
         }
-        var actorId = NormalizeActorId(fields[3]);
         if (string.Equals(fields[2], "Remove", StringComparison.OrdinalIgnoreCase))
         {
             if (actors.TryGetValue(actorId, out var actor))
@@ -287,18 +260,11 @@ internal sealed class EncounterDurationTracker
             {
                 target.RemovedAt = timestamp;
             }
-            return;
         }
-        if (!string.Equals(fields[2], "Add", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(fields[2], "Add", StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            RememberActorPresenceUnsafe(timestamp, actorId);
         }
-        var nameIndex = Array.FindIndex(fields.ToArray(), static field =>
-            string.Equals(field, "Name", StringComparison.OrdinalIgnoreCase));
-        var actorName = nameIndex >= 0 && nameIndex + 1 < fields.Count
-            ? fields[nameIndex + 1]
-            : string.Empty;
-        RememberActorPresenceUnsafe(timestamp, actorId, actorName);
     }
 
     private bool ObserveActionEffectUnsafe(in ParsedLogLine line)
@@ -309,15 +275,11 @@ internal sealed class EncounterDurationTracker
         var (timestamp, fields) = line;
         var sourceId = action.SourceId;
         var targetId = key.TargetId;
-        var ownerId = action.OwnerId ?? ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        var ownerId = action.ResolveOwnerId(ownerIdsByActorId);
         if (!IsPartyOwnedUnsafe(sourceId, ownerId) || partyActorIds.Contains(targetId))
             return false;
 
-        if (!pendingActions.TryGetValue(key, out var queue))
-        {
-            queue = new Queue<PendingDamage>();
-            pendingActions.Add(key, queue);
-        }
+        var queue = pendingActions.ForTarget(key);
         foreach (var hit in action.Hits)
         {
             queue.Enqueue(new PendingDamage(
@@ -336,21 +298,9 @@ internal sealed class EncounterDurationTracker
         DateTimeOffset timestamp,
         IReadOnlyList<string> fields)
     {
-        if (fields.Count < 6 ||
-            !long.TryParse(fields[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var resultHp))
-        {
+        if (pendingActions.Confirm(fields, out var resultHp) is not { } item)
             return false;
-        }
-        var key = ActionTargetKey.Create(fields[4], fields[2]);
-        if (!pendingActions.TryGetValue(key, out var queue) || queue.Count == 0)
-        {
-            return false;
-        }
-        var item = queue.Dequeue();
-        if (queue.Count == 0)
-        {
-            pendingActions.Remove(key);
-        }
+
         var effectiveDamage = resultHp <= 1
             ? Math.Min(item.Amount, Math.Max(0, item.TargetCurrentHp ?? 0))
             : item.Amount;
@@ -404,11 +354,10 @@ internal sealed class EncounterDurationTracker
 
     private bool ObserveDeathUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
     {
-        if (fields.Count < 4 || !IsActorId(fields[2]))
+        if (fields.Count < 4 || ParseFullActorId(fields[2]) is not { } targetId)
         {
             return false;
         }
-        var targetId = NormalizeActorId(fields[2]);
         if (partyActorIds.Contains(targetId) ||
             !targets.TryGetValue(targetId, out var target) ||
             target.MembershipStart == default)
@@ -658,12 +607,8 @@ internal sealed class EncounterDurationTracker
             .Last();
     }
 
-    private void RememberActorPresenceUnsafe(
-        DateTimeOffset timestamp,
-        string actorId,
-        string actorName)
+    private void RememberActorPresenceUnsafe(DateTimeOffset timestamp, string key)
     {
-        var key = ActorKey(actorId, actorName);
         if (string.IsNullOrWhiteSpace(key))
         {
             return;
@@ -701,32 +646,12 @@ internal sealed class EncounterDurationTracker
         => partyActorIds.Contains(sourceId) ||
            !string.IsNullOrWhiteSpace(ownerId) && partyActorIds.Contains(ownerId);
 
-    private static long? ParseDecimalLong(string value)
-        => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
-            ? parsed
-            : null;
-
-    private static bool IsActorId(string value)
-        => value.Length == 8 && uint.TryParse(
-            value,
-            NumberStyles.HexNumber,
-            CultureInfo.InvariantCulture,
-            out var actorId) && actorId != 0;
-
     private static string ActorKey(string actorId, string actorName)
-        => !string.IsNullOrWhiteSpace(NormalizeActorId(actorId))
-            ? NormalizeActorId(actorId)
+        => NormalizeActorId(actorId) is { Length: > 0 } id
+            ? id
             : string.IsNullOrWhiteSpace(actorName)
                 ? string.Empty
                 : $"name:{actorName.Trim().ToUpperInvariant()}";
-
-    private static string NormalizeActorId(string? value)
-        => uint.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var actorId) && actorId != 0
-            ? FormatActorId(actorId)
-            : string.Empty;
-
-    private static string FormatActorId(uint actorId)
-        => actorId == 0 ? string.Empty : actorId.ToString("X8", CultureInfo.InvariantCulture);
 
     private sealed record PendingDamage(
         string SourceId,

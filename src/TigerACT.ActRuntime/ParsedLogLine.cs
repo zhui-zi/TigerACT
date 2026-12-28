@@ -8,9 +8,38 @@ internal readonly record struct ParsedLogLine(DateTimeOffset Timestamp, string[]
 
     public ParsedLogLine(DateTimeOffset timestamp, string raw) : this(timestamp, Split(raw)) { }
 
+    internal static long? ParseDecimalLong(string value)
+        => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+
+    internal static string FormatActorId(uint actorId)
+        => actorId == 0 ? string.Empty : actorId.ToString("X8", CultureInfo.InvariantCulture);
+
+    private static uint ParseHexId(string? value)
+        => uint.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id) ? id : 0;
+
+    internal static string NormalizeActorId(string? value) => FormatActorId(ParseHexId(value));
+
+    // Spawn and owner fields require all eight digits. Other events can omit leading zeros.
+    internal static uint FullActorIdOrZero(string value) => value is { Length: 8 } ? ParseHexId(value) : 0;
+
+    internal static string? ParseFullActorId(string value)
+    {
+        var id = FullActorIdOrZero(value);
+        return id == 0 ? null : FormatActorId(id);
+    }
+
+    internal string? UpdateActorOwner(Dictionary<string, string> owners)
+    {
+        if (Fields.Length < 7 || ParseFullActorId(Fields[2]) is not { } actorId) return null;
+        if (ParseFullActorId(Fields[6]) is { } ownerId)
+            owners[actorId] = ownerId;
+        else
+            owners.Remove(actorId);
+        return actorId;
+    }
+
     // A zero status reports a pooled tick. Its source fields do not identify the attacker.
-    internal static bool HasPeriodicSource(string status)
-        => uint.TryParse(status, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id) && id != 0;
+    internal static bool HasPeriodicSource(string status) => ParseHexId(status) != 0;
 
     internal static string[] Split(string line)
     {

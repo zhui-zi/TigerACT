@@ -5,7 +5,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Windowing;
 using TigerACT.ActRuntime;
-using TigerACT.Meter;
 using TigerACT.Overlay;
 using TigerACT.Parser;
 using TigerACT.Protocol;

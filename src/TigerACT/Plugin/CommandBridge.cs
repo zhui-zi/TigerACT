@@ -1,31 +1,10 @@
-using Dalamud.Game.Command;
-using TigerACT.Audio;
-using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ImGuiNotification;
-using Dalamud.Interface.Textures;
-using Dalamud.Plugin;
-using Dalamud.Plugin.Services;
-using TigerACT.Core.Interfaces;
 using TigerACT.ActRuntime;
-using TigerACT.Compatibility.PluginHost;
-using TigerACT.Compatibility.Cactbot;
-using TigerACT.Core.Models;
-using TigerACT.Core.State;
-using TigerACT.Encounters;
-using TigerACT.Fflogs;
-using TigerACT.Fflogs.Upload;
 using TigerACT.Infrastructure.Ipc;
-using TigerACT.Infrastructure.Logging;
 using TigerACT.Infrastructure.Processes;
-using TigerACT.Meter;
-using TigerACT.Overlay;
-using TigerACT.Parser;
 using TigerACT.Protocol;
-using TigerACT.UI;
 using System.Threading.Channels;
-using System.Numerics;
 using NativeGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
-using NativeFramework = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework;
 
 namespace TigerACT.Plugin;
 

@@ -25,8 +25,6 @@ internal sealed class WasapiAudioPlayer : IDisposable
         this.reportError = reportError;
     }
 
-    public int ActiveCount => activePlaybacks.Count;
-
     public Task PlayPcmAsync(
         PcmAudioBuffer buffer,
         string? outputDeviceId,

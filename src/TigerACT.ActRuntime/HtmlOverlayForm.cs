@@ -2,11 +2,9 @@ using Dalamud.Plugin.Services;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using System.Collections.Concurrent;
-using System.Drawing;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Windows.Forms;
 using static TigerACT.ActRuntime.HtmlOverlayInput;
 
 namespace TigerACT.ActRuntime;

@@ -4,7 +4,6 @@ using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Runtime.Loader;
 using System.Text.Json;
-using System.Windows.Forms;
 using Advanced_Combat_Tracker;
 using TigerACT.Protocol;
 
@@ -1051,15 +1050,14 @@ internal sealed class LegacyPluginHandle : IDisposable
                         "Base UI loaded; optional legacy integration unavailable in external Host.";
                 }
 
-                if (id == "triggernometry" &&
-                    !IsTriggernometryInitialized(instance))
-                {
-                    throw new InvalidOperationException(
-                        $"Triggernometry proxy loaded but core initialization failed: {status.Text}");
-                }
-
                 if (id == "triggernometry")
                 {
+                    if (!IsTriggernometryInitialized(GetTriggernometryInstance(instance)))
+                    {
+                        throw new InvalidOperationException(
+                            $"Triggernometry proxy loaded but core initialization failed: {status.Text}");
+                    }
+
                     LegacyAssemblyRewriter.RegisterTriggernometryPictoAct(loadContext);
                     Console.WriteLine(DescribeTriggernometryState(instance));
                 }
@@ -1131,43 +1129,27 @@ internal sealed class LegacyPluginHandle : IDisposable
             finalStatus);
     }
 
-    private static bool IsTriggernometryInitialized(object proxy)
-    {
-        var realPlugin = proxy.GetType().GetField(
-                "Instance",
-                BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(proxy);
-        var property = realPlugin?.GetType().GetProperty(
-            "isInitialized",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-        return property?.GetValue(realPlugin) is true;
-    }
+    private static object? GetTriggernometryInstance(object proxy)
+        => proxy.GetType().GetField("Instance", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(proxy);
+
+    private static bool IsTriggernometryInitialized(object? plugin)
+        => plugin?.GetType().GetProperty("isInitialized", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(plugin) is true;
+
+    private static int CountField(object target, string name)
+        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(target) is System.Collections.ICollection collection ? collection.Count : -1;
+
+    private static string DescribeTriggerCounts(object plugin)
+        => $"{CountField(plugin, "Triggers")}, " +
+           $"log={CountField(plugin, "ActiveTextTriggers")}, " +
+           $"network={CountField(plugin, "ActiveFFXIVNetworkTriggers")}, " +
+           $"act={CountField(plugin, "ActiveACTTriggers")}";
 
     private static string DescribeTriggernometryState(object proxy)
-    {
-        var realPlugin = proxy.GetType().GetField(
-                "Instance",
-                BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(proxy);
-        if (realPlugin is null)
-        {
-            return "Triggernometry state: proxy core instance is unavailable.";
-        }
-
-        static int CountField(object target, string name)
-            => target.GetType().GetField(
-                    name,
-                    BindingFlags.Instance | BindingFlags.NonPublic)
-                ?.GetValue(target) is System.Collections.ICollection collection
-                ? collection.Count
-                : -1;
-
-        return "Triggernometry state: " +
-               $"all={CountField(realPlugin, "Triggers")}, " +
-               $"log={CountField(realPlugin, "ActiveTextTriggers")}, " +
-               $"network={CountField(realPlugin, "ActiveFFXIVNetworkTriggers")}, " +
-               $"act={CountField(realPlugin, "ActiveACTTriggers")}.";
-    }
+        => GetTriggernometryInstance(proxy) is { } plugin
+            ? $"Triggernometry state: all={DescribeTriggerCounts(plugin)}."
+            : "Triggernometry state: proxy core instance is unavailable.";
 
     public HostPluginStage? GetRuntimeStage()
     {
@@ -1176,7 +1158,7 @@ internal sealed class LegacyPluginHandle : IDisposable
             return null;
         }
 
-        var realPlugin = GetTriggernometryInstance();
+        var realPlugin = GetTriggernometryInstance(instance);
         if (realPlugin is null)
         {
             return new HostPluginStage(
@@ -1187,18 +1169,7 @@ internal sealed class LegacyPluginHandle : IDisposable
                 DateTimeOffset.UtcNow);
         }
 
-        static int CountField(object target, string name)
-            => target.GetType().GetField(
-                    name,
-                    BindingFlags.Instance | BindingFlags.NonPublic)
-                ?.GetValue(target) is System.Collections.ICollection collection
-                ? collection.Count
-                : -1;
-
-        var initialized = realPlugin.GetType().GetProperty(
-                "isInitialized",
-                BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(realPlugin) is true;
+        var initialized = IsTriggernometryInitialized(realPlugin);
         var callbacks = string.Join(
             ",",
             ActGlobals.oFormActMain.GetCallbackHealth()
@@ -1214,10 +1185,7 @@ internal sealed class LegacyPluginHandle : IDisposable
             $"events={CountField(realPlugin, "EventQueue")}, " +
             $"eventQueue={HostPluginBridge.DescribeTriggernometryEventQueue()}, " +
             $"actions={CountField(realPlugin, "ActionQueue")}, " +
-            $"triggers={CountField(realPlugin, "Triggers")}, " +
-            $"log={CountField(realPlugin, "ActiveTextTriggers")}, " +
-            $"network={CountField(realPlugin, "ActiveFFXIVNetworkTriggers")}, " +
-            $"act={CountField(realPlugin, "ActiveACTTriggers")}, " +
+            $"triggers={DescribeTriggerCounts(realPlugin)}, " +
             $"initialized={initialized}, " +
             $"actHandle={ActGlobals.oFormActMain.IsHandleCreated}, " +
             $"ttsHook={ActGlobals.oFormActMain.PlayTtsMethod is not null}, " +
@@ -1232,7 +1200,7 @@ internal sealed class LegacyPluginHandle : IDisposable
             return;
         }
 
-        var realPlugin = GetTriggernometryInstance();
+        var realPlugin = GetTriggernometryInstance(instance);
         if (realPlugin is null)
         {
             return;
@@ -1327,12 +1295,6 @@ internal sealed class LegacyPluginHandle : IDisposable
         }
     }
 
-    private object? GetTriggernometryInstance()
-        => instance.GetType().GetField(
-                "Instance",
-                BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(instance);
-
     // Triggernometry writes its configuration file, persistent variables included (trigger
     // trigger packs keep their settings there), only on its autosave timer and as the last
     // step of DeInitPlugin, after it has stopped its event thread (up to 5 s) and its overlays.
@@ -1347,7 +1309,7 @@ internal sealed class LegacyPluginHandle : IDisposable
             return;
         }
 
-        var realPlugin = GetTriggernometryInstance();
+        var realPlugin = GetTriggernometryInstance(instance);
         var realType = realPlugin?.GetType();
         var save = realType?.GetMethod(
             "SaveCurrentConfig",

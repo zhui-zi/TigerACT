@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using static TigerACT.ActRuntime.ParsedLogLine;
 
 namespace TigerACT.ActRuntime;
 
@@ -7,12 +8,43 @@ internal readonly record struct ActionTargetKey(string PacketId, string TargetId
 {
     // All targets of an area action share one packet ID. Both fields identify the result queue.
     internal static ActionTargetKey Create(string? packetId, string targetId)
-        => new(packetId?.Trim().ToUpperInvariant() ?? string.Empty, NormalizeId(targetId));
+        => new(packetId?.Trim().ToUpperInvariant() ?? string.Empty, NormalizeActorId(targetId));
 
-    internal static string NormalizeId(string id)
-        => uint.TryParse(id, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var value) && value != 0
-            ? value.ToString("X8", CultureInfo.InvariantCulture)
-            : string.Empty;
+    internal static ActionTargetKey? FromResult(IReadOnlyList<string> fields, out long hp)
+    {
+        hp = 0;
+        return fields.Count >= 6 && long.TryParse(fields[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out hp)
+            ? Create(fields[4], fields[2])
+            : null;
+    }
+}
+
+// A type 37 result consumes one hit in packet order, independently for each target.
+internal sealed class PendingActionQueue<T> where T : class
+{
+    private readonly Dictionary<ActionTargetKey, Queue<T>> queues = [];
+
+    internal IEnumerable<T> Hits => queues.Values.SelectMany(static queue => queue);
+
+    internal void Clear() => queues.Clear();
+
+    internal Queue<T> ForTarget(ActionTargetKey key)
+    {
+        if (queues.TryGetValue(key, out var queue)) return queue;
+        queue = new Queue<T>();
+        queues.Add(key, queue);
+        return queue;
+    }
+
+    internal T? Confirm(IReadOnlyList<string> fields, out long hp)
+    {
+        if (ActionTargetKey.FromResult(fields, out hp) is not { } key ||
+            !queues.TryGetValue(key, out var queue) || !queue.TryDequeue(out var hit))
+            return null;
+
+        if (queue.Count == 0) queues.Remove(key);
+        return hit;
+    }
 }
 
 internal readonly record struct NetworkDamageHit(long Amount, bool Critical, bool DirectHit);
@@ -35,7 +67,7 @@ internal sealed class DecodedNetworkAction
     internal uint? ActionId { get; }
     internal uint? SourceEntityId { get; }
     internal string SourceId { get; }
-    internal string? OwnerId { get; }
+    private string? OwnerId { get; }
     internal ActionTargetKey? Target { get; }
     internal long? TargetCurrentHp { get; }
     internal long TotalDamage { get; }
@@ -46,23 +78,23 @@ internal sealed class DecodedNetworkAction
     internal static DecodedNetworkAction? Decode(string[] fields)
         => fields.Length >= FirstEffect + 2 && fields[0] is "21" or "22" ? new(fields) : null;
 
+    internal string ResolveOwnerId(Dictionary<string, string> owners)
+        => OwnerId ?? owners.GetValueOrDefault(SourceId, string.Empty);
+
     private DecodedNetworkAction(string[] fields)
     {
         if (uint.TryParse(fields[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var actionId))
             ActionId = actionId;
         if (uint.TryParse(fields[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var sourceId))
             SourceEntityId = sourceId;
-        SourceId = sourceId == 0 ? string.Empty : sourceId.ToString("X8", CultureInfo.InvariantCulture);
+        SourceId = FormatActorId(sourceId);
+        if (fields.Length > 25) TargetCurrentHp = ParseDecimalLong(fields[24]);
 
         // Short lines can still feed the raw fallback, but cannot be matched to a type 37 result.
         if (fields.Length >= 46)
         {
             Target = ActionTargetKey.Create(fields[44], fields[6]);
-            if (long.TryParse(fields[24], NumberStyles.Integer, CultureInfo.InvariantCulture, out var hp))
-                TargetCurrentHp = hp;
-            if (fields.Length > 46 && fields[46] is { Length: 8 } &&
-                ActionTargetKey.NormalizeId(fields[46]) is { Length: > 0 } owner)
-                OwnerId = owner;
+            if (fields.Length > 46) OwnerId = ParseFullActorId(fields[46]);
         }
 
         var end = Math.Min(FirstEffect + 2 * EffectCount, fields.Length);

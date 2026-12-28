@@ -191,7 +191,7 @@ public static class NetworkLogImporter
         out DateTimeOffset timestamp,
         out string[] fields)
     {
-        if (!ParsedLogLine.TryHeader(line, out var type, out timestamp))
+        if (!ParsedLogLine.TryHeader(line, out _, out timestamp))
         {
             lineType = string.Empty;
             fields = [];
@@ -248,7 +248,7 @@ public static class NetworkLogImporter
         private List<string> headers = [];
         private int nextEncounterIndex = 1;
         private readonly List<OpeningLine> opening = [];
-        private readonly Queue<OpeningLine> preCombatHeals = [];
+        private readonly Queue<(int Number, DateTimeOffset Time, string[] Fields)> preCombatHeals = [];
         private bool IsDuty => dutyDamageTerritories?.Contains(currentTerritoryId) == true;
 
         private readonly record struct OpeningLine(int Number, DateTimeOffset Time, string Raw, string[] Fields);
@@ -268,7 +268,7 @@ public static class NetworkLogImporter
             if (header is not ("01" or "02" or "03" or "11" or "20" or "21" or "22" or "24" or "25"
                 or "26" or "30" or "33" or "37" or "260"))
             {
-                active?.ObserveNonCombatLine(lineNumber);
+                active?.AdvanceLineNumber(lineNumber);
                 return;
             }
 
@@ -362,14 +362,14 @@ public static class NetworkLogImporter
                         actorAddLineById[actorId] = rawLine;
                         identitiesChanged |= IsPlayerActorId(actorId);
                     }
-                    active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
+                    active?.ObserveFields(timestamp, fields, lineNumber);
                     break;
 
                 case "11":
                     roster.Observe(type, fields);
                     lastPartyListLine = rawLine;
                     identitiesChanged = true;
-                    active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
+                    active?.ObserveFields(timestamp, fields, lineNumber);
                     break;
 
                 case "33":
@@ -377,27 +377,19 @@ public static class NetworkLogImporter
                     {
                         var command = fields[3].Trim();
                         if (command is "40000003" or "40000005" or "40000010" or "40000006")
+                        {
                             prePullRegens.Clear();
-                        if (string.Equals(command, "40000003", StringComparison.OrdinalIgnoreCase))
-                        {
-                            active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
-                            FinalizeActive(timestamp, lineNumber, ImportedLogOutcome.Cleared);
+                            active?.ObserveFields(timestamp, fields, lineNumber);
+                            var outcome = command == "40000003" ? ImportedLogOutcome.Cleared : ImportedLogOutcome.Wipe;
+                            FinalizeActive(timestamp, lineNumber, outcome);
                             return;
                         }
-                        if (string.Equals(command, "40000005", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(command, "40000010", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(command, "40000006", StringComparison.OrdinalIgnoreCase))
-                        {
-                            active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
-                            FinalizeActive(timestamp, lineNumber, ImportedLogOutcome.Wipe);
-                            return;
-                        }
-                        if (string.Equals(command, "40000001", StringComparison.OrdinalIgnoreCase))
+                        if (command == "40000001")
                         {
                             FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown);
                         }
                     }
-                    active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
+                    active?.ObserveFields(timestamp, fields, lineNumber);
                     break;
 
                 case "260":
@@ -405,7 +397,7 @@ public static class NetworkLogImporter
                         fields[2].Trim() == "0" &&
                         fields[3].Trim() == "0")
                     {
-                        active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
+                        active?.ObserveFields(timestamp, fields, lineNumber);
                         FinalizeActive(timestamp, lineNumber, ImportedLogOutcome.Unknown);
                         return;
                     }
@@ -418,10 +410,10 @@ public static class NetworkLogImporter
                         while (preCombatHeals.TryDequeue(out var item))
                         {
                             CaptureParticipants(item.Fields[0], item.Fields);
-                            active.ObserveRawLine(item.Time, item.Raw, item.Fields, item.Number);
+                            active.ObserveFields(item.Time, item.Fields, item.Number);
                         }
                     }
-                    active?.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
+                    active?.ObserveFields(timestamp, fields, lineNumber);
                     break;
 
                 case "21":
@@ -436,7 +428,7 @@ public static class NetworkLogImporter
                     break;
 
                 default:
-                    active?.ObserveNonCombatLine(lineNumber);
+                    active?.AdvanceLineNumber(lineNumber);
                     break;
             }
             // A tagged ground effect can share the target and timestamp of a pooled tick.
@@ -474,7 +466,7 @@ public static class NetworkLogImporter
                     if (IsDuty && IsPlayerHealing(type, fields))
                     {
                         TrimHeals(timestamp);
-                        preCombatHeals.Enqueue(new(lineNumber, timestamp, rawLine, fields));
+                        preCombatHeals.Enqueue((lineNumber, timestamp, fields));
                     }
                     return;
                 }
@@ -490,7 +482,7 @@ public static class NetworkLogImporter
 
             identitiesChanged = false;
             CaptureParticipants(type, fields);
-            active.ObserveRawLine(timestamp, rawLine, fields, lineNumber);
+            active.ObserveFields(timestamp, fields, lineNumber);
         }
 
         private ActiveEncounterBuilder BeginEncounter(DateTimeOffset timestamp, int lineNumber)
@@ -757,7 +749,6 @@ public static class NetworkLogImporter
         private readonly int encounterIndex;
         private readonly uint territoryId;
         private readonly string zoneName;
-        private readonly DateTimeOffset startTime;
         private readonly int startLineNumber;
         private readonly IReadOnlyList<string> contextHeaderLines;
         private readonly EncounterDetailTracker detailTracker;
@@ -802,7 +793,6 @@ public static class NetworkLogImporter
             this.encounterIndex = encounterIndex;
             this.territoryId = territoryId;
             this.zoneName = zoneName;
-            this.startTime = startTime;
             firstCombatTime = startTime;
             lastCombatTime = startTime;
             this.startLineNumber = startLineNumber;
@@ -830,7 +820,7 @@ public static class NetworkLogImporter
             foreach (var header in contextHeaderLines)
                 if (header.StartsWith("26|", StringComparison.Ordinal) &&
                     TryParseLogLineHeader(header, out _, out var applied, out var fields))
-                    ObserveRawLine(applied, header, fields, startLineNumber);
+                    ObserveFields(applied, fields, startLineNumber);
         }
 
         public int StartLineNumber => startLineNumber;
@@ -845,20 +835,12 @@ public static class NetworkLogImporter
             RebuildIdentityLookup();
         }
 
-        public void ObserveNonCombatLine(int lineNumber)
-        {
-            if (lineNumber > lastLineNumber)
-            {
-                lastLineNumber = lineNumber;
-            }
-        }
+        public void AdvanceLineNumber(int lineNumber)
+            => lastLineNumber = Math.Max(lastLineNumber, lineNumber);
 
-        public void ObserveRawLine(DateTimeOffset timestamp, string rawLine, string[] fields, int lineNumber)
+        public void ObserveFields(DateTimeOffset timestamp, string[] fields, int lineNumber)
         {
-            if (lineNumber > lastLineNumber)
-            {
-                lastLineNumber = lineNumber;
-            }
+            AdvanceLineNumber(lineNumber);
 
             if (fields.Length >= 2 && fields[0] is "21" or "22" or "24" or "25")
             {

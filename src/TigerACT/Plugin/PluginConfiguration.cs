@@ -6,7 +6,6 @@ using TigerACT.Compatibility.PluginHost;
 using TigerACT.Encounters;
 using TigerACT.Fflogs;
 using Newtonsoft.Json;
-using TigerACT.UI;
 
 namespace TigerACT.Plugin;
 

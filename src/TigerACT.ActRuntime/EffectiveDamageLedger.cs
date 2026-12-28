@@ -1,5 +1,6 @@
 using Advanced_Combat_Tracker;
 using System.Globalization;
+using static TigerACT.ActRuntime.ParsedLogLine;
 
 namespace TigerACT.ActRuntime;
 
@@ -22,7 +23,7 @@ internal sealed class EffectiveDamageLedger
     private readonly HashSet<uint> partyEntityIds = [];
     private readonly Dictionary<string, string> ownerIdsByActorId =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<ActionTargetKey, Queue<PendingActionDamage>> pendingActions = [];
+    private readonly PendingActionQueue<PendingActionDamage> pendingActions = new();
     private readonly List<PendingPeriodicDamage> pendingPeriodicEffects = [];
     private readonly Dictionary<string, NormalizedDamageCandidate> lastSingleEffects = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<NormalizedDamageCandidate> normalizedCandidates = [];
@@ -171,9 +172,7 @@ internal sealed class EffectiveDamageLedger
                 return;
             }
             item = ResolveNormalizedSourceIdentity(item, identities);
-            if (pendingActions.Values
-                .SelectMany(static queue => queue)
-                .Any(action => MatchesAction(item, action)))
+            if (pendingActions.Hits.Any(action => MatchesAction(item, action)))
             {
                 return;
             }
@@ -207,7 +206,7 @@ internal sealed class EffectiveDamageLedger
             if (fields[0] == "03")
             {
                 var changed = encounterActive && FlushPeriodicEffectsUnsafe(timestamp);
-                ObserveActorUnsafe(fields);
+                line.UpdateActorOwner(ownerIdsByActorId);
                 return changed;
             }
             if (!encounterActive)
@@ -267,23 +266,6 @@ internal sealed class EffectiveDamageLedger
         }
     }
 
-    private void ObserveActorUnsafe(IReadOnlyList<string> fields)
-    {
-        if (fields.Count < 7 || !IsActorId(fields[2]))
-        {
-            return;
-        }
-        var actorId = NormalizeActorId(fields[2]);
-        if (IsActorId(fields[6]))
-        {
-            ownerIdsByActorId[actorId] = NormalizeActorId(fields[6]);
-        }
-        else
-        {
-            ownerIdsByActorId.Remove(actorId);
-        }
-    }
-
     private bool ObserveActiveRawLineUnsafe(in ParsedLogLine line)
     {
         var (timestamp, fields) = line;
@@ -308,17 +290,12 @@ internal sealed class EffectiveDamageLedger
 
         var (timestamp, fields) = line;
         var sourceId = action.SourceId;
-        var ownerId = action.OwnerId ?? ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        var ownerId = action.ResolveOwnerId(ownerIdsByActorId);
         if (!IsPartyOwnedUnsafe(sourceId, ownerId))
             return;
 
         var isLimitBreak = isLimitBreakAction?.Invoke(action.ActionId ?? 0, fields[5]) == true;
-        if (!pendingActions.TryGetValue(key, out var queue))
-        {
-            queue = new Queue<PendingActionDamage>();
-            pendingActions.Add(key, queue);
-        }
-
+        var queue = pendingActions.ForTarget(key);
         foreach (var hit in action.Hits)
         {
             var pending = new PendingActionDamage(
@@ -341,25 +318,9 @@ internal sealed class EffectiveDamageLedger
 
     private bool ObserveEffectResultUnsafe(IReadOnlyList<string> fields)
     {
-        if (fields.Count < 6 ||
-            !long.TryParse(fields[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var resultHp))
-        {
+        if (pendingActions.Confirm(fields, out var resultHp) is not { } item)
             return false;
-        }
-
-        var key = ActionTargetKey.Create(fields[4], fields[2]);
-        if (!pendingActions.TryGetValue(key, out var queue) || queue.Count == 0)
-        {
-            return false;
-        }
-
-        var item = queue.Dequeue();
         HasActionConfirmation = true;
-        if (queue.Count == 0)
-        {
-            pendingActions.Remove(key);
-        }
-
         var currentHp = ResolveTargetEffectiveHpUnsafe(item.TargetId, item.TargetCurrentHp);
         var effectiveDamage = resultHp <= 1
             ? Math.Min(item.Amount, Math.Max(0, currentHp))
@@ -511,7 +472,7 @@ internal sealed class EffectiveDamageLedger
         }
 
         if (candidates.Length == 1 && !periodic.IsLethal && periodic.RawEffectiveDamage > 0 &&
-            candidates[0].IsPartyOwned && IsActorId(candidates[0].SourceId))
+            candidates[0].IsPartyOwned && FullActorIdOrZero(candidates[0].SourceId) != 0)
             lastSingleEffects[periodic.TargetId] = candidates[0];
         else
             lastSingleEffects.Remove(periodic.TargetId);
@@ -682,35 +643,15 @@ internal sealed class EffectiveDamageLedger
                string.Equals(leftName, rightName, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static long? ParseDecimalLong(string value)
-        => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
-            ? parsed
-            : null;
-
     private static string ResolveTagActorId(MasterSwing swing, string key)
         => swing.Tags.TryGetValue(key, out var value)
             ? NormalizeActorId(value?.ToString())
             : string.Empty;
 
-    private static bool IsActorId(string value)
-        => value.Length == 8 && uint.TryParse(
-            value,
-            NumberStyles.HexNumber,
-            CultureInfo.InvariantCulture,
-            out var actorId) && actorId != 0;
-
     private static string ActorKey(string actorId, string actorName)
         => !string.IsNullOrWhiteSpace(actorId)
             ? NormalizeActorId(actorId)
             : $"name:{actorName.Trim().ToUpperInvariant()}";
-
-    private static string NormalizeActorId(string? value)
-        => uint.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var actorId) && actorId != 0
-            ? FormatActorId(actorId)
-            : string.Empty;
-
-    private static string FormatActorId(uint actorId)
-        => actorId == 0 ? string.Empty : actorId.ToString("X8", CultureInfo.InvariantCulture);
 
     private sealed record PendingActionDamage(
         DateTimeOffset Timestamp,

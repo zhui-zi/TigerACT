@@ -5,14 +5,12 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Drawing;
 using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Windows.Forms;
 using Newtonsoft.Json.Linq;
 using TigerACT.Protocol;
 
@@ -631,12 +629,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                     cactbotDirectory,
                     new Uri(webSocketUri),
                     out _))
-            .Select(template => new ActOverlayTemplate(
-                template.Name,
-                template.Uri,
-                template.SuggestedWidth ?? 900,
-                template.SuggestedHeight ?? 500,
-                template.Features.Contains("cactbot")))
+            .Select(ToOverlayTemplate)
             .ToList();
         if (File.Exists(raidbossHtml))
         {
@@ -1477,12 +1470,7 @@ public sealed class SelfHostedActRuntime : IDisposable
     private static readonly Lazy<IReadOnlyList<ActOverlayTemplate>> BuiltInCustomTemplatesCache = new(() =>
         LoadOverlayTemplateConfig().Overlays
             .Where(template => !template.Features.Contains("system") && !template.Features.Contains("cactbot"))
-            .Select(template => new ActOverlayTemplate(
-                template.Name,
-                template.Uri,
-                template.SuggestedWidth ?? 900,
-                template.SuggestedHeight ?? 500,
-                false))
+            .Select(ToOverlayTemplate)
             .ToArray());
 
     public static IReadOnlyList<ActOverlayTemplate> BuiltInCustomTemplates
@@ -1500,23 +1488,13 @@ public sealed class SelfHostedActRuntime : IDisposable
 
         return sources
             .Where(template => !template.Features.Contains("system"))
-            .Select(template => new ActOverlayTemplate(
-                template.Name,
-                template.Uri,
-                template.SuggestedWidth ?? 900,
-                template.SuggestedHeight ?? 500,
-                template.Features.Contains("cactbot")))
+            .Select(ToOverlayTemplate)
             .ToArray();
     }
 
-    internal static Uri ProbeTemplatePageUri(string templateName, Uri webSocketUri, bool officialPage)
-        => BuildTemplateUri(
-            LoadOverlayTemplateConfig().Overlays.First(template => string.Equals(
-                template.Name,
-                templateName,
-                StringComparison.OrdinalIgnoreCase)),
-            webSocketUri,
-            officialPage);
+    private static ActOverlayTemplate ToOverlayTemplate(OverlayTemplateSource source)
+        => new(source.Name, source.Uri, source.SuggestedWidth ?? 900, source.SuggestedHeight ?? 500,
+            source.Features.Contains("cactbot"));
 
     // Ember's own site opens no socket when it is handed HOST_PORT; the copy on IINACT's proxy
     // is adapted and does. These templates have no page of their own that works here.

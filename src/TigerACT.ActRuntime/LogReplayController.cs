@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text;
 
 namespace TigerACT.ActRuntime;
 
@@ -627,7 +626,7 @@ public sealed class LogReplayController : IDisposable
                     builder.RefreshContext();
             }
 
-            builder.ObserveRawLine(ts, rawLine, fields, encounter.StartLineNumber + offset);
+            builder.ObserveFields(ts, fields, encounter.StartLineNumber + offset);
         }
 
         public ActEncounterSnapshot? BuildSnapshot(DateTimeOffset currentTime, bool isActive)

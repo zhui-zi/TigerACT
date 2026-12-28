@@ -96,8 +96,8 @@ public sealed class EdgeTtsDalamudClient : IEdgeTtsBridge
             // InstalledPlugins may throw during early unload; fall through to IPC gate check.
         }
 
-        var ipcReady = false;
-        var supportsStop = false;
+        bool ipcReady;
+        bool supportsStop;
         try
         {
             ipcReady = speakSubscriber.HasAction || speakWithOptionsModernSubscriber.HasAction;

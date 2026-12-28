@@ -88,15 +88,4 @@ public static class JobDisplayFormatter
         var normalized = job.Trim().ToUpperInvariant();
         return string.IsNullOrWhiteSpace(normalized) ? "?" : normalized;
     }
-
-    internal static bool IsSupportedJobCode(string job)
-        => SupportedJobCodes.Contains(job, StringComparer.Ordinal);
-
-    internal static string? IconFolder(JobDisplayStyle style) => style switch
-    {
-        JobDisplayStyle.MinimalIcon => "Minimal",
-        JobDisplayStyle.ClassicIcon => "Classic",
-        JobDisplayStyle.FlatIcon => "Flat",
-        _ => null,
-    };
 }

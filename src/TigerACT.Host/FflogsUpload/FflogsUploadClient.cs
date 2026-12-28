@@ -3,15 +3,11 @@
 // service, which also keeps later upstream fixes easy to carry over.
 #nullable disable
 
-using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 
 namespace TigerACT.Host.FflogsUpload

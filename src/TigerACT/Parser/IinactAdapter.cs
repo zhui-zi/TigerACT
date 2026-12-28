@@ -15,7 +15,6 @@ public sealed class IinactAdapter : IParserEngine
     private readonly EncounterStateStore stateStore;
     private readonly EncounterService encounterService;
     private readonly Func<string> getLogDirectory;
-    private readonly IFramework framework;
     private readonly Func<EncounterModeSnapshot> getEncounterModeSnapshot;
     private readonly Func<CancellationToken, Task>? prepareParser;
     private readonly Func<bool> parserEnabled;
@@ -60,7 +59,6 @@ public sealed class IinactAdapter : IParserEngine
         this.stateStore = stateStore;
         this.encounterService = encounterService;
         this.getLogDirectory = getLogDirectory;
-        this.framework = framework;
         this.getEncounterModeSnapshot = getEncounterModeSnapshot;
         this.parserEnabled = parserEnabled;
         this.overlayEnabled = overlayEnabled;

@@ -1,5 +1,6 @@
 using Advanced_Combat_Tracker;
 using System.Globalization;
+using static TigerACT.ActRuntime.ParsedLogLine;
 
 namespace TigerACT.ActRuntime;
 
@@ -45,7 +46,7 @@ internal sealed class EncounterDetailTracker
     // Bounded death recaps keyed by combatant.
     private readonly Dictionary<string, List<MutableRecapEvent>> recapBuffersByPlayer =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<PendingRecapKey, MutableRecapEvent> pendingEffectResults = [];
+    private readonly Dictionary<ActionTargetKey, MutableRecapEvent> pendingEffectResults = [];
     private readonly List<ActDeathEventSnapshot> recordedDeaths = [];
 
     private bool encounterActive;
@@ -83,9 +84,7 @@ internal sealed class EncounterDetailTracker
             encounterActive = true;
             foreach (var buffered in preEncounterRawLines)
             {
-                ObserveActiveRawLineUnsafe(
-                    buffered.Timestamp,
-                    buffered.Fields);
+                ObserveActiveRawLineUnsafe(buffered);
             }
             preEncounterRawLines.Clear();
         }
@@ -143,7 +142,7 @@ internal sealed class EncounterDetailTracker
             UpdateTrackedIdentitiesUnsafe(identities);
             if (fields[0] == "03")
             {
-                ObserveActorUnsafe(fields);
+                line.UpdateActorOwner(ownerIdsByActorId);
                 return false;
             }
 
@@ -154,7 +153,7 @@ internal sealed class EncounterDetailTracker
             }
 
             var previous = rawHealingCount;
-            ObserveActiveRawLineUnsafe(timestamp, fields);
+            ObserveActiveRawLineUnsafe(line);
             return previous != rawHealingCount;
         }
     }
@@ -495,32 +494,15 @@ internal sealed class EncounterDetailTracker
         observedRawIncomingDamage = false;
     }
 
-    private void ObserveActorUnsafe(IReadOnlyList<string> fields)
+    private void ObserveActiveRawLineUnsafe(in ParsedLogLine line)
     {
-        if (fields.Count < 7 || !IsActorId(fields[2]))
-        {
-            return;
-        }
-
-        var actorId = NormalizeActorId(fields[2]);
-        if (IsActorId(fields[6]))
-        {
-            ownerIdsByActorId[actorId] = NormalizeActorId(fields[6]);
-        }
-        else
-        {
-            ownerIdsByActorId.Remove(actorId);
-        }
-    }
-
-    private void ObserveActiveRawLineUnsafe(DateTimeOffset timestamp, string[] fields)
-    {
+        var (timestamp, fields) = line;
         PrunePendingEffectResultsUnsafe(timestamp);
         switch (fields[0])
         {
             case "21":
             case "22":
-                ObserveActionEffectUnsafe(timestamp, fields);
+                ObserveActionEffectUnsafe(line);
                 break;
             case "24":
                 ObservePeriodicEffectUnsafe(timestamp, fields);
@@ -535,21 +517,18 @@ internal sealed class EncounterDetailTracker
         }
     }
 
-    private void ObserveActionEffectUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
+    private void ObserveActionEffectUnsafe(in ParsedLogLine line)
     {
-        if (fields.Count < 10)
-        {
-            return;
-        }
+        if (line.Action is not { } action) return;
 
-        var sourceId = NormalizeActorId(fields[2]);
+        var (timestamp, fields) = line;
+        var sourceId = action.SourceId;
         var sourceName = fields[3].Trim();
         var actionName = NormalizeActionName(fields[5], "Attack");
-        var targetId = NormalizeActorId(fields[6]);
+        var (packetId, targetId) = action.Target ??
+            ActionTargetKey.Create(fields.Length > 44 ? fields[44] : null, fields[6]);
         var targetName = fields[7].Trim();
-        var ownerId = fields.Count > 46 && IsActorId(fields[46])
-            ? NormalizeActorId(fields[46])
-            : ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        var ownerId = action.ResolveOwnerId(ownerIdsByActorId);
 
         var sourcePlayer = ResolveTrackedPlayerUnsafe(sourceId, ownerId, sourceName);
         var targetPlayer = ResolveTrackedPlayerUnsafe(targetId, string.Empty, targetName);
@@ -563,14 +542,11 @@ internal sealed class EncounterDetailTracker
             return;
         }
 
-        var targetHp = fields.Count > 25 ? ParseDecimalLong(fields[24]) : null;
-        var targetMaxHp = fields.Count > 25 ? ParseDecimalLong(fields[25]) : null;
-        var packetId = fields.Count > 44 ? NormalizePacketId(fields[44]) : string.Empty;
-
-        var runningHp = targetHp;
+        var runningHp = action.TargetCurrentHp;
+        var targetMaxHp = fields.Length > 25 ? ParseDecimalLong(fields[25]) : null;
         long? runningSourceHp = null;
         long? sourceMaxHp = null;
-        for (var effectIndex = 8; effectIndex + 1 < Math.Min(24, fields.Count); effectIndex += 2)
+        for (var effectIndex = 8; effectIndex + 1 < Math.Min(24, fields.Length); effectIndex += 2)
         {
             if (FfxivActionEffectDecoder.TryDecodeHealing(
                     fields[effectIndex],
@@ -581,7 +557,7 @@ internal sealed class EncounterDetailTracker
             {
                 // One action can heal both actors. Self-targeted actions share a single HP pool.
                 var separateSource = appliesToSource && sourceId != targetId;
-                if (separateSource && fields.Count > 35)
+                if (separateSource && fields.Length > 35)
                 {
                     runningSourceHp ??= ParseDecimalLong(fields[34]);
                     sourceMaxHp ??= ParseDecimalLong(fields[35]);
@@ -596,7 +572,7 @@ internal sealed class EncounterDetailTracker
                 }
 
                 if (isLimitBreakAction != null &&
-                    uint.TryParse(fields[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var actionId) &&
+                    action.ActionId is { } actionId &&
                     isLimitBreakAction(actionId, actionName)) continue;
                 RecordHealingUnsafe(timestamp, sourcePlayer, sourceName, recipient, actionName,
                     healAmount, overheal, healCritical, recipientHp, recipientMaxHp,
@@ -797,24 +773,9 @@ internal sealed class EncounterDetailTracker
 
     private void ObserveEffectResultUnsafe(IReadOnlyList<string> fields)
     {
-        if (fields.Count < 7 ||
-            !long.TryParse(fields[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var resultHp))
-        {
+        if (fields.Count < 7 || ActionTargetKey.FromResult(fields, out var resultHp) is not { } key ||
+            !pendingEffectResults.Remove(key, out var recap))
             return;
-        }
-
-        var targetId = NormalizeActorId(fields[2]);
-        var packetId = NormalizePacketId(fields[4]);
-        if (string.IsNullOrEmpty(targetId) || string.IsNullOrEmpty(packetId))
-        {
-            return;
-        }
-
-        var key = new PendingRecapKey(packetId, targetId);
-        if (!pendingEffectResults.Remove(key, out var recap))
-        {
-            return;
-        }
 
         recap.TargetHpAfter = resultHp;
         if (long.TryParse(fields[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxHp) && maxHp > 0)
@@ -951,7 +912,7 @@ internal sealed class EncounterDetailTracker
             return;
         }
 
-        pendingEffectResults[new PendingRecapKey(packetId, targetId)] = recap;
+        pendingEffectResults[new ActionTargetKey(packetId, targetId)] = recap;
     }
 
     private void PrunePendingEffectResultsUnsafe(DateTimeOffset timestamp)
@@ -1110,31 +1071,6 @@ internal sealed class EncounterDetailTracker
 
     private static string NormalizeActionName(string? name, string fallback)
         => string.IsNullOrWhiteSpace(name) ? fallback : name.Trim();
-
-    private static long? ParseDecimalLong(string value)
-        => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
-            ? parsed
-            : null;
-
-    private static bool IsActorId(string value)
-        => value.Length == 8 && uint.TryParse(
-            value,
-            NumberStyles.HexNumber,
-            CultureInfo.InvariantCulture,
-            out var actorId) && actorId != 0;
-
-    private static string NormalizeActorId(string? value)
-        => uint.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var actorId) && actorId != 0
-            ? FormatActorId(actorId)
-            : string.Empty;
-
-    private static string NormalizePacketId(string value)
-        => value.Trim().ToUpperInvariant();
-
-    private static string FormatActorId(uint actorId)
-        => actorId == 0 ? string.Empty : actorId.ToString("X8", CultureInfo.InvariantCulture);
-
-    private readonly record struct PendingRecapKey(string PacketId, string TargetId);
 
     private readonly struct ActionBucketKey(
         string combatantId,

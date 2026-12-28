@@ -51,8 +51,6 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
     public int ActiveNativeWindowCount { get; private set; }
 
-    public int ActiveTextureCount => textures.Count;
-
     internal void DrawRaidboss(NativeCactbotSnapshot snapshot, HtmlOverlayWindowSettings settings, string name)
     {
         nativeCactbotRenderer.Draw(snapshot, settings, name);

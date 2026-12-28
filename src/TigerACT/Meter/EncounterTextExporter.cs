@@ -130,8 +130,8 @@ public static class EncounterTextExporter
             }
             else if (sortMode == MeterSortMode.Dps && self.DamageHits > 0)
             {
-                var crit = Math.Clamp(self.CriticalHits, 0, self.DamageHits) * 100.0 / self.DamageHits;
-                var dh = Math.Clamp(self.DirectHits, 0, self.DamageHits) * 100.0 / self.DamageHits;
+                var crit = MeterService.CalculateHitRate(self.CriticalHits, self.DamageHits) ?? 0;
+                var dh = MeterService.CalculateHitRate(self.DirectHits, self.DamageHits) ?? 0;
                 sb.Append(" · ").Append(text.Get("暴击", "Crit")).Append(' ').Append(crit.ToString("0.0", CultureInfo.InvariantCulture)).Append('%')
                   .Append(" · ").Append(text.Get("直击", "DH")).Append(' ').Append(dh.ToString("0.0", CultureInfo.InvariantCulture)).Append('%');
             }
@@ -140,21 +140,28 @@ public static class EncounterTextExporter
             return sb.ToString();
         }
 
-        var limited = maxPlayers > 0 ? ordered.Take(maxPlayers).ToArray() : ordered.ToArray();
+        var count = maxPlayers > 0 ? Math.Min(maxPlayers, ordered.Count) : ordered.Count;
+        IEnumerable<(Combatant Player, string Rank, double Rate, double Share)> Rows()
+        {
+            var rank = 0;
+            for (var i = 0; i < count; i++)
+            {
+                var player = ordered[i];
+                var label = MeterService.NextPlayerRank(MeterService.IsLimitBreak(player), ref rank)
+                    ?.ToString(CultureInfo.InvariantCulture) ?? "LB";
+                var rate = EncounterWindow.ResolveRate(player, durationSeconds, sortMode, settings.DpsMetric);
+                yield return (player, label, rate, Share(player));
+            }
+        }
 
         if (preset == EncounterExportPreset.Custom)
         {
             var outer = string.IsNullOrWhiteSpace(customTemplate) ? DefaultCustomTemplate : customTemplate;
             var rowTpl = string.IsNullOrWhiteSpace(customRowTemplate) ? DefaultCustomRowTemplate : customRowTemplate;
-            var renderedRows = new List<string>(limited.Length);
-            var rank = 0;
-            foreach (var c in limited)
+            var renderedRows = new List<string>(count);
+            foreach (var (c, rankLabel, rate, share) in Rows())
             {
-                var isLb = MeterService.IsLimitBreak(c);
-                var rankLabel = isLb ? "LB" : (++rank).ToString(CultureInfo.InvariantCulture);
-                var rate = EncounterWindow.ResolveRate(c, durationSeconds, sortMode, settings.DpsMetric);
-                var share = Share(c);
-                renderedRows.Add(RenderRowTemplate(rowTpl, target, c, rankLabel, rate, share, durationSeconds, settings, text));
+                renderedRows.Add(RenderRowTemplate(rowTpl, target, c, rankLabel, rate, share, settings, text));
             }
 
             return outer
@@ -177,13 +184,8 @@ public static class EncounterTextExporter
             sb.Append('[').Append(title).Append(" (").Append(duration).Append(") ")
               .Append(text.Get("总", "Team ")).Append(metricLabel).Append(": ").Append(FormatCompact(teamRate))
               .Append(" · ").Append(text.Get("死亡", "KO")).Append(": ").Append(target.TotalDeaths).AppendLine("]");
-            var rank = 0;
-            foreach (var c in limited)
+            foreach (var (c, rankLabel, rate, share) in Rows())
             {
-                var isLb = MeterService.IsLimitBreak(c);
-                var rankLabel = isLb ? "LB" : (++rank).ToString(CultureInfo.InvariantCulture);
-                var rate = EncounterWindow.ResolveRate(c, durationSeconds, sortMode, settings.DpsMetric);
-                var share = Share(c);
                 var name = FormatPlayerLabel(c, target.Combatants, settings, text);
                 sb.Append(rankLabel).Append(". ").Append(name)
                   .Append("  ").Append(FormatRate(rate))
@@ -198,9 +200,9 @@ public static class EncounterTextExporter
                 }
                 else if (sortMode == MeterSortMode.Dps && c.DamageHits > 0)
                 {
-                    var crit = Math.Clamp(c.CriticalHits, 0, c.DamageHits) * 100.0 / c.DamageHits;
-                    var dh = Math.Clamp(c.DirectHits, 0, c.DamageHits) * 100.0 / c.DamageHits;
-                    var cdh = Math.Clamp(c.CriticalDirectHits, 0, c.DamageHits) * 100.0 / c.DamageHits;
+                    var crit = MeterService.CalculateHitRate(c.CriticalHits, c.DamageHits) ?? 0;
+                    var dh = MeterService.CalculateHitRate(c.DirectHits, c.DamageHits) ?? 0;
+                    var cdh = MeterService.CalculateHitRate(c.CriticalDirectHits, c.DamageHits) ?? 0;
                     sb.Append("  C/D/CD ")
                       .Append(crit.ToString("0", CultureInfo.InvariantCulture)).Append('/')
                       .Append(dh.ToString("0", CultureInfo.InvariantCulture)).Append('/')
@@ -217,14 +219,9 @@ public static class EncounterTextExporter
         }
 
         // PartySummary or HealerSummary: compact single-line format ideal for quick paste & chat.
-        var segments = new List<string>(limited.Length);
-        var summaryRank = 0;
-        foreach (var c in limited)
+        var segments = new List<string>(count);
+        foreach (var (c, rankLabel, rate, share) in Rows())
         {
-            var isLb = MeterService.IsLimitBreak(c);
-            var rankLabel = isLb ? "LB" : (++summaryRank).ToString(CultureInfo.InvariantCulture);
-            var rate = EncounterWindow.ResolveRate(c, durationSeconds, sortMode, settings.DpsMetric);
-            var share = Share(c);
             var name = FormatPlayerLabel(c, target.Combatants, settings, text);
             var part = $"{rankLabel}. {name} {FormatCompact(rate)} ({share:0.0}%)";
             if (preset == EncounterExportPreset.HealerSummary && c.TotalHealing > 0)
@@ -328,7 +325,6 @@ public static class EncounterTextExporter
         string rankLabel,
         double rate,
         double share,
-        double durationSeconds,
         MeterSettings settings,
         UiText text)
     {
@@ -341,9 +337,9 @@ public static class EncounterTextExporter
         var dps = combatant.Dps > 0 ? combatant.Dps : combatant.TotalDamage / damageSeconds;
         var rdps = combatant.Rdps > 0 ? combatant.Rdps : dps;
         var hps = combatant.TotalHealing / Math.Max(1.0, encounter.Duration.TotalSeconds);
-        var crit = combatant.DamageHits > 0 ? Math.Clamp(combatant.CriticalHits, 0, combatant.DamageHits) * 100.0 / combatant.DamageHits : 0;
-        var dh = combatant.DamageHits > 0 ? Math.Clamp(combatant.DirectHits, 0, combatant.DamageHits) * 100.0 / combatant.DamageHits : 0;
-        var cdh = combatant.DamageHits > 0 ? Math.Clamp(combatant.CriticalDirectHits, 0, combatant.DamageHits) * 100.0 / combatant.DamageHits : 0;
+        var crit = MeterService.CalculateHitRate(combatant.CriticalHits, combatant.DamageHits) ?? 0;
+        var dh = MeterService.CalculateHitRate(combatant.DirectHits, combatant.DamageHits) ?? 0;
+        var cdh = MeterService.CalculateHitRate(combatant.CriticalDirectHits, combatant.DamageHits) ?? 0;
 
         return rowTemplate
             .Replace("{rank}", rankLabel, StringComparison.OrdinalIgnoreCase)

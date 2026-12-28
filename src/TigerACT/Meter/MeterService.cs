@@ -382,7 +382,7 @@ public sealed class MeterService
                 combatant.Name,
                 combatant.Job,
                 combatant.IsLocalPlayer,
-                ResolveDps(combatant, damageDuration),
+                EncounterWindow.ResolveRate(combatant, damageDuration, MeterSortMode.Dps, Settings.DpsMetric),
                 combatant.TotalHealing / healingDuration,
                 combatant.TotalDamage,
                 combatant.TotalHealing,
@@ -426,16 +426,6 @@ public sealed class MeterService
 
     internal static int? NextPlayerRank(bool isLimitBreak, ref int playerRank)
         => isLimitBreak ? null : ++playerRank;
-
-    private double ResolveDps(Combatant combatant, double encounterDuration)
-        => Settings.DpsMetric switch
-        {
-            DpsMetric.Rdps when combatant.Rdps > 0 => combatant.Rdps,
-            DpsMetric.Dps when combatant.Dps > 0 => combatant.Dps,
-            DpsMetric.ExtDps when combatant.ExtDps > 0 => combatant.ExtDps,
-            DpsMetric.EncDps when combatant.EncDps > 0 => combatant.EncDps,
-            _ => combatant.TotalDamage / encounterDuration,
-        };
 
     private static double ResolvePersonalDps(Combatant combatant, double encounterDuration)
         => combatant.Dps > 0

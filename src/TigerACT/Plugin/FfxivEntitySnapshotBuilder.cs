@@ -50,13 +50,11 @@ internal static class FfxivEntitySnapshotBuilder
             combatantsById[combatant.Id] = combatant;
         }
 
-        var combatants = new HostFfxivCombatant[combatantsById.Count];
-        combatantsById.Values.CopyTo(combatants, 0);
         return new HostFfxivEntitySnapshot(
             clientState.TerritoryType,
             currentPlayerId,
             timestamp,
-            combatants);
+            combatantsById.Values.ToArray());
     }
 
     internal static void AddPlayer(List<ActPlayerIdentity> nearby, IPlayerCharacter player, uint local, string? name = null)
@@ -119,6 +117,7 @@ internal static class FfxivEntitySnapshotBuilder
             var character = gameObject as ICharacter;
             var battleChara = gameObject as IBattleChara;
             var statusList = battleChara?.StatusList;
+            // Full snapshots refresh cast progress and status timers. Ignore those clocks in frame deltas.
             var sameStatuses = MatchesLiveStatuses(previous.Statuses, statusList);
             if (sameStatuses && MatchesLiveFields(previous, gameObject, character, battleChara, partyTypesBuffer))
             {
@@ -157,13 +156,13 @@ internal static class FfxivEntitySnapshotBuilder
 
         IReadOnlyList<HostFfxivCombatant> upserts = upsertsById is null || upsertsById.Count == 0
             ? Array.Empty<HostFfxivCombatant>()
-            : CopyValues(upsertsById);
+            : upsertsById.Values.ToArray();
         IReadOnlyList<uint> removed = removedIds is null || removedIds.Count == 0
             ? Array.Empty<uint>()
             : removedIds;
         IReadOnlyList<uint>? keepStatuses = keepStatusIds is null || keepStatusIds.Count == 0
             ? null
-            : CopyIds(keepStatusIds);
+            : keepStatusIds.ToArray();
 
         return new HostFfxivEntityDelta(
             territoryId,
@@ -390,82 +389,6 @@ internal static class FfxivEntitySnapshotBuilder
         if (previous.Name.Length == 0 && !string.IsNullOrEmpty(gameObject.Name.TextValue))
         {
             return false;
-        }
-
-        return true;
-    }
-
-    private static HostFfxivCombatant[] CopyValues(Dictionary<uint, HostFfxivCombatant> map)
-    {
-        var result = new HostFfxivCombatant[map.Count];
-        map.Values.CopyTo(result, 0);
-        return result;
-    }
-
-    private static uint[] CopyIds(HashSet<uint> ids)
-    {
-        var result = new uint[ids.Count];
-        ids.CopyTo(result);
-        return result;
-    }
-
-    private static bool EquivalentFields(
-        HostFfxivCombatant left,
-        HostFfxivCombatant right)
-        => !(left.Id != right.Id ||
-            left.OwnerId != right.OwnerId ||
-            left.Type != right.Type ||
-            left.Job != right.Job ||
-            left.Level != right.Level ||
-            left.Name != right.Name ||
-            left.CurrentHp != right.CurrentHp ||
-            left.MaxHp != right.MaxHp ||
-            left.CurrentMp != right.CurrentMp ||
-            left.MaxMp != right.MaxMp ||
-            left.CurrentCp != right.CurrentCp ||
-            left.MaxCp != right.MaxCp ||
-            left.CurrentGp != right.CurrentGp ||
-            left.MaxGp != right.MaxGp ||
-            left.IsCasting != right.IsCasting ||
-            left.CastId != right.CastId ||
-            left.CastTargetId != right.CastTargetId ||
-            left.MaxCastTime != right.MaxCastTime ||
-            left.PosX != right.PosX ||
-            left.PosY != right.PosY ||
-            left.PosZ != right.PosZ ||
-            left.Heading != right.Heading ||
-            left.CurrentWorldId != right.CurrentWorldId ||
-            left.WorldId != right.WorldId ||
-            left.WorldName != right.WorldName ||
-            left.BNpcNameId != right.BNpcNameId ||
-            left.BNpcId != right.BNpcId ||
-            left.TargetId != right.TargetId ||
-            left.EffectiveDistance != right.EffectiveDistance ||
-            left.PartyType != right.PartyType ||
-            left.Address != right.Address);
-
-    private static bool EquivalentStatuses(
-        HostFfxivCombatant left,
-        HostFfxivCombatant right)
-    {
-        if (left.Statuses.Count != right.Statuses.Count)
-        {
-            return false;
-        }
-
-        for (var index = 0; index < left.Statuses.Count; index++)
-        {
-            var leftStatus = left.Statuses[index];
-            var rightStatus = right.Statuses[index];
-            // Cast progress and status remaining time tick continuously. The 500 ms full
-            // snapshot refreshes them; excluding only those clocks keeps frame-rate deltas
-            // bounded while additions, removals, positions, targets and effect changes stay live.
-            if (leftStatus.Id != rightStatus.Id ||
-                leftStatus.Param != rightStatus.Param ||
-                leftStatus.SourceId != rightStatus.SourceId)
-            {
-                return false;
-            }
         }
 
         return true;

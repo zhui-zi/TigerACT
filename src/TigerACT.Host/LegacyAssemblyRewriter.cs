@@ -1,6 +1,5 @@
 using System.Collections;
 using System.ComponentModel;
-using System.Drawing;
 using System.Diagnostics;
 using System.Formats.Nrbf;
 using System.Globalization;
@@ -13,7 +12,6 @@ using System.Runtime.Loader;
 using System.Runtime.Serialization;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
-using System.Windows.Forms;
 using TigerACT.Protocol;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
@@ -299,39 +297,8 @@ public static partial class LegacyAssemblyRewriter
                 $"SilverDasher Weaver compatibility image is unexpected: {compatibleHash}.");
         }
 
-        var cacheDirectory = Path.Combine(
-            Path.GetTempPath(),
-            "TigerACT",
-            "silverdasher");
-        Directory.CreateDirectory(cacheDirectory);
-        var compatiblePath = Path.Combine(
-            cacheDirectory,
-            $"SilverDasher.Weaver-{compatibleHash}.dll");
-        if (!File.Exists(compatiblePath))
-        {
-            var stagingPath = Path.Combine(
-                cacheDirectory,
-                $".{Environment.ProcessId}-{Guid.NewGuid():N}.native.tmp");
-            try
-            {
-                File.WriteAllBytes(stagingPath, image);
-                try
-                {
-                    File.Move(stagingPath, compatiblePath);
-                }
-                catch (IOException) when (File.Exists(compatiblePath))
-                {
-                }
-            }
-            finally
-            {
-                if (File.Exists(stagingPath))
-                {
-                    File.Delete(stagingPath);
-                }
-            }
-        }
-
+        var compatiblePath = CacheImage(
+            "silverdasher", $"SilverDasher.Weaver-{compatibleHash}.dll", image, ".native.tmp");
         var cachedHash = Convert.ToHexString(
             SHA256.HashData(File.ReadAllBytes(compatiblePath)));
         if (!string.Equals(
@@ -1071,44 +1038,40 @@ public static partial class LegacyAssemblyRewriter
         weaveIl.Append(weaveIl.Create(OpCodes.Ret));
     }
 
-    private static Assembly LoadContentAddressedAssembly(
-        string cacheName,
-        string fileName,
-        byte[] image)
+    private static Assembly LoadContentAddressedAssembly(string cacheName, string fileName, byte[] image)
+        => Assembly.Load(File.ReadAllBytes(CacheAssemblyImage(cacheName, fileName, image)));
+
+    private static string CacheAssemblyImage(string cacheName, string fileName, byte[] image)
     {
         var hash = Convert.ToHexString(SHA256.HashData(image));
-        var cacheDirectory = Path.Combine(
-            Path.GetTempPath(),
-            "TigerACT",
-            cacheName);
-        Directory.CreateDirectory(cacheDirectory);
-        var assemblyPath = Path.Combine(cacheDirectory, $"{fileName}-{hash}.dll");
-        if (!File.Exists(assemblyPath))
+        return CacheImage(cacheName, $"{fileName}-{hash}.dll", image);
+    }
+
+    private static string CacheImage(string cacheName, string fileName, byte[] image, string suffix = ".tmp")
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "TigerACT", cacheName);
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, fileName);
+        if (File.Exists(path)) return path;
+
+        var stagingPath = Path.Combine(directory, $".{Environment.ProcessId}-{Guid.NewGuid():N}{suffix}");
+        try
         {
-            var stagingPath = Path.Combine(
-                cacheDirectory,
-                $".{Environment.ProcessId}-{Guid.NewGuid():N}.tmp");
+            File.WriteAllBytes(stagingPath, image);
             try
             {
-                File.WriteAllBytes(stagingPath, image);
-                try
-                {
-                    File.Move(stagingPath, assemblyPath);
-                }
-                catch (IOException) when (File.Exists(assemblyPath))
-                {
-                }
+                File.Move(stagingPath, path);
             }
-            finally
+            catch (IOException) when (File.Exists(path))
             {
-                if (File.Exists(stagingPath))
-                {
-                    File.Delete(stagingPath);
-                }
+                // Another host published the same image first.
             }
         }
-
-        return Assembly.Load(File.ReadAllBytes(assemblyPath));
+        finally
+        {
+            if (File.Exists(stagingPath)) File.Delete(stagingPath);
+        }
+        return path;
     }
 
     public static Assembly LoadTriggernometry(
@@ -1174,46 +1137,8 @@ public static partial class LegacyAssemblyRewriter
     private static Assembly LoadPatchedTriggernometryImplementation(
         MemoryStream patched,
         AssemblyLoadContext loadContext)
-    {
-        var image = patched.ToArray();
-        var hash = Convert.ToHexString(SHA256.HashData(image));
-        var cacheDirectory = Path.Combine(
-            Path.GetTempPath(),
-            "TigerACT",
-            "triggernometry");
-        Directory.CreateDirectory(cacheDirectory);
-        var assemblyPath = Path.Combine(
-            cacheDirectory,
-            $"TriggernometryPlugin-{hash}.dll");
-
-        if (!File.Exists(assemblyPath))
-        {
-            var stagingPath = Path.Combine(
-                cacheDirectory,
-                $".{Environment.ProcessId}-{Guid.NewGuid():N}.tmp");
-            try
-            {
-                File.WriteAllBytes(stagingPath, image);
-                try
-                {
-                    File.Move(stagingPath, assemblyPath);
-                }
-                catch (IOException) when (File.Exists(assemblyPath))
-                {
-                    // Another Host finished writing the same content-addressed image.
-                }
-            }
-            finally
-            {
-                if (File.Exists(stagingPath))
-                {
-                    File.Delete(stagingPath);
-                }
-            }
-        }
-
-        return loadContext.LoadFromAssemblyPath(assemblyPath);
-    }
+        => loadContext.LoadFromAssemblyPath(
+            CacheAssemblyImage("triggernometry", "TriggernometryPlugin", patched.ToArray()));
 
     public static Assembly LoadPostNamazu(
         string assemblyPath,
@@ -1482,40 +1407,7 @@ public static partial class LegacyAssemblyRewriter
         }
 
         var image = RewriteMixedModeGreyMagicImage(container, resourceName, label);
-        var hash = Convert.ToHexString(SHA256.HashData(image));
-        var cacheDirectory = Path.Combine(
-            Path.GetTempPath(),
-            "TigerACT",
-            cacheFolderName);
-        Directory.CreateDirectory(cacheDirectory);
-        var assemblyPath = Path.Combine(cacheDirectory, $"{assemblyName}-{hash}.dll");
-        if (!File.Exists(assemblyPath))
-        {
-            var stagingPath = Path.Combine(
-                cacheDirectory,
-                $".{Environment.ProcessId}-{Guid.NewGuid():N}.tmp");
-            try
-            {
-                File.WriteAllBytes(stagingPath, image);
-                try
-                {
-                    File.Move(stagingPath, assemblyPath);
-                }
-                catch (IOException) when (File.Exists(assemblyPath))
-                {
-                    // Another Host finished writing the same content-addressed image.
-                }
-            }
-            finally
-            {
-                if (File.Exists(stagingPath))
-                {
-                    File.Delete(stagingPath);
-                }
-            }
-        }
-
-        _ = loadContext.LoadFromAssemblyPath(assemblyPath);
+        _ = loadContext.LoadFromAssemblyPath(CacheAssemblyImage(cacheFolderName, assemblyName, image));
         Console.WriteLine(
             $"{label} EventWaitHandle ACL compatibility shim loaded.");
     }

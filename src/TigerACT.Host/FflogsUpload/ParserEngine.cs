@@ -3,16 +3,11 @@
 // live service, which also keeps later upstream fixes easy to carry over.
 #nullable disable
 
-using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
 
 using Microsoft.ClearScript.V8;
 

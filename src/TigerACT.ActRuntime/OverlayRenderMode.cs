@@ -1,5 +1,3 @@
-using System.Drawing;
-
 namespace TigerACT.ActRuntime;
 
 public enum OverlayRenderMode

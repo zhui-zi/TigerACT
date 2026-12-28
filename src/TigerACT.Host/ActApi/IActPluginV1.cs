@@ -1,5 +1,3 @@
-using System.Windows.Forms;
-
 namespace TigerACT.Host.ActApi;
 
 public interface IActPluginV1

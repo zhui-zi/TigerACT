@@ -51,7 +51,6 @@ public sealed record FflogsReferenceSnapshot(
 public sealed class FflogsEstimateService : IAsyncDisposable
 {
     internal const int CurrentCurveFormatVersion = 2;
-    internal static IReadOnlyList<double> CurveSamplePercentiles => FflogsRankingCurve.Percentiles;
 
     private readonly Func<FflogsSettings> configuration;
     private readonly Func<bool> isChina;

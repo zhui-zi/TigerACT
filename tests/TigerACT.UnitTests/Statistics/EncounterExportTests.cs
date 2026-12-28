@@ -63,6 +63,22 @@ public sealed class EncounterExportTests
         Assert.Contains(marker, result, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(1, "1")]
+    [InlineData(0, "1 | 2 | LB")]
+    [InlineData(8, "1 | 2 | LB")]
+    public void ExportLimitsRankedRowsAndKeepsLimitBreakLast(int maxPlayers, string ranks)
+    {
+        var data = encounter with
+        {
+            Combatants = [new("Limit Break", "Limit Break", "", false, 5000, 0, 0),
+                new("1", "Alice", "SAM", true, 3000, 0, 0), new("2", "Bob", "WAR", false, 2000, 0, 0)],
+            SegmentRecords = [],
+        };
+        Assert.Equal(ranks, EncounterTextExporter.Format(data, settings, text, preset: EncounterExportPreset.Custom,
+            customTemplate: "{rows}", customRowTemplate: "{rank}", maxPlayers: maxPlayers));
+    }
+
     [Fact]
     public void CustomTemplateExpandsRows()
     {

@@ -13,8 +13,6 @@ internal sealed class StartupEventBuffer<TRuntime>(int logCapacity, GameClockOff
     private readonly LinkedList<(Action<TRuntime>? Event, IReadOnlyList<HostLogEvent>? Logs)> entries = new();
     private int logCount;
 
-    internal int LogCount => logCount;
-
     internal void AddLogs(IReadOnlyList<HostLogEvent> logs)
     {
         // Only log batches yield to the bound; zone and combat state must survive in order.

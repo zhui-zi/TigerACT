@@ -1,7 +1,6 @@
 using System.Threading.Channels;
 using TigerACT.Infrastructure.Ipc;
 using TigerACT.Infrastructure.Processes;
-using TigerACT.Protocol;
 
 namespace TigerACT.Plugin;
 

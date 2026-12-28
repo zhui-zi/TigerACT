@@ -6,6 +6,20 @@ namespace TigerACT.UnitTests.Host;
 [Trait("Group", "runtime")]
 public sealed class HostHeartbeatTests
 {
+    [Fact]
+    public void ExceptionsAndDiagnosticMessagesShareTheSameRepeatLimit()
+    {
+        var error = new InvalidOperationException(nameof(ExceptionsAndDiagnosticMessagesShareTheSameRepeatLimit));
+        for (var count = 1; count <= 17; count++)
+        {
+            var reported = count % 2 == 0
+                ? HostPluginBridge.ReportException("test", "startup", error)
+                : HostPluginBridge.ReportDiagnosticMessage("test", "startup", error.GetType().FullName!,
+                    error.Message, "", "", "", "", DateTimeOffset.UnixEpoch);
+            Assert.Equal(count is 1 or 2 or 3 or 4 or 8 or 16, reported);
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

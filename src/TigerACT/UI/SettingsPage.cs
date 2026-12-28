@@ -3,7 +3,6 @@ using Dalamud.Bindings.ImGui;
 using TigerACT.ActRuntime;
 using TigerACT.Overlay;
 using TigerACT.Parser;
-using TigerACT.Protocol;
 using TigerACT.UI;
 
 namespace TigerACT.Plugin;
