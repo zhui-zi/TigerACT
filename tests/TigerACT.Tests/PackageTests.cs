@@ -24,7 +24,11 @@ internal static class PackageTests
               manifest.RootElement.GetProperty("DalamudApiLevel").GetInt32() == 15 &&
               manifest.RootElement.GetProperty("RepoUrl").GetString() == Plugin.DefaultRepositoryUrl &&
               !string.IsNullOrWhiteSpace(manifest.RootElement.GetProperty("IconUrl").GetString()), "Plugin manifest");
-        Check(File.Exists(Path.Combine(package, "LICENSE")), "Missing AGPL-3.0 LICENSE in package");
+        var license = File.ReadAllText(Path.Combine(package, "LICENSE"));
+        Check(license.TrimStart().StartsWith("GNU AFFERO GENERAL PUBLIC LICENSE", StringComparison.Ordinal),
+            "Keep the AGPL-3.0 license text separate from project notices");
+        Check(File.ReadAllText(Path.Combine(package, "NOTICE.md")).Contains("TigerACT", StringComparison.Ordinal),
+            "Missing TigerACT notice in package");
         var dll = Path.Combine(package, "TigerACT.dll");
         Check(AssemblyName.GetAssemblyName(dll).Version!.ToString() ==
               manifest.RootElement.GetProperty("AssemblyVersion").GetString(), "Plugin version");

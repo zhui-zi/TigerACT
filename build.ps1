@@ -89,7 +89,7 @@ function Invoke-UnitCoverage([string]$ResultsDirectory) {
 function New-SourceArchive([string]$Destination) {
     $source = Get-ChildItem -LiteralPath 'src','vendor','tests','assets','scripts' -Force -File -Recurse -ErrorAction SilentlyContinue |
         Where-Object { [IO.Path]::GetRelativePath($PSScriptRoot, $_.FullName) -notmatch '(^|[\\/])(bin|obj|TestResults|\.git|\.vs|node_modules|external_dependencies)[\\/]|(\.suo|\.user|\.log)$' }
-    $rootFiles = Get-Item -LiteralPath '.gitignore','TigerACT.slnx','build.ps1','Directory.Build.props','global.json','LICENSE','README.md'
+    $rootFiles = Get-Item -LiteralPath '.gitignore','TigerACT.slnx','build.ps1','Directory.Build.props','global.json','LICENSE','NOTICE.md','README.md'
     $zip = [IO.Compression.ZipFile]::Open($Destination, 'Create')
     try {
         foreach ($item in ($rootFiles + $source)) {

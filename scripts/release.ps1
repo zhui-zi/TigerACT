@@ -84,8 +84,9 @@ try {
     $manifestEntry = $zip.Entries | Where-Object { $_.FullName -eq 'TigerACT.json' }
     $dllEntry = $zip.Entries | Where-Object { $_.FullName -eq 'TigerACT.dll' }
     $licenseEntry = $zip.Entries | Where-Object { $_.FullName -eq 'LICENSE' }
-    if ($null -eq $manifestEntry -or $null -eq $dllEntry -or $null -eq $licenseEntry) {
-        throw 'latest.zip is missing TigerACT.json, TigerACT.dll, or LICENSE.'
+    $noticeEntry = $zip.GetEntry('NOTICE.md')
+    if ($null -eq $manifestEntry -or $null -eq $dllEntry -or $null -eq $licenseEntry -or $null -eq $noticeEntry) {
+        throw 'latest.zip is missing TigerACT.json, TigerACT.dll, LICENSE, or NOTICE.md.'
     }
     $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [Text.Encoding]::UTF8)
     try {

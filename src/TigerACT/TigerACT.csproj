@@ -4,7 +4,7 @@
     <AssemblyName>TigerACT</AssemblyName>
     <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/_/TigerACT</PathMap>
     <RootNamespace>TigerACT</RootNamespace>
-    <Version>0.2.4.9</Version>
+    <Version>0.2.4.10</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <InformationalVersion>$(Version)</InformationalVersion>
@@ -38,6 +38,7 @@
     <EmbeddedResource Include="../../vendor/BundledCactbot/bundled-cactbot.lock.json" LogicalName="bundled-cactbot.lock.json" />
     <Content Include="../../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../NOTICE.md" Link="NOTICE.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <Target Name="CopyCompatibilityHost" BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">
