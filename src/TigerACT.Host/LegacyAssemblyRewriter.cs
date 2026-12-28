@@ -2756,19 +2756,11 @@ public static partial class LegacyAssemblyRewriter
         processor.Append(processor.Create(OpCodes.Ret));
     }
 
-    private static void WrapWithNativeRuntimeFallback(
+    private static MethodDefinition CreateCallbackWrapper(
         MethodDefinition original,
-        MethodReference nativeRuntimeAllowed,
-        MethodReference nativePayloadNormalizer,
-        MethodReference fallbackBridge)
+        string suffix,
+        bool copyDefaults)
     {
-        if (original.IsAbstract || original.HasGenericParameters ||
-            original.ReturnType.MetadataType != MetadataType.Void)
-        {
-            throw new InvalidOperationException(
-                $"Unsupported PostNamazu native action shape: {original.FullName}.");
-        }
-
         var type = original.DeclaringType;
         var module = original.Module;
         var originalName = original.Name;
@@ -2776,7 +2768,7 @@ public static partial class LegacyAssemblyRewriter
         var originalImplAttributes = original.ImplAttributes;
         var originalSemanticsAttributes = original.SemanticsAttributes;
 
-        original.Name = $"{originalName}__TigerACTNative";
+        original.Name = originalName + suffix;
         original.Attributes =
             (original.Attributes & ~Mono.Cecil.MethodAttributes.MemberAccessMask &
              ~Mono.Cecil.MethodAttributes.Abstract & ~Mono.Cecil.MethodAttributes.Virtual &
@@ -2799,7 +2791,7 @@ public static partial class LegacyAssemblyRewriter
                 parameter.Name,
                 parameter.Attributes,
                 module.ImportReference(parameter.ParameterType));
-            if (parameter.HasConstant)
+            if (copyDefaults && parameter.HasConstant)
             {
                 wrapperParameter.Constant = parameter.Constant;
             }
@@ -2812,6 +2804,15 @@ public static partial class LegacyAssemblyRewriter
         }
 
         type.Methods.Add(wrapper);
+        RedirectCallbackReferences(original, wrapper);
+        return wrapper;
+    }
+
+    private static void RedirectCallbackReferences(
+        MethodDefinition original,
+        MethodDefinition wrapper)
+    {
+        var module = original.Module;
         foreach (var caller in module.Types
                      .SelectMany(EnumerateTypes)
                      .SelectMany(candidate => candidate.Methods)
@@ -2827,7 +2828,22 @@ public static partial class LegacyAssemblyRewriter
                 }
             }
         }
+    }
 
+    internal static void WrapWithNativeRuntimeFallback(
+        MethodDefinition original,
+        MethodReference nativeRuntimeAllowed,
+        MethodReference nativePayloadNormalizer,
+        MethodReference fallbackBridge)
+    {
+        if (original.IsAbstract || original.HasGenericParameters ||
+            original.ReturnType.MetadataType != MetadataType.Void)
+        {
+            throw new InvalidOperationException(
+                $"Unsupported PostNamazu native action shape: {original.FullName}.");
+        }
+
+        var wrapper = CreateCallbackWrapper(original, "__TigerACTNative", copyDefaults: true);
         wrapper.Body = new Mono.Cecil.Cil.MethodBody(wrapper);
         var processor = wrapper.Body.GetILProcessor();
         var fallback = processor.Create(OpCodes.Nop);
@@ -2875,7 +2891,7 @@ public static partial class LegacyAssemblyRewriter
         }
     }
 
-    private static void WrapPictoActWithActorRemoval(
+    internal static void WrapPictoActWithActorRemoval(
         MethodDefinition original,
         MethodReference staticVfxBridge,
         MethodReference extractActorRemovals)
@@ -2889,59 +2905,8 @@ public static partial class LegacyAssemblyRewriter
                 $"Unsupported Triggernometry PictoACT callback shape: {original.FullName}.");
         }
 
-        var type = original.DeclaringType;
         var module = original.Module;
-        var originalName = original.Name;
-        var originalAttributes = original.Attributes;
-        var originalImplAttributes = original.ImplAttributes;
-        var originalSemanticsAttributes = original.SemanticsAttributes;
-        original.Name = $"{originalName}__TigerACTActorRemoval";
-        original.Attributes =
-            (original.Attributes & ~Mono.Cecil.MethodAttributes.MemberAccessMask &
-             ~Mono.Cecil.MethodAttributes.Abstract & ~Mono.Cecil.MethodAttributes.Virtual &
-             ~Mono.Cecil.MethodAttributes.NewSlot) |
-            Mono.Cecil.MethodAttributes.Private;
-        original.SemanticsAttributes = Mono.Cecil.MethodSemanticsAttributes.None;
-
-        var wrapper = new MethodDefinition(
-            originalName,
-            originalAttributes,
-            module.ImportReference(original.ReturnType))
-        {
-            ImplAttributes = originalImplAttributes,
-            SemanticsAttributes = originalSemanticsAttributes,
-            CallingConvention = original.CallingConvention,
-        };
-        foreach (var parameter in original.Parameters)
-        {
-            wrapper.Parameters.Add(new ParameterDefinition(
-                parameter.Name,
-                parameter.Attributes,
-                module.ImportReference(parameter.ParameterType)));
-        }
-        foreach (var attribute in original.CustomAttributes.ToArray())
-        {
-            original.CustomAttributes.Remove(attribute);
-            wrapper.CustomAttributes.Add(attribute);
-        }
-
-        type.Methods.Add(wrapper);
-        foreach (var caller in module.Types
-                     .SelectMany(EnumerateTypes)
-                     .SelectMany(candidate => candidate.Methods)
-                     .Where(candidate => candidate.HasBody && candidate != wrapper))
-        {
-            foreach (var instruction in caller.Body.Instructions)
-            {
-                if (instruction.Operand is MethodReference called &&
-                    called.Module == module &&
-                    called.MetadataToken == original.MetadataToken)
-                {
-                    instruction.Operand = wrapper;
-                }
-            }
-        }
-
+        var wrapper = CreateCallbackWrapper(original, "__TigerACTActorRemoval", copyDefaults: false);
         wrapper.Body = new Mono.Cecil.Cil.MethodBody(wrapper) { InitLocals = true };
         var actorCommands = new VariableDefinition(module.TypeSystem.String);
         wrapper.Body.Variables.Add(actorCommands);

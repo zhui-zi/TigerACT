@@ -60,9 +60,7 @@ internal sealed class EncounterDurationTracker
             encounterActive = true;
             foreach (var buffered in preEncounterRawLines)
             {
-                ObserveActiveRawLineUnsafe(
-                    buffered.Timestamp,
-                    buffered.Fields);
+                ObserveActiveRawLineUnsafe(buffered);
             }
             preEncounterRawLines.Clear();
         }
@@ -135,7 +133,7 @@ internal sealed class EncounterDurationTracker
                 }
                 return false;
             }
-            return ObserveActiveRawLineUnsafe(timestamp, fields);
+            return ObserveActiveRawLineUnsafe(line);
         }
     }
 
@@ -238,18 +236,19 @@ internal sealed class EncounterDurationTracker
         }
     }
 
-    private bool ObserveActiveRawLineUnsafe(
-        DateTimeOffset timestamp,
-        IReadOnlyList<string> fields)
-        => fields[0] switch
+    private bool ObserveActiveRawLineUnsafe(in ParsedLogLine line)
+    {
+        var (timestamp, fields) = line;
+        return fields[0] switch
         {
-            "21" or "22" => ObserveActionEffectUnsafe(timestamp, fields),
+            "21" or "22" => ObserveActionEffectUnsafe(line),
             "24" => ObservePeriodicEffectUnsafe(timestamp, fields),
             "25" => ObserveDeathUnsafe(timestamp, fields),
             "34" => ObserveTargetabilityLineUnsafe(timestamp, fields),
             "37" => ObserveEffectResultUnsafe(timestamp, fields),
             _ => false,
         };
+    }
 
     private void ObserveActorUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
     {
@@ -302,56 +301,29 @@ internal sealed class EncounterDurationTracker
         RememberActorPresenceUnsafe(timestamp, actorId, actorName);
     }
 
-    private bool ObserveActionEffectUnsafe(
-        DateTimeOffset timestamp,
-        IReadOnlyList<string> fields)
+    private bool ObserveActionEffectUnsafe(in ParsedLogLine line)
     {
-        if (fields.Count < 46)
-        {
+        if (line.Action is not { Target: { } key } action || action.Hits.IsEmpty)
             return false;
-        }
-        var sourceId = NormalizeActorId(fields[2]);
-        var targetId = NormalizeActorId(fields[6]);
-        var ownerId = fields.Count > 46 && IsActorId(fields[46])
-            ? NormalizeActorId(fields[46])
-            : ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
-        if (!IsPartyOwnedUnsafe(sourceId, ownerId) || partyActorIds.Contains(targetId))
-        {
-            return false;
-        }
 
-        var key = new ActionTargetKey(NormalizePacketId(fields[44]), targetId);
+        var (timestamp, fields) = line;
+        var sourceId = action.SourceId;
+        var targetId = key.TargetId;
+        var ownerId = action.OwnerId ?? ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        if (!IsPartyOwnedUnsafe(sourceId, ownerId) || partyActorIds.Contains(targetId))
+            return false;
+
         if (!pendingActions.TryGetValue(key, out var queue))
         {
             queue = new Queue<PendingDamage>();
             pendingActions.Add(key, queue);
         }
-        var queuedBefore = queue.Count;
-        for (var effectIndex = 8; effectIndex < 24; effectIndex += 2)
+        foreach (var hit in action.Hits)
         {
-            if (!FfxivActionEffectDecoder.TryDecodeDamage(
-                    fields[effectIndex],
-                    fields[effectIndex + 1],
-                    out var amount,
-                    out _,
-                    out _) || amount <= 0)
-            {
-                continue;
-            }
             queue.Enqueue(new PendingDamage(
-                sourceId,
-                fields[3],
-                ownerId,
-                targetId,
-                fields[7],
-                amount,
-                ParseDecimalLong(fields[24])));
+                sourceId, fields[3], ownerId, targetId, fields[7], hit.Amount, action.TargetCurrentHp));
         }
-        if (queue.Count == 0)
-        {
-            pendingActions.Remove(key);
-        }
-        if (confirmActionDamage && queue.Count > queuedBefore)
+        if (confirmActionDamage)
         {
             // A later EffectResult for the same hit only records the same span again.
             RecordConfirmedDamageUnsafe(timestamp, sourceId, fields[3], ownerId, targetId, fields[7]);
@@ -369,9 +341,7 @@ internal sealed class EncounterDurationTracker
         {
             return false;
         }
-        var key = new ActionTargetKey(
-            NormalizePacketId(fields[4]),
-            NormalizeActorId(fields[2]));
+        var key = ActionTargetKey.Create(fields[4], fields[2]);
         if (!pendingActions.TryGetValue(key, out var queue) || queue.Count == 0)
         {
             return false;
@@ -755,13 +725,8 @@ internal sealed class EncounterDurationTracker
             ? FormatActorId(actorId)
             : string.Empty;
 
-    private static string NormalizePacketId(string value)
-        => value.Trim().ToUpperInvariant();
-
     private static string FormatActorId(uint actorId)
         => actorId == 0 ? string.Empty : actorId.ToString("X8", CultureInfo.InvariantCulture);
-
-    private readonly record struct ActionTargetKey(string PacketId, string TargetId);
 
     private sealed record PendingDamage(
         string SourceId,

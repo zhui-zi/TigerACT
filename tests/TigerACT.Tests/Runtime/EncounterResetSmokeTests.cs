@@ -104,9 +104,65 @@ internal static class EncounterResetSmokeTests
             VerifyHealingSnapshots(runtime, snapshots);
             VerifyHitCounts(runtime, snapshots);
             VerifyConfirmedHits(runtime, snapshots);
-            VerifyParserSwings(roster);
+            var parserRoster = roster;
+            roster =
+            [
+                roster[0] with { Job = "DNC" },
+                new("Alex", "A", "SMN", false, false) { EntityId = 0x10000002 },
+                new("Alex", "B", "BLM", false, false) { EntityId = 0x10000003 },
+            ];
+            VerifySameNameRaidDamage(runtime, snapshots, roster);
+            VerifyParserSwings(parserRoster);
         }
         finally { ActGlobals.oFormActMain = previous; }
+    }
+
+    private static void VerifySameNameRaidDamage(SelfHostedActRuntime runtime,
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots, ActPlayerIdentity[] party)
+    {
+        var start = At.AddSeconds(145);
+        runtime.UpdateFrameworkState(start);
+        var fight = new EncounterData("Self", "Boss room", null!) { Active = true };
+        fight.StartTimes.Add(start.LocalDateTime);
+        void Log(int offset, int type, string body)
+        {
+            var at = start.AddSeconds(offset);
+            var line = new LogLineEventArgs($"{type}|{at:O}|{body}", type, at.LocalDateTime, "Boss room", true);
+            typeof(SelfHostedActRuntime).GetMethod("OnBeforeLogLineRead", Flags)!.Invoke(runtime, [false, line]);
+        }
+
+        void Hit(int second, ActPlayerIdentity player, int damage)
+        {
+            var swing = new MasterSwing(2, false, damage, start.AddSeconds(second).LocalDateTime, second,
+                "Hit", player.DisplayName, "damage", "Boss");
+            fight.AddCombatAction(swing);
+            typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!
+                .Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+            var fields = Enumerable.Repeat(string.Empty, 44).ToArray();
+            $"{player.EntityId:X8}|{player.Name}|AB|Hit|40000010|Boss|03|{damage:X4}0000".Split('|').CopyTo(fields, 0);
+            fields[22] = "100000";
+            fields[42] = $"12{second:X2}";
+            Log(second, 21, string.Join('|', fields));
+            Log(second, 37, $"40000010|Boss|{fields[42]}|80000");
+        }
+
+        Hit(0, party[2], 10000);
+        Hit(1, party[0], 1000);
+        Log(2, 26, "839|Standard Finish|30|10000001|Self|10000002|Alex|00");
+        Hit(10, party[1], 10500);
+        typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [fight]);
+        var result = snapshots[^1].Data;
+        foreach (var rows in new[] { result.Combatants, result.ParsedPlayers! })
+        {
+            var players = rows.ToDictionary(row => row.Name);
+            Check(players.Count == 3 && players["Alex@A"].TotalDamage == 10500 &&
+                  players["Alex@B"].TotalDamage == 10000 && players["Self"].TotalDamage == 1000,
+                "Same-name combatants lost damage before rDPS attribution.");
+            Check(Math.Abs(players["Alex@A"].Rdps - 1000) < 0.01 &&
+                  Math.Abs(players["Alex@B"].Rdps - 1000) < 0.01 &&
+                  Math.Abs(players["Self"].Rdps - 150) < 0.01,
+                $"Cross-world rDPS attribution mismatch: {JsonConvert.SerializeObject(rows)}.");
+        }
     }
 
     private static void VerifyParserSwings(ActPlayerIdentity[] roster)

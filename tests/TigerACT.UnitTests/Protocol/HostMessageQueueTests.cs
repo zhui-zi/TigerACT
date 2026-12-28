@@ -7,6 +7,79 @@ namespace TigerACT.UnitTests.Protocol;
 [Trait("Group", "runtime")]
 public sealed class HostMessageQueueTests
 {
+    private static HostEnvelope Event(long sequence, string type = HostMessageTypes.LogBatch)
+        => HostEnvelope.Create("test", sequence, type, HostMessagePriority.Data, sequence);
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(1024)]
+    public async Task CollapsedCombatCyclesLeaveNoPendingReads(int transitions)
+    {
+        using var queue = new BoundedHostMessageQueue();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        for (var i = 1; i <= transitions; i++)
+            queue.TryEnqueue(Event(i, i % 2 == 1 ? HostMessageTypes.CombatStarted : HostMessageTypes.CombatEnded));
+
+        Assert.Equal(2, queue.DataCount);
+        Assert.Equal(1, (await queue.DequeueAsync(timeout.Token)).Sequence);
+        Assert.Equal(transitions, (await queue.DequeueAsync(timeout.Token)).Sequence);
+        var pending = queue.DequeueAsync(timeout.Token).AsTask();
+        Assert.False(pending.IsCompleted);
+        queue.TryEnqueue(Event(transitions + 1));
+        Assert.Equal(transitions + 1, (await pending).Sequence);
+        Assert.Equal(0, queue.DataCount);
+    }
+
+    [Fact]
+    public async Task CancelledWaitDoesNotConsumeTheNextSessionMessage()
+    {
+        using var queue = new BoundedHostMessageQueue();
+        using var cancelled = new CancellationTokenSource();
+        var first = queue.DequeueAsync(cancelled.Token).AsTask();
+        await cancelled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        queue.TryEnqueue(Event(1));
+        queue.Clear();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        var next = queue.DequeueAsync(timeout.Token).AsTask();
+        queue.Clear();
+        Assert.False(next.IsCompleted);
+        queue.TryEnqueue(Event(2));
+        Assert.Equal(2, (await next).Sequence);
+    }
+
+    [Fact]
+    public async Task DisposeReleasesAWaitingReader()
+    {
+        using var queue = new BoundedHostMessageQueue();
+        var pending = queue.DequeueAsync(TestContext.Current.CancellationToken).AsTask();
+        queue.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => pending.WaitAsync(
+            TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
+        Assert.Throws<ObjectDisposedException>(() => queue.TryEnqueue(Event(1)));
+    }
+
+    [Fact]
+    public async Task ConcurrentProducersDoNotLoseWakeupsOrDuplicateMessages()
+    {
+        const int count = 512;
+        using var queue = new BoundedHostMessageQueue();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        var waiting = queue.DequeueAsync(timeout.Token);
+        var producers = Enumerable.Range(0, 4).Select(producer => Task.Run(() =>
+        {
+            for (int i = producer; i < count; i += 4) Assert.True(queue.TryEnqueue(Event(i)));
+        }, timeout.Token)).ToArray();
+        var seen = new HashSet<long> { (await waiting).Sequence };
+        for (var i = 1; i < count; i++) Assert.True(seen.Add((await queue.DequeueAsync(timeout.Token)).Sequence));
+        await Task.WhenAll(producers);
+        Assert.Equal(0, queue.DroppedDataMessages);
+        Assert.Equal(0, queue.DataCount);
+    }
+
     [Fact]
     public async Task DataOverflowPreservesExactlyOneZoneChange()
     {

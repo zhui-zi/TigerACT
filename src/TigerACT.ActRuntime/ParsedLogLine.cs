@@ -4,6 +4,8 @@ namespace TigerACT.ActRuntime;
 
 internal readonly record struct ParsedLogLine(DateTimeOffset Timestamp, string[] Fields)
 {
+    internal DecodedNetworkAction? Action { get; } = DecodedNetworkAction.Decode(Fields);
+
     public ParsedLogLine(DateTimeOffset timestamp, string raw) : this(timestamp, Split(raw)) { }
 
     // A zero status reports a pooled tick. Its source fields do not identify the attacker.

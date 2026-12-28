@@ -25,7 +25,12 @@ internal static class ManualExtensionTests
         var logger = new PluginLogger(DispatchProxy.Create<IPluginLog, NoOpPluginLogProxy>());
         using var resources = new ResourcePackManager(
             TestPaths.Package, paths.ResourcePackCacheDirectory, logger);
-        var installer = new ActPluginPackageInstaller(paths);
+        var scans = 0;
+        var installer = new ActPluginPackageInstaller(paths, directory =>
+        {
+            scans++;
+            return ActPluginPackageInstaller.DiscoverActPluginEntryPoints(directory);
+        });
         var config = new PluginConfiguration();
         var bundles = new BundledActPluginManager(installer, config, resources);
         bundles.LoadBundle();
@@ -40,6 +45,7 @@ internal static class ManualExtensionTests
         // 1. Import loose .dll with sibling dependency and verify policy/config state.
         var imported = await ExtensionPolicy.ImportManualAsync(
             config, installer, pluginPath, CancellationToken.None);
+        Check(scans == 1, $"A loose plugin needed {scans} entry point scans.");
         Check(imported.Manifest.UserInstalled, "Manual plugin must be stamped as UserInstalled.");
         Check(imported.Manifest.Id == "samplethirdpartyact", $"Unexpected plugin id: {imported.Manifest.Id}");
         Check(File.Exists(Path.Combine(imported.InstallDirectory, "ManualCompanion.dll")),
@@ -57,9 +63,43 @@ internal static class ManualExtensionTests
         }
         var nestedManifest = File.ReadAllText(manifestPath);
         imported = await ExtensionPolicy.ImportManualAsync(config, installer, zipPath, CancellationToken.None);
+        Check(scans == 2, "A nested manifest must validate against one fresh scan.");
         Check(Directory.GetFiles(imported.InstallDirectory, ActPluginManifest.FileName, SearchOption.AllDirectories).Length == 1 &&
               Path.GetDirectoryName(imported.Manifest.EntryAssembly) == "package",
             "A nested package must have one root manifest and preserve its entry directory.");
+        if (!testHost)
+        {
+            async Task ExpectInvalidAsync(string file, string message)
+            {
+                var before = scans;
+                try
+                {
+                    await ExtensionPolicy.ImportManualAsync(config, installer, file, CancellationToken.None);
+                    throw new InvalidOperationException($"Unexpectedly accepted {Path.GetFileName(file)}.");
+                }
+                catch (InvalidDataException ex) when (ex.Message.Contains(message, StringComparison.Ordinal)) { }
+                Check(scans == before + 1, "An invalid plugin must only be scanned once.");
+                Check(File.Exists(manifestPath) && File.Exists(Path.Combine(imported.InstallDirectory, imported.Manifest.EntryAssembly)),
+                    "A rejected package changed the existing installation.");
+            }
+
+            await ExpectInvalidAsync(companionPath, "no managed type");
+            var multiple = Path.Combine(scope, "multiple.zip");
+            using (var zip = ZipFile.Open(multiple, ZipArchiveMode.Create))
+            {
+                zip.CreateEntryFromFile(pluginPath, "first/plugin.dll");
+                zip.CreateEntryFromFile(pluginPath, "second/plugin.dll");
+            }
+            await ExpectInvalidAsync(multiple, "2 ACT plugin entry points");
+            var wrongType = Path.Combine(scope, "wrong-type.zip");
+            using (var zip = ZipFile.Open(wrongType, ZipArchiveMode.Create))
+            {
+                zip.CreateEntryFromFile(pluginPath, Path.GetFileName(pluginPath));
+                using var writer = new StreamWriter(zip.CreateEntry(ActPluginManifest.FileName).Open());
+                writer.Write(nestedManifest.Replace("SampleThirdPartyAct.SamplePlugin", "SampleThirdPartyAct.Other"));
+            }
+            await ExpectInvalidAsync(wrongType, "does not implement");
+        }
         // Older installations can still contain a second copy of the manifest.
         File.WriteAllText(Path.Combine(imported.InstallDirectory, "package", ActPluginManifest.FileName), nestedManifest);
 

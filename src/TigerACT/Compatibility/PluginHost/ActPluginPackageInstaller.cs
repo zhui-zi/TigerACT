@@ -16,6 +16,7 @@ public sealed partial class ActPluginPackageInstaller
     private const int MaximumEntryCount = 2048;
     private const long MaximumExpandedBytes = 256L * 1024 * 1024;
     private readonly PluginPaths paths;
+    private readonly Func<string, IReadOnlyList<ActPluginEntryPoint>> discoverEntryPoints;
     private readonly SemaphoreSlim installLock = new(1, 1);
     private static readonly KnownPlugin[] KnownPlugins =
     [
@@ -26,9 +27,14 @@ public sealed partial class ActPluginPackageInstaller
         new("simulant", "仿生石 / Simulant", "Simulant.dll", "Simulant.PluginMain"),
     ];
 
-    public ActPluginPackageInstaller(PluginPaths paths)
+    public ActPluginPackageInstaller(PluginPaths paths) : this(paths, DiscoverActPluginEntryPoints)
+    {
+    }
+
+    internal ActPluginPackageInstaller(PluginPaths paths, Func<string, IReadOnlyList<ActPluginEntryPoint>> discoverEntryPoints)
     {
         this.paths = paths;
+        this.discoverEntryPoints = discoverEntryPoints;
     }
 
     public static bool IsSpecializedPluginId(string pluginId)
@@ -98,7 +104,13 @@ public sealed partial class ActPluginPackageInstaller
                     throw new InvalidDataException("Select an ACT plugin .dll or .zip file.");
             }
 
-            var manifest = await ResolveManifestAsync(stagingDirectory, cancellationToken).ConfigureAwait(false);
+            var manifest = await FindManifestAsync(stagingDirectory, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<ActPluginEntryPoint>? candidates = null;
+            if (manifest is null)
+            {
+                candidates = discoverEntryPoints(stagingDirectory);
+                manifest = CreateGenericManifest(stagingDirectory, candidates);
+            }
             ValidateManifest(manifest, stagingDirectory);
             if (expectedPluginId is not null &&
                 !string.Equals(manifest.Id, expectedPluginId, StringComparison.OrdinalIgnoreCase))
@@ -116,7 +128,7 @@ public sealed partial class ActPluginPackageInstaller
             if (!IsSpecializedPluginId(manifest.Id))
             {
                 var entryAssembly = Path.Combine(stagingDirectory, manifest.EntryAssembly);
-                ValidateGenericEntryPoint(manifest, stagingDirectory);
+                ValidateGenericEntryPoint(manifest, stagingDirectory, candidates ?? discoverEntryPoints(stagingDirectory));
                 if (string.Equals(manifest.Id, "actlogsuploader", StringComparison.OrdinalIgnoreCase))
                 {
                     // These dynamically loaded files are invisible to metadata dependency
@@ -383,7 +395,7 @@ public sealed partial class ActPluginPackageInstaller
         }
     }
 
-    private static async Task<ActPluginManifest> ResolveManifestAsync(string stagingDirectory, CancellationToken token)
+    private static async Task<ActPluginManifest?> FindManifestAsync(string stagingDirectory, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (File.Exists(Path.Combine(stagingDirectory, ActPluginManifest.FileName)))
@@ -436,7 +448,11 @@ public sealed partial class ActPluginPackageInstaller
             };
         }
 
-        var candidates = DiscoverActPluginEntryPoints(stagingDirectory);
+        return null;
+    }
+
+    private static ActPluginManifest CreateGenericManifest(string stagingDirectory, IReadOnlyList<ActPluginEntryPoint> candidates)
+    {
         if (candidates.Count != 1)
         {
             throw new InvalidDataException(
@@ -504,7 +520,7 @@ public sealed partial class ActPluginPackageInstaller
         }
     }
 
-    private static IReadOnlyList<ActPluginEntryPoint> DiscoverActPluginEntryPoints(
+    internal static IReadOnlyList<ActPluginEntryPoint> DiscoverActPluginEntryPoints(
         string stagingDirectory)
     {
         var candidates = new List<ActPluginEntryPoint>();
@@ -588,12 +604,12 @@ public sealed partial class ActPluginPackageInstaller
 
     private static void ValidateGenericEntryPoint(
         ActPluginManifest manifest,
-        string stagingDirectory)
+        string stagingDirectory,
+        IReadOnlyList<ActPluginEntryPoint> candidates)
     {
         var entryAssembly = Path.GetFullPath(Path.Combine(
             stagingDirectory,
             manifest.EntryAssembly));
-        var candidates = DiscoverActPluginEntryPoints(stagingDirectory);
         var matchingEntryPoint = candidates.Any(candidate =>
             string.Equals(candidate.AssemblyPath, entryAssembly, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(candidate.EntryType, manifest.EntryType, StringComparison.Ordinal));
@@ -935,7 +951,7 @@ public sealed partial class ActPluginPackageInstaller
 
     private sealed record KnownPlugin(string Id, string Name, string AssemblyName, string EntryType);
 
-    private sealed record ActPluginEntryPoint(
+    internal sealed record ActPluginEntryPoint(
         string AssemblyPath,
         string AssemblyName,
         string Version,

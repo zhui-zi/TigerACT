@@ -2564,9 +2564,7 @@ public sealed class SelfHostedActRuntime : IDisposable
 
         var zone = logInfo.detectedZone ?? ActGlobals.oFormActMain.CurrentZone ?? string.Empty;
         ActEncounterSnapshot? completedEncounter = null;
-        if (NetworkDamageFallbackParser.TryParseFields(
-                line.Fields,
-                out var networkDamage) &&
+        if (NetworkDamageFallbackParser.TryParse(line, out var networkDamage) &&
             !IsLimitBreakAction(networkDamage.ActionId, networkDamage.ActionName) &&
             ResolveNetworkDamageActor(identities, networkDamage) is { } networkActor)
         {
@@ -3069,12 +3067,8 @@ public sealed class SelfHostedActRuntime : IDisposable
             if (swing is null) return;
         }
         var identities = ObservedPlayers();
-        var attackerIdentity = ActPlayerIdentityResolver.Resolve(identities, swing.Attacker);
-        if (attackerIdentity is null &&
-            raidDpsEstimator.TryResolvePetOwner(swing.Attacker, out var ownerName))
-        {
-            attackerIdentity = ActPlayerIdentityResolver.Resolve(identities, ownerName);
-        }
+        var attackerIdentity = ActPlayerIdentityResolver.Resolve(identities, swing.Attacker)
+            ?? raidDpsEstimator.ResolvePetOwner(swing.Attacker, identities);
         var encounter = swing.ParentEncounter;
         if (encounter is null)
         {
@@ -3090,7 +3084,7 @@ public sealed class SelfHostedActRuntime : IDisposable
         {
             if (!ReferenceEquals(effectiveDamageEncounter, encounter))
             {
-                raidDpsEstimator.StartEncounter(actionTime);
+                raidDpsEstimator.StartEncounter(actionTime, identities);
                 effectiveDamageEventCursor = 0;
                 effectiveDamageLedger.StartEncounter(identities);
                 encounterDetailTracker.StartEncounter(identities);
@@ -3173,7 +3167,12 @@ public sealed class SelfHostedActRuntime : IDisposable
 
     private void IndexOwner(ActPlayerIdentity identity)
     {
-        if (ownersById.TryAdd(identity.EntityId, identity)) knownOwners.Add(identity);
+        if (identity.EntityId == 0)
+        {
+            if (!knownOwners.Any(known => IsSamePlayerIdentity(known, identity))) knownOwners.Add(identity);
+        }
+        else if (ownersById.TryAdd(identity.EntityId, identity))
+            knownOwners.Add(identity);
     }
 
     private void ObserveCommittedDamageEvents(IReadOnlyList<ActPlayerIdentity> identities)
@@ -3189,6 +3188,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                 for (var i = 0; i < identities.Count; i++) IndexOwner(identities[i]);
                 foreach (var identity in activeEncounterIdentities.Values) IndexOwner(identity);
                 foreach (var identity in parsedPlayerIdentities.Values) IndexOwner(identity);
+                raidDpsEstimator.ObserveRoster(knownOwners);
                 ownerRoster = identities;
             }
             foreach (var item in damageBatch)
@@ -3219,14 +3219,10 @@ public sealed class SelfHostedActRuntime : IDisposable
                     owner = ownersById.GetValueOrDefault(sourceId);
                 }
                 owner ??= ActPlayerIdentityResolver.Resolve(knownOwners, item.SourceName);
-                if (owner is null &&
-                    raidDpsEstimator.TryResolvePetOwner(item.SourceName, out var ownerName))
-                {
-                    owner = ActPlayerIdentityResolver.Resolve(knownOwners, ownerName);
-                }
+                owner ??= raidDpsEstimator.ResolvePetOwner(item.SourceName, knownOwners);
                 if (owner is not null)
                 {
-                    raidDpsEstimator.ObserveEffectiveDamage(item, owner.Name);
+                    raidDpsEstimator.ObserveEffectiveDamage(item, owner);
                     encounterDetailTracker.ObserveEffectiveDamage(item, owner);
                 }
             }
@@ -3552,7 +3548,6 @@ public sealed class SelfHostedActRuntime : IDisposable
                     ActCombatantSnapshot ToSnapshot((CombatantData Combatant, ActPlayerIdentity? Identity) item)
                     {
                         var displayName = item.Identity?.DisplayName ?? item.Combatant.Name;
-                        var actorName = item.Identity?.Name ?? item.Combatant.Name;
                         var detailTotals = detailSnapshot.TotalsByCombatant.GetValueOrDefault(displayName);
                         var effectiveDamage = 0L;
                         var isLimitBreakRow = item.Identity is null &&
@@ -3601,9 +3596,9 @@ public sealed class SelfHostedActRuntime : IDisposable
                             hitCounts.DamageHits,
                             hitCounts.CriticalHits,
                             hitCounts.CriticalDirectHits,
-                            hasEffectiveDamage
+                            hasEffectiveDamage && item.Identity is not null
                                 ? raidDpsEstimator.ResolveRate(
-                                    actorName,
+                                    item.Identity,
                                     totalDamage,
                                     effectiveEncounterSeconds)
                                 : 0,

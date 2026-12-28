@@ -199,7 +199,7 @@ internal sealed class TriggernometryNativeBridgeService : IDisposable
         double durationSeconds;
         try
         {
-            durationSeconds = PictoActOverlayService.EvaluateNumericExpression(
+            durationSeconds = PictoActExpressions.EvaluateNumericExpression(
                 durationExpression);
         }
         catch (Exception exception) when (exception is FormatException or OverflowException)
@@ -248,7 +248,7 @@ internal sealed class TriggernometryNativeBridgeService : IDisposable
             double seconds;
             try
             {
-                seconds = PictoActOverlayService.EvaluateNumericExpression(parts[2]);
+                seconds = PictoActExpressions.EvaluateNumericExpression(parts[2]);
             }
             catch (Exception exception) when (exception is FormatException or OverflowException)
             {

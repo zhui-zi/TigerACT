@@ -77,6 +77,7 @@ internal sealed class TestPlan
         Sync("ui", "ui.native", () => NativeUiTests.Run(root));
         Add("upload", "upload.local", () => FflogsUploadSmokeTests.RunAsync(root));
         Add("raidboss", "raidboss.webview", () => RaidbossTests.Run(root));
+        Add("raidboss", "standalone.webview", () => StandaloneOverlayTests.Run(root));
 
         var simulant = Path.Combine(extensions, "simulant", "Simulant.dll");
         string[] hostArguments = [];

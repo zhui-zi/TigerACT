@@ -68,9 +68,7 @@ internal sealed class EffectiveDamageLedger
             encounterActive = true;
             foreach (var buffered in preEncounterRawLines)
             {
-                ObserveActiveRawLineUnsafe(
-                    buffered.Timestamp,
-                    buffered.Fields);
+                ObserveActiveRawLineUnsafe(buffered);
             }
             preEncounterRawLines.Clear();
         }
@@ -222,7 +220,7 @@ internal sealed class EffectiveDamageLedger
                 }
                 return false;
             }
-            return ObserveActiveRawLineUnsafe(timestamp, fields);
+            return ObserveActiveRawLineUnsafe(line);
         }
     }
 
@@ -286,11 +284,12 @@ internal sealed class EffectiveDamageLedger
         }
     }
 
-    private bool ObserveActiveRawLineUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
+    private bool ObserveActiveRawLineUnsafe(in ParsedLogLine line)
     {
+        var (timestamp, fields) = line;
         var periodicChanged = FlushPeriodicEffectsUnsafe(timestamp);
         if (fields[0] is "21" or "22")
-            QueueActionEffectsUnsafe(timestamp, fields);
+            QueueActionEffectsUnsafe(line);
         else if (fields[0] == "30" && pendingPeriodicEffects.Count != 0)
             ObservePeriodicRemovalUnsafe(timestamp, fields);
         var lineChanged = fields[0] switch
@@ -302,72 +301,41 @@ internal sealed class EffectiveDamageLedger
         return periodicChanged || lineChanged;
     }
 
-    private void QueueActionEffectsUnsafe(DateTimeOffset timestamp, IReadOnlyList<string> fields)
+    private void QueueActionEffectsUnsafe(in ParsedLogLine line)
     {
-        if (fields.Count < 46)
-        {
+        if (line.Action is not { Target: { } key } action || action.Hits.IsEmpty)
             return;
-        }
 
-        var sourceId = NormalizeActorId(fields[2]);
-        var targetId = NormalizeActorId(fields[6]);
-        var ownerId = fields.Count > 46 && IsActorId(fields[46])
-            ? NormalizeActorId(fields[46])
-            : ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        var (timestamp, fields) = line;
+        var sourceId = action.SourceId;
+        var ownerId = action.OwnerId ?? ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
         if (!IsPartyOwnedUnsafe(sourceId, ownerId))
-        {
             return;
-        }
 
-        var actionId = uint.TryParse(
-            fields[4],
-            NumberStyles.HexNumber,
-            CultureInfo.InvariantCulture,
-            out var parsedActionId)
-            ? parsedActionId
-            : 0u;
-        var isLimitBreak = isLimitBreakAction?.Invoke(actionId, fields[5]) == true;
-
-        var packetId = NormalizePacketId(fields[44]);
-        var key = new ActionTargetKey(packetId, targetId);
+        var isLimitBreak = isLimitBreakAction?.Invoke(action.ActionId ?? 0, fields[5]) == true;
         if (!pendingActions.TryGetValue(key, out var queue))
         {
             queue = new Queue<PendingActionDamage>();
             pendingActions.Add(key, queue);
         }
 
-        for (var effectIndex = 8; effectIndex < 24; effectIndex += 2)
+        foreach (var hit in action.Hits)
         {
-            if (!FfxivActionEffectDecoder.TryDecodeDamage(
-                    fields[effectIndex],
-                    fields[effectIndex + 1],
-                    out var amount,
-                    out var critical,
-                    out var directHit) || amount <= 0)
-            {
-                continue;
-            }
-
             var pending = new PendingActionDamage(
                 timestamp,
                 sourceId,
                 fields[3],
                 ownerId,
-                targetId,
+                key.TargetId,
                 fields[7],
                 fields[5],
-                amount,
-                ParseDecimalLong(fields[24]),
-                critical,
-                directHit,
+                hit.Amount,
+                action.TargetCurrentHp,
+                hit.Critical,
+                hit.DirectHit,
                 isLimitBreak);
             queue.Enqueue(pending);
             RemoveMatchingNormalizedCandidateUnsafe(pending);
-        }
-
-        if (queue.Count == 0)
-        {
-            pendingActions.Remove(key);
         }
     }
 
@@ -379,9 +347,7 @@ internal sealed class EffectiveDamageLedger
             return false;
         }
 
-        var key = new ActionTargetKey(
-            NormalizePacketId(fields[4]),
-            NormalizeActorId(fields[2]));
+        var key = ActionTargetKey.Create(fields[4], fields[2]);
         if (!pendingActions.TryGetValue(key, out var queue) || queue.Count == 0)
         {
             return false;
@@ -743,13 +709,8 @@ internal sealed class EffectiveDamageLedger
             ? FormatActorId(actorId)
             : string.Empty;
 
-    private static string NormalizePacketId(string value)
-        => value.Trim().ToUpperInvariant();
-
     private static string FormatActorId(uint actorId)
         => actorId == 0 ? string.Empty : actorId.ToString("X8", CultureInfo.InvariantCulture);
-
-    private readonly record struct ActionTargetKey(string PacketId, string TargetId);
 
     private sealed record PendingActionDamage(
         DateTimeOffset Timestamp,
