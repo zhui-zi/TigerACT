@@ -489,6 +489,12 @@ internal static class NativeUiTests
             var uploader = typeof(Plugin).GetProperty("Uploads", Private)!.GetValue(plugin)!;
             var status = uploader.GetType().GetField("status", Private)!;
             var previous = status.GetValue(uploader);
+            var visibility = config.Fflogs.UploadVisibility;
+            config.Fflogs.UploadVisibility = 0;
+            Render("upload-public", 2, small: true);
+            config.Fflogs.UploadVisibility = visibility;
+            status.SetValue(uploader, new FflogsUploadStatus(true, true, "Tiger Test", [], true, 3, "TestReport", null));
+            Render("upload-live", 2, display: new(626, 800));
             status.SetValue(uploader, new FflogsUploadStatus(true, true, "Tiger Test", [], false, 0, null, null));
             var begin = sample.StartTime.ToUnixTimeMilliseconds();
             var end = (sample.StartTime + sample.Duration).ToUnixTimeMilliseconds();

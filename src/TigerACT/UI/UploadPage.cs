@@ -104,7 +104,7 @@ public sealed partial class Plugin
             if (selected != null)
                 Callout($"待上传战斗：{selected.StartTime:MM-dd HH:mm}  ·  {selected.EnemyName}  ({TimeLabel(selected.Duration)})，请先登录账号。", UiTheme.Accent);
 
-            using (var loginCard = BeginCard("upload-login", "登录 FF Logs 账号", "报告默认设为私人"))
+            using (var loginCard = BeginCard("upload-login", "登录 FF Logs 账号", $"报告可见性：{VisibilityNames[current.UploadVisibility]}"))
             {
                 if (loginCard.Open)
                 {
@@ -421,6 +421,8 @@ public sealed partial class Plugin
         if (!string.IsNullOrWhiteSpace(status.LiveReportCode))
         {
             if (PrimaryButton("打开实时报告")) OpenLocation(FflogsUploadService.ReportUrl(chinese, status.LiveReportCode));
+            ImGui.SameLine(0, 6f * UiScale);
+            if (SecondaryButton("复制实时链接")) CopyReportLink(FflogsUploadService.ReportUrl(chinese, status.LiveReportCode));
             ImGui.Dummy(new Vector2(0, 4f * UiScale));
         }
         if (report is { } result)
@@ -435,13 +437,15 @@ public sealed partial class Plugin
                 ImGui.SameLine(0, 10f * UiScale);
                 if (PrimaryButton("查看报告")) OpenLocation(result.Url);
                 ImGui.SameLine(0, 6f * UiScale);
-                if (SecondaryButton("复制链接"))
-                {
-                    ImGui.SetClipboardText(result.Url);
-                    ShowMessage("报告链接已复制");
-                }
+                if (SecondaryButton("复制链接")) CopyReportLink(result.Url);
             }
         }
+    }
+
+    private void CopyReportLink(string url)
+    {
+        ImGui.SetClipboardText(url);
+        ShowMessage("报告链接已复制");
     }
 
     private void ForgetPassword()
