@@ -63,6 +63,14 @@ internal static class ParserScopePolicy
                Includes(scope, Resolve(target, identities), identities);
     }
 
+    // Only outgoing damage excludes friendly fire. Nearby PvP opponents are not roster members.
+    internal static bool IsHostileTarget(string source, string target, IReadOnlyList<ActPlayerIdentity> roster)
+    {
+        if (!ActorOwnership.IsPlayer(ParsedLogLine.FullActorIdOrZero(target))) return true;
+        return !source.Equals(target, StringComparison.OrdinalIgnoreCase) &&
+               (Resolve(source, roster) is null || Resolve(target, roster) is null);
+    }
+
     private static ActPlayerIdentity? Resolve(string actor, IReadOnlyList<ActPlayerIdentity> identities)
         => actor.Length == 8 && uint.TryParse(actor, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id) && id != 0
             ? identities.FirstOrDefault(identity => identity.EntityId == id)

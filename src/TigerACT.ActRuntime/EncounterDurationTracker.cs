@@ -16,8 +16,7 @@ internal sealed class EncounterDurationTracker
     private readonly HashSet<string> partyActorIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ActorPresence> actors =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> ownerIdsByActorId =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ActorOwnership owners = new();
     private readonly PendingActionQueue<PendingDamage> pendingActions = new();
     private readonly Queue<ParsedLogLine> preEncounterRawLines = new();
     private readonly Dictionary<string, TargetTimeline> targets =
@@ -85,7 +84,7 @@ internal sealed class EncounterDurationTracker
             partyActorIds.Clear();
             partySource = null;
             actors.Clear();
-            ownerIdsByActorId.Clear();
+            owners.Clear();
             pendingActions.Clear();
             preEncounterRawLines.Clear();
             targets.Clear();
@@ -116,7 +115,7 @@ internal sealed class EncounterDurationTracker
             UpdatePartyActorsUnsafe(identities);
             if (fields[0] == "03")
             {
-                if (line.UpdateActorOwner(ownerIdsByActorId) is { } actorId)
+                if (owners.ObserveSpawn(fields) is { } actorId)
                     RememberActorPresenceUnsafe(timestamp, actorId);
                 return false;
             }
@@ -137,6 +136,11 @@ internal sealed class EncounterDurationTracker
             }
             return ObserveActiveRawLineUnsafe(line);
         }
+    }
+
+    internal (DateTimeOffset First, DateTimeOffset Last) ConfirmedDamageWindow
+    {
+        get { lock (syncRoot) return (firstConfirmedDamage, lastConfirmedDamage); }
     }
 
     public double ResolveDamageMetricDurationSeconds(
@@ -214,10 +218,14 @@ internal sealed class EncounterDurationTracker
         string sourceName,
         string ownerId,
         string targetId,
-        string targetName)
+        string targetName,
+        IReadOnlyList<ActPlayerIdentity>? party = null)
     {
         lock (syncRoot)
         {
+            if (party is not null) UpdatePartyActorsUnsafe(party);
+            if (!IsPartyOwnedUnsafe(sourceId, ownerId) || partyActorIds.Contains(owners.CreditTo(targetId)) ||
+                !IncludesEventUnsafe(sourceId, ownerId, targetId)) return;
             RecordConfirmedDamageUnsafe(
                 timestamp,
                 sourceId,
@@ -275,8 +283,9 @@ internal sealed class EncounterDurationTracker
         var (timestamp, fields) = line;
         var sourceId = action.SourceId;
         var targetId = key.TargetId;
-        var ownerId = action.ResolveOwnerId(ownerIdsByActorId);
-        if (!IsPartyOwnedUnsafe(sourceId, ownerId) || partyActorIds.Contains(targetId))
+        var ownerId = action.ResolveOwnerId(owners);
+        if (!IsPartyOwnedUnsafe(sourceId, ownerId) || partyActorIds.Contains(targetId) ||
+            !IncludesEventUnsafe(sourceId, ownerId, targetId))
             return false;
 
         var queue = pendingActions.ForTarget(key);
@@ -333,11 +342,12 @@ internal sealed class EncounterDurationTracker
             return false;
         }
         var sourceId = NormalizeActorId(fields[17]);
-        var ownerId = ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        var ownerId = owners.OwnerOf(sourceId);
         var targetId = NormalizeActorId(fields[2]);
         var targetCurrentHp = ParseDecimalLong(fields[7]);
         if (!IsPartyOwnedUnsafe(sourceId, ownerId) ||
             partyActorIds.Contains(targetId) ||
+            !IncludesEventUnsafe(sourceId, ownerId, targetId) ||
             targetCurrentHp is <= 1)
         {
             return false;
@@ -411,6 +421,10 @@ internal sealed class EncounterDurationTracker
         return previous != targetable;
     }
 
+    private bool IncludesEventUnsafe(string sourceId, string ownerId, string targetId)
+        => includeCombatEvent?.Invoke(string.IsNullOrWhiteSpace(ownerId) ? sourceId : ownerId,
+            owners.CreditTo(targetId)) ?? true;
+
     private void RecordConfirmedDamageUnsafe(
         DateTimeOffset timestamp,
         string sourceId,
@@ -419,10 +433,6 @@ internal sealed class EncounterDurationTracker
         string targetId,
         string targetName)
     {
-        // Excluded attacks must not create a target timeline or extend the DPS
-        // clock after all included players have stopped dealing damage.
-        if (includeCombatEvent?.Invoke(string.IsNullOrWhiteSpace(ownerId) ? sourceId : ownerId,
-                ownerIdsByActorId.GetValueOrDefault(targetId, targetId)) == false) return;
         if (!encounterActive)
         {
             return;

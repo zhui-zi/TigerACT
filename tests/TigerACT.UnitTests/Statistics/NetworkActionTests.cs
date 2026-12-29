@@ -23,6 +23,118 @@ public sealed class NetworkActionTests
     private static ParsedLogLine Result(int second, string target = "4000000a", string packet = "aa01", int hp = 900)
         => new(Start.AddSeconds(second), $"37|time|{target}|Dummy|{packet}|{hp}");
 
+    [Fact]
+    public void FriendlyHitsDoNotIncreaseDamageAndOpposingPlayersStillCount()
+    {
+        var ally = Player with { Name = "Ally", IsLocalPlayer = false, EntityId = 0x10000002 };
+        var opponent = ally with { Name = "Opponent", EntityId = 0x10000003 };
+        ActPlayerIdentity[] roster = [Player, ally];
+        var ledger = new EffectiveDamageLedger((source, target) => ParserScopePolicy.IsHostileTarget(source, target, roster));
+        ledger.StartEncounter([Player, ally, opponent]);
+        ledger.Observe(Action(1, "03|04540000", "10000002"));
+        roster = [Player];
+        ledger.Observe(Result(2, "10000002"));
+        ledger.Observe(Action(3, "03|04240000", "10000001"));
+        ledger.Observe(Result(4, "10000001"));
+        ledger.Observe(Action(5, "03|00640000", "10000003"));
+        ledger.Observe(Result(6, "10000003"));
+        Assert.Equal(100, ledger.GetSnapshot().OwnerDamage);
+    }
+
+    [Fact]
+    public void ConfirmationKeepsTheAttackersOriginalScopeAcrossRosterChanges()
+    {
+        var included = true;
+        var ledger = new EffectiveDamageLedger((_, _) => included);
+        var clock = new EncounterDurationTracker((_, _) => included);
+        ledger.StartEncounter(Party);
+        clock.StartEncounter(Start, Party);
+        foreach (var (second, damage, visible) in new[] { (1, 106, true), (4, 113, true), (7, 115, false) })
+        {
+            included = visible;
+            var action = Action(second, $"03|{damage:X4}0000");
+            ledger.Observe(action);
+            clock.Observe(action, Party);
+            included = second != 4;
+            ledger.Observe(Result(second + 1));
+            clock.Observe(Result(second + 1), Party);
+        }
+        Assert.Equal(219, ledger.GetSnapshot().OwnerDamage);
+        Assert.Equal(3, clock.ResolveActorActiveTimeSeconds("10000001"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReturningMemberRecoversHitsDuringARosterGapOnlyOnce(bool returnsBeforeConfirmation)
+    {
+        var healer = Player with { Name = "Healer", IsLocalPlayer = false, EntityId = 0x10000002 };
+        ActPlayerIdentity[] full = [Player, healer];
+        var roster = full;
+        var ledger = new EffectiveDamageLedger((source, target) =>
+            ParserScopePolicy.IncludesEvent(ParserScope.Auto, source, target, roster), waitForPlayerIdentity: true);
+        ledger.StartEncounter(full);
+        var second = 1;
+        foreach (var amount in new[] { 106, 113, 115, 108 })
+        {
+            roster = amount == 113 ? Party : full;
+            ledger.Observe(Action(second, $"03|{amount:X4}0000", source: "10000002|Healer"), roster);
+            if (returnsBeforeConfirmation) roster = full;
+            ledger.Observe(Result(second + 1), roster);
+            second += 3;
+        }
+        ledger.PrepareFinalSnapshot([.. full]);
+        Assert.Equal(442, ledger.GetSnapshot().OwnerTotals["10000002"]);
+        var events = new List<EffectiveDamageEvent>();
+        Assert.Equal(4, ledger.CopyCommittedEvents(0, events));
+        Assert.Equal(113, Assert.Single(events, e => e.LateOwner).Amount);
+    }
+
+    [Theory]
+    [InlineData(ParserScope.Auto, 100)]
+    [InlineData(ParserScope.Self, 0)]
+    [InlineData(ParserScope.All, 100)]
+    public void FirstRosterObservationResolvesPendingCreditOnce(ParserScope scope, int expected)
+    {
+        var joining = Player with { Name = "Joining", EntityId = 0x10000002, IsLocalPlayer = false };
+        var roster = Party;
+        var ledger = new EffectiveDamageLedger((source, target) =>
+            ParserScopePolicy.IncludesEvent(scope, source, target, roster), waitForPlayerIdentity: true);
+        ledger.StartEncounter(roster);
+        ledger.Observe(Action(1, "03|00640000", source: "10000002|"));
+        ledger.Observe(Result(2));
+        ledger.Observe(Action(3, "03|012C0000", source: "10000003|Joining"));
+        ledger.Observe(Result(4));
+        Assert.Equal(0, ledger.GetSnapshot().OwnerDamage);
+        roster = [Player, joining];
+        ledger.PrepareFinalSnapshot(roster);
+        ledger.PrepareFinalSnapshot([.. roster]);
+        Assert.Equal(expected, ledger.GetSnapshot().OwnerDamage);
+        ledger.FinishEncounter();
+        ledger.StartEncounter([.. roster, joining with { EntityId = 0x10000003 }]);
+        Assert.Equal(0, ledger.GetSnapshot().OwnerDamage);
+    }
+
+    [Theory]
+    [InlineData(47, "10000001", "", 0)]
+    [InlineData(48, "1", "10000001", 0)]
+    [InlineData(55, "1", "10000001", 100)]
+    [InlineData(55, "1", "E0000000", 0)]
+    [InlineData(55, "1", "1000001", 0)]
+    public void OnlyTheExtendedOwnerFieldIdentifiesAPet(int length, string count, string owner, long expected)
+    {
+        var action = Action(1, "03|00640000", source: "4000000B|Pet");
+        var fields = action.Fields;
+        Array.Resize(ref fields, length);
+        fields[46] = count;
+        if (length > 47) fields[47] = owner;
+        var ledger = new EffectiveDamageLedger();
+        ledger.StartEncounter(Party);
+        ledger.Observe(new ParsedLogLine(action.Timestamp, fields));
+        ledger.Observe(Result(2));
+        Assert.Equal(expected, ledger.GetSnapshot().OwnerDamage);
+    }
+
     [Theory]
     [InlineData("00000000")]
     [InlineData("invalid!")]
@@ -131,6 +243,27 @@ public sealed class NetworkActionTests
         Assert.Equal(expectedSeconds, clock.ResolveDamageMetricDurationSeconds(Start.AddSeconds(20), true));
         Assert.False(ledger.HasActionConfirmation);
         Assert.Equal(0, ledger.CopyCommittedEvents(0, []));
+    }
+
+    [Theory]
+    [InlineData(24532, 1, 24532)]
+    [InlineData(24531, 1, 23482)]
+    [InlineData(24532, 2, 23482)]
+    [InlineData(24532, 3, 23482)]
+    public void LethalPlayerHitsRespectAnObservedRegenStepButNeverOverrideANewerResult(
+        int atCast, int hpUpdateSecond, int expected)
+    {
+        var ledger = new EffectiveDamageLedger((_, _) => true);
+        ledger.StartEncounter(Party);
+        const string target = "10000002";
+        var shot = Action(2, "03|99200000", target, hp: atCast);
+        shot.Fields[25] = "52500";
+        var hp = Result(hpUpdateSecond, target, "HEAL", 23482);
+        if (hpUpdateSecond <= 2) ledger.Observe(hp);
+        ledger.Observe(new ParsedLogLine(shot.Timestamp, shot.Fields));
+        if (hpUpdateSecond > 2) ledger.Observe(hp);
+        ledger.Observe(Result(4, target, hp: 0));
+        Assert.Equal(expected, ledger.GetSnapshot().OwnerDamage);
     }
 
     [Fact]

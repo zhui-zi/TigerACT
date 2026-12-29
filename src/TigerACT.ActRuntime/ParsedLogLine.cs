@@ -28,18 +28,14 @@ internal readonly record struct ParsedLogLine(DateTimeOffset Timestamp, string[]
         return id == 0 ? null : FormatActorId(id);
     }
 
-    internal string? UpdateActorOwner(Dictionary<string, string> owners)
-    {
-        if (Fields.Length < 7 || ParseFullActorId(Fields[2]) is not { } actorId) return null;
-        if (ParseFullActorId(Fields[6]) is { } ownerId)
-            owners[actorId] = ownerId;
-        else
-            owners.Remove(actorId);
-        return actorId;
-    }
-
     // A zero status reports a pooled tick. Its source fields do not identify the attacker.
     internal static bool HasPeriodicSource(string status) => ParseHexId(status) != 0;
+
+    // Passive recovery can appear in the next player HP sample without a healing result.
+    // Accept only an observed increase of one full 2% step, never synthesize HP.
+    internal static bool IsPlayerRegenStep(uint target, long before, long after, long maximum)
+        => ActorOwnership.IsPlayer(target) && before > 0 && maximum >= 50 &&
+           after > before && after <= maximum && after - before == maximum / 50;
 
     internal static string[] Split(string line)
     {
@@ -73,13 +69,18 @@ internal readonly record struct ParsedLogLine(DateTimeOffset Timestamp, string[]
     {
         var separator = raw.IndexOf('|');
         return separator > 0 && raw.AsSpan(0, separator) is
-            "00" or "03" or "21" or "22" or "24" or "25" or "26" or "30" or "34" or "37" or "261";
+            "00" or "03" or "21" or "22" or "24" or "25" or "26" or "30" or "34" or "37" or "38" or "261";
     }
 
     // The opening action reaches the log reader before ACT creates the encounter.
-    internal void Buffer(Queue<ParsedLogLine> pending, TimeSpan lifetime)
+    internal void Buffer(Queue<ParsedLogLine> pending, TimeSpan lifetime, PeriodicEffectTracker? prePullEffects = null)
     {
-        while (pending.TryPeek(out var first) && Timestamp - first.Timestamp > lifetime) pending.Dequeue();
+        while (pending.TryPeek(out var first) && Timestamp - first.Timestamp > lifetime)
+        {
+            pending.Dequeue();
+            // An application can outlive the buffered actions. Keep its state in wire order.
+            prePullEffects?.Observe(first.Timestamp, first.Fields);
+        }
         pending.Enqueue(this);
     }
 }

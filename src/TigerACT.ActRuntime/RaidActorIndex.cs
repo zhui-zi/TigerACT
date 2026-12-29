@@ -63,8 +63,11 @@ internal sealed class RaidActorIndex(Action<RaidActor, RaidActor> bindIdentity)
         RememberName(actor, fields[3]);
         if (uint.TryParse(fields[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var job) && job > 0)
             jobs[actor.Id] = job;
-        var owner = RaidActor.ParseId(fields[6]);
-        if (owner != 0 && owner != actor.Id)
+        else
+            jobs.Remove(actor.Id);
+        var owner = ParsedLogLine.FullActorIdOrZero(fields[6]);
+        if (ActorOwnership.IsPlayer(owner) && !ActorOwnership.IsPlayer(actor.Id) &&
+            !ActorOwnership.IsCompanionSpawn(actor.Id, owner, job))
         {
             owners[actor.Id] = owner;
             petNames[actor.Id] = fields[3].Trim();

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.Loader;
 using FFXIV_ACT_Plugin.Common;
@@ -8,17 +9,17 @@ using Microsoft.MinIoC;
 
 namespace TigerACT.ActRuntime;
 
-internal readonly record struct ImportedDamageShare(
-    uint SourceId, string Action, long Amount, bool Critical, bool DirectHit);
-
 // The source on a status-zero tick is not the owner of the entire amount.
 // Use an isolated ACT parser with a private report sink, never the live ACT form.
 internal sealed class ImportedPeriodicDamage : IReportCombatData, IDisposable
 {
     private readonly Container services;
     private readonly ParseMediator parser;
-    private NetworkLogImporter.ActiveEncounterBuilder? current;
+    private DateTime tickTime;
+    private uint tickTarget;
+    private List<PeriodicDamageShare>? tickShares;
     private bool disposed;
+    internal PeriodicEffectTracker Effects { get; }
 
     public ImportedPeriodicDamage()
     {
@@ -36,7 +37,9 @@ internal sealed class ImportedPeriodicDamage : IReportCombatData, IDisposable
             services.Register(typeof(IReportCombatData), () => this);
             var settings = services.Resolve<ISettingsMediator>();
             settings.ParseSettings = new ParseSettings { LanguageID = Language.Chinese, ParseFilter = ParseFilterMode.None };
-            services.Resolve<IDefinitionRepository>().LoadResources();
+            var definitions = services.Resolve<IDefinitionRepository>();
+            definitions.LoadResources();
+            Effects = PeriodicEffectTracker.Damage(definitions);
             ((ActionList)services.Resolve<IActionList>()).LoadActionCategories();
             services.Resolve<IStatusList>().LoadResources();
             parser = services.Resolve<ParseMediator>();
@@ -48,26 +51,43 @@ internal sealed class ImportedPeriodicDamage : IReportCombatData, IDisposable
         }
     }
 
-    public void Observe(DateTimeOffset time, string line, NetworkLogImporter.ActiveEncounterBuilder? encounter)
+    public void Reset()
     {
-        current = encounter;
-        parser.BeforeLogLineRead(true, time.LocalDateTime, line);
+        // The fallback parser must not reuse effects from a cleared or abandoned pull.
+        Effects.Clear();
+        parser.LogFileChanged(true);
     }
 
-    public void Flush()
+    public void Observe(DateTimeOffset time, string line)
+        => parser.BeforeLogLineRead(true, time.LocalDateTime, line);
+
+    public List<PeriodicDamageShare>? ReadShares(DateTimeOffset time, string line, string target)
     {
-        var state = parser._importEnvironmentState;
-        if (state.LastLineTimestamp < DateTime.MaxValue.AddSeconds(-2))
-            parser._deferredEventProcessor.Process(state, state.LastLineTimestamp.AddSeconds(2));
-        current = null;
+        if (!uint.TryParse(target, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out tickTarget) || tickTarget == 0)
+            return null;
+        tickTime = time.LocalDateTime;
+        try
+        {
+            Observe(time, line);
+            // Resolve this tick while its effects are still active. The next line may
+            // remove them at the same timestamp or arrive after the matching window.
+            var state = parser._importEnvironmentState;
+            if (state.LastLineTimestamp < DateTime.MaxValue.AddSeconds(-2))
+                parser._deferredEventProcessor.Process(state, state.LastLineTimestamp.AddSeconds(2));
+            return Effects.DamageShares(ParsedLogLine.FormatActorId(tickTarget), time) ?? tickShares;
+        }
+        finally
+        {
+            tickTarget = 0;
+            tickShares = null;
+        }
     }
 
     public void AddDoTEntry(EnvironmentState state, DateTime timestamp, uint sourceId, uint targetId,
         DoTEffectEntry entry, bool isHoT)
     {
-        if (!isHoT && entry.Amount > 0)
-            current?.ApplyDamageShare(timestamp, targetId,
-                new(sourceId, entry.ActionName, entry.Amount, entry.IsCritical, entry.IsDh));
+        if (!isHoT && entry.Amount > 0 && tickTarget != 0 && targetId == tickTarget && timestamp == tickTime)
+            (tickShares ??= []).Add(new(ParsedLogLine.FormatActorId(sourceId), entry.ActionName, entry.Amount, entry.IsCritical, entry.IsDh));
     }
 
     public void Dispose()

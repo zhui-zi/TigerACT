@@ -22,8 +22,8 @@ internal sealed class EncounterDetailTracker
     private readonly Func<string, string, bool>? includeCombatEvent;
     private readonly Func<uint, string?>? resolveStatusName;
     private readonly Func<uint, string, bool>? isLimitBreakAction;
-    private readonly PeriodicHealingTracker regens = new();
-    private readonly Dictionary<string, string> ownerIdsByActorId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly PeriodicEffectTracker regens = PeriodicEffectTracker.Healing();
+    private readonly ActorOwnership owners = new();
     private readonly Dictionary<string, ActPlayerIdentity> trackedByActorId = new(StringComparer.OrdinalIgnoreCase);
     // The observed-player list is a snapshot replaced only when it changes, so the same
     // reference means there is nothing new to register (see UpdateTrackedIdentitiesUnsafe).
@@ -66,7 +66,7 @@ internal sealed class EncounterDetailTracker
         this.isLimitBreakAction = isLimitBreakAction;
     }
 
-    public void StartEncounter(IReadOnlyList<ActPlayerIdentity> identities, IReadOnlyDictionary<string, string>? knownOwners = null)
+    public void StartEncounter(IReadOnlyList<ActPlayerIdentity> identities, ActorOwnership? knownOwners = null)
     {
         ArgumentNullException.ThrowIfNull(identities);
         lock (syncRoot)
@@ -79,8 +79,7 @@ internal sealed class EncounterDetailTracker
             trackedByName.Clear();
             lastRegisteredIdentities = null;
             UpdateTrackedIdentitiesUnsafe(identities);
-            if (knownOwners != null)
-                foreach (var (pet, owner) in knownOwners) ownerIdsByActorId[pet] = owner;
+            if (knownOwners is not null) owners.CopyFrom(knownOwners);
             encounterActive = true;
             foreach (var buffered in preEncounterRawLines)
             {
@@ -108,7 +107,7 @@ internal sealed class EncounterDetailTracker
             ClearEncounterDataUnsafe();
             regens.Clear();
             preEncounterRawLines.Clear();
-            ownerIdsByActorId.Clear();
+            owners.Clear();
             trackedByActorId.Clear();
             trackedByName.Clear();
             lastRegisteredIdentities = null;
@@ -142,7 +141,7 @@ internal sealed class EncounterDetailTracker
             UpdateTrackedIdentitiesUnsafe(identities);
             if (fields[0] == "03")
             {
-                line.UpdateActorOwner(ownerIdsByActorId);
+                owners.ObserveSpawn(fields);
                 return false;
             }
 
@@ -528,7 +527,7 @@ internal sealed class EncounterDetailTracker
         var (packetId, targetId) = action.Target ??
             ActionTargetKey.Create(fields.Length > 44 ? fields[44] : null, fields[6]);
         var targetName = fields[7].Trim();
-        var ownerId = action.ResolveOwnerId(ownerIdsByActorId);
+        var ownerId = action.ResolveOwnerId(owners);
 
         var sourcePlayer = ResolveTrackedPlayerUnsafe(sourceId, ownerId, sourceName);
         var targetPlayer = ResolveTrackedPlayerUnsafe(targetId, string.Empty, targetName);
@@ -683,7 +682,7 @@ internal sealed class EncounterDetailTracker
             amount -= share;
             overheal -= excess;
             remainingWeight -= effect.Potency;
-            var owner = ownerIdsByActorId.GetValueOrDefault(effect.SourceId, string.Empty);
+            var owner = owners.OwnerOf(effect.SourceId);
             if (!IncludesEventUnsafe(effect.SourceId, owner, targetId)) continue;
             var healer = ResolveTrackedPlayerUnsafe(effect.SourceId, owner, effect.SourceName);
             var action = resolveStatusName?.Invoke(effect.StatusId) ?? effect.Name;
@@ -718,7 +717,7 @@ internal sealed class EncounterDetailTracker
                 return;
             }
             var caster = NormalizeActorId(fields[17]);
-            var owner = ownerIdsByActorId.GetValueOrDefault(caster, string.Empty);
+            var owner = owners.OwnerOf(caster);
             if (!IncludesEventUnsafe(caster, owner, targetId)) return;
             var name = fields[18].Trim();
             RecordHealingUnsafe(timestamp, ResolveTrackedPlayerUnsafe(caster, owner, name), name, targetPlayer,
@@ -729,7 +728,7 @@ internal sealed class EncounterDetailTracker
         var tagged = ParsedLogLine.HasPeriodicSource(fields[5]);
         var sourceId = tagged ? NormalizeActorId(fields[17]) : string.Empty;
         var sourceName = tagged ? fields[18].Trim() : string.Empty;
-        var ownerId = ownerIdsByActorId.GetValueOrDefault(sourceId, string.Empty);
+        var ownerId = owners.OwnerOf(sourceId);
         if (!IncludesEventUnsafe(sourceId, ownerId, targetId)) return;
         var sourcePlayer = ResolveTrackedPlayerUnsafe(sourceId, ownerId, sourceName);
         var statusName = ResolvePeriodicActionName(fields[5], effectKind);
@@ -794,7 +793,7 @@ internal sealed class EncounterDetailTracker
         var victimId = NormalizeActorId(fields[2]);
         var victimName = fields[3].Trim();
         var killerName = fields[5].Trim();
-        if (ownerIdsByActorId.ContainsKey(victimId)) return;
+        if (owners.OwnerOf(victimId).Length > 0) return;
         var victimPlayer = ResolveTrackedPlayerUnsafe(victimId, string.Empty, victimName);
         if (victimPlayer is null)
         {
@@ -963,11 +962,22 @@ internal sealed class EncounterDetailTracker
         }
     }
 
+    internal ActPlayerIdentity? FindDamageOwner(string combatantId)
+    {
+        lock (syncRoot)
+        {
+            // The name index also contains unqualified aliases shared by different worlds.
+            return trackedByName.TryGetValue(combatantId, out var owner) &&
+                   owner.CombatantId.Equals(combatantId, StringComparison.OrdinalIgnoreCase) ? owner : null;
+        }
+    }
+
     private ActPlayerIdentity? ResolveTrackedPlayerUnsafe(
         string actorId,
         string ownerId,
         string actorName)
     {
+        if (owners.IsCompanion(actorId)) return null;
         if (!string.IsNullOrEmpty(ownerId) && trackedByActorId.TryGetValue(ownerId, out var owner))
         {
             return owner;
@@ -977,7 +987,7 @@ internal sealed class EncounterDetailTracker
             return direct;
         }
         if (!string.IsNullOrEmpty(actorId) &&
-            ownerIdsByActorId.TryGetValue(actorId, out var mappedOwnerId) &&
+            owners.OwnerOf(actorId) is { Length: > 0 } mappedOwnerId &&
             trackedByActorId.TryGetValue(mappedOwnerId, out var mappedOwner))
         {
             return mappedOwner;
@@ -993,7 +1003,7 @@ internal sealed class EncounterDetailTracker
     private bool IncludesEventUnsafe(string sourceId, string ownerId, string targetId)
         => includeCombatEvent?.Invoke(
             string.IsNullOrWhiteSpace(ownerId) ? sourceId : ownerId,
-            ownerIdsByActorId.GetValueOrDefault(targetId, targetId)) ?? true;
+            owners.CreditTo(targetId)) ?? true;
 
     private string ResolvePeriodicActionName(string statusHex, string fallbackKind)
     {

@@ -6,6 +6,18 @@ namespace TigerACT.UnitTests.Statistics;
 public sealed class LimitBreakDamageTests
 {
     [Theory]
+    [InlineData(41498, "南天十字", false)]
+    [InlineData(123, "", true)]
+    [InlineData(0, "南天十字", true)]
+    [InlineData(0, "", false)]
+    public void LocalizedNamesOnlyIdentifyActionsWithoutIds(int id, string action, bool expected)
+    {
+        HashSet<uint> ids = [123];
+        HashSet<string> names = ["南天十字"];
+        Assert.Equal(expected, SelfHostedActRuntime.MatchesLimitBreak((uint)id, action, ids, names));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void OnlyAnActiveLedgerWithActionMetadataCanOverrideAct(bool hasMetadata)

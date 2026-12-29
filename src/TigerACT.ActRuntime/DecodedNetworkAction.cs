@@ -54,6 +54,7 @@ internal sealed class DecodedNetworkAction
 {
     private const int FirstEffect = 8;
     private const int EffectCount = 8;
+    internal const int OwnerField = 47;
     private readonly HitBuffer hits;
     private readonly int hitCount;
 
@@ -67,7 +68,7 @@ internal sealed class DecodedNetworkAction
     internal uint? ActionId { get; }
     internal uint? SourceEntityId { get; }
     internal string SourceId { get; }
-    private string? OwnerId { get; }
+    internal string? InlineOwnerId { get; }
     internal ActionTargetKey? Target { get; }
     internal long? TargetCurrentHp { get; }
     internal long TotalDamage { get; }
@@ -78,8 +79,15 @@ internal sealed class DecodedNetworkAction
     internal static DecodedNetworkAction? Decode(string[] fields)
         => fields.Length >= FirstEffect + 2 && fields[0] is "21" or "22" ? new(fields) : null;
 
-    internal string ResolveOwnerId(Dictionary<string, string> owners)
-        => OwnerId ?? owners.GetValueOrDefault(SourceId, string.Empty);
+    internal string ResolveOwnerId(ActorOwnership owners) => owners.ResolveActionOwner(SourceId, InlineOwnerId);
+
+    internal static string? ReadInlineOwner(string[] fields)
+    {
+        // Index 46 is the target count. Older logs end at 47 with a checksum.
+        if (fields.Length < OwnerField + 2 || ActorOwnership.IsPlayer(FullActorIdOrZero(fields[2]))) return null;
+        var owner = FullActorIdOrZero(fields[OwnerField]);
+        return ActorOwnership.IsPlayer(owner) ? FormatActorId(owner) : null;
+    }
 
     private DecodedNetworkAction(string[] fields)
     {
@@ -94,7 +102,7 @@ internal sealed class DecodedNetworkAction
         if (fields.Length >= 46)
         {
             Target = ActionTargetKey.Create(fields[44], fields[6]);
-            if (fields.Length > 46) OwnerId = ParseFullActorId(fields[46]);
+            InlineOwnerId = ReadInlineOwner(fields);
         }
 
         var end = Math.Min(FirstEffect + 2 * EffectCount, fields.Length);

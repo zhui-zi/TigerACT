@@ -3,6 +3,7 @@ using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.ImGuiNotification;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using Microsoft.MinIoC;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -253,7 +254,8 @@ public sealed class SelfHostedActRuntime : IDisposable
         log.Information(
             $"Loaded {limitBreakActionIds.Count} Limit Break action IDs and {limitBreakActionNames.Count} localized names for combat attribution.");
         effectiveDamageLedger = new EffectiveDamageLedger(
-            IncludesParserEvent, limitBreakActionIds.Count == 0 ? null : IsLimitBreakAction);
+            IncludesOutgoingDamage, limitBreakActionIds.Count == 0 ? null : IsLimitBreakAction, ResolveStatusName,
+            waitForPlayerIdentity: true);
         try
         {
             statusNames = LoadStatusNames(dataManager);
@@ -1313,6 +1315,9 @@ public sealed class SelfHostedActRuntime : IDisposable
                 framework,
                 condition,
                 chineseRegion);
+            if (parser.ActPluginInstance is FFXIV_ACT_Plugin.FFXIV_ACT_Plugin plugin &&
+                plugin._iocContainer.Resolve<FFXIV_ACT_Plugin.Resource.IDefinitionRepository>() is { } definitions)
+                effectiveDamageLedger.SetPeriodicEffects(PeriodicEffectTracker.Damage(definitions));
             // Keep the native hook disabled until every parser dependency has loaded.
             // A failed or stalled wrapper construction must not leave a half-started hook.
             StartCaptureBackend(chineseRegion);
@@ -1337,6 +1342,7 @@ public sealed class SelfHostedActRuntime : IDisposable
             clientHookParserManager = null;
             zoneDownHookManager?.Dispose();
             zoneDownHookManager = null;
+            effectiveDamageLedger.SetPeriodicEffects(null);
             parser?.Dispose();
             parser = null;
             UpdateCaptureStatus(ParserCaptureStatus.Inactive(Day0ParserPolicy.Normalize(getParserCaptureMode())));
@@ -2359,6 +2365,7 @@ public sealed class SelfHostedActRuntime : IDisposable
         {
             RemovePluginData(parserPluginData);
             parserPluginData = null;
+            effectiveDamageLedger.SetPeriodicEffects(null);
             if (parser is not null) DetachParserHandlers(parser);
             // Disable client/network hooks before disposing FFXIV_ACT_Plugin so active game-thread
             // detours cannot emit into a disposed log output.
@@ -2516,6 +2523,11 @@ public sealed class SelfHostedActRuntime : IDisposable
         if (EncounterEventClock.IsNetworkEvent(logInfo.originalLogLine)) eventClock.Observe(now);
         var identities = gameStateProvider.Identities;
         var combatInput = ParsedLogLine.IsCombatInput(logInfo.originalLogLine);
+        if (logInfo.originalLogLine.StartsWith("38|", StringComparison.Ordinal) && !effectiveDamageLedger.NeedsStatusList(now))
+        {
+            effectiveDamageLedger.ObserveStatusHp(now, logInfo.originalLogLine);
+            combatInput = false;
+        }
         var phaseObserver = PhaseActionObserved;
         var line = combatInput || phaseObserver != null && logInfo.originalLogLine.StartsWith("20|", StringComparison.Ordinal)
             ? new ParsedLogLine(now, logInfo.originalLogLine) : new ParsedLogLine(now, Array.Empty<string>());
@@ -2526,19 +2538,20 @@ public sealed class SelfHostedActRuntime : IDisposable
             if (effectiveDamageLedger.Advance(now))
             {
                 lock (encounterSync) transitionStateDirty = true;
-                ObserveCommittedDamageEvents(identities);
+                ObserveCommittedDamageEvents(ObservedPlayers());
             }
             return;
         }
 
-        var changed = effectiveDamageLedger.Observe(line);
-        changed |= encounterDetailTracker.Observe(line, ObservedPlayers());
+        var observed = ObservedPlayers();
+        var changed = effectiveDamageLedger.Observe(line, observed);
+        changed |= encounterDetailTracker.Observe(line, observed);
         if (encounterDurationTracker.Observe(line, identities) || changed)
         {
             lock (encounterSync) transitionStateDirty = true;
         }
         raidDpsEstimator.Observe(line);
-        ObserveCommittedDamageEvents(identities);
+        ObserveCommittedDamageEvents(observed);
 
         var zone = logInfo.detectedZone ?? ActGlobals.oFormActMain.CurrentZone ?? string.Empty;
         ActEncounterSnapshot? completedEncounter = null;
@@ -2641,6 +2654,13 @@ public sealed class SelfHostedActRuntime : IDisposable
 
     private bool IncludesParserEvent(string source, string target)
         => ParserScopePolicy.IncludesEvent(getParserScope(), source, target, gameStateProvider.Identities);
+
+    private bool IncludesOutgoingDamage(string source, string target)
+    {
+        var roster = gameStateProvider.Identities;
+        return ParserScopePolicy.IsHostileTarget(source, target, roster) &&
+               ParserScopePolicy.IncludesEvent(getParserScope(), source, target, roster);
+    }
 
     private ActEncounterSnapshot? RecordFallbackDamageUnsafe(
         DateTimeOffset now,
@@ -3068,7 +3088,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                 encounterDetailTracker.StartEncounter(identities);
                 encounterDurationTracker.StartEncounter(
                     actionTime,
-                    identities,
+                    gameStateProvider.Identities,
                     confirmActionDamage: Day0ParserPolicy.ShouldConfirmActionDamageDirectly(
                         encounterModeSnapshot().Mode,
                         CaptureStatus.IsClientHookActive));
@@ -3171,33 +3191,22 @@ public sealed class SelfHostedActRuntime : IDisposable
             }
             foreach (var item in damageBatch)
             {
-                if (item.ConfirmsSharedDamageTime)
-                    encounterDurationTracker.ObserveConfirmedDamage(item.Timestamp, item.SourceId, item.SourceName,
-                        item.OwnerId, item.TargetId, item.TargetName);
+                if (item.LateOwner) transitionStateDirty = true;
+                if ((item.LateOwner || item.ConfirmsSharedDamageTime) && item.ConfirmedAt is { } time)
+                    encounterDurationTracker.ObserveConfirmedDamage(time, item.SourceId, item.SourceName,
+                        item.OwnerId, item.TargetId, item.TargetName, gameStateProvider.Identities);
                 if (item.IsLimitBreak)
                 {
                     encounterDetailTracker.ObserveEffectiveDamage(item, null);
                     continue;
                 }
-                ActPlayerIdentity? owner = null;
-                if (uint.TryParse(
-                        item.OwnerId,
-                        NumberStyles.HexNumber,
-                        CultureInfo.InvariantCulture,
-                        out var ownerId) && ownerId != 0)
+                var id = ParsedLogLine.FullActorIdOrZero(item.OwnerId.Length > 0 ? item.OwnerId : item.SourceId);
+                var owner = ownersById.GetValueOrDefault(id) ?? effectiveDamageLedger.ObservedPlayer(id);
+                if (owner is null && !ActorOwnership.IsPlayer(id))
                 {
-                    owner = ownersById.GetValueOrDefault(ownerId);
+                    owner = ActPlayerIdentityResolver.Resolve(knownOwners, item.SourceName)
+                        ?? raidDpsEstimator.ResolvePetOwner(item.SourceName, knownOwners);
                 }
-                if (owner is null && uint.TryParse(
-                        item.SourceId,
-                        NumberStyles.HexNumber,
-                        CultureInfo.InvariantCulture,
-                        out var sourceId) && sourceId != 0)
-                {
-                    owner = ownersById.GetValueOrDefault(sourceId);
-                }
-                owner ??= ActPlayerIdentityResolver.Resolve(knownOwners, item.SourceName);
-                owner ??= raidDpsEstimator.ResolvePetOwner(item.SourceName, knownOwners);
                 if (owner is not null)
                 {
                     raidDpsEstimator.ObserveEffectiveDamage(item, owner);
@@ -3425,7 +3434,6 @@ public sealed class SelfHostedActRuntime : IDisposable
         try
         {
             ActEncounterSnapshot? snapshot = null;
-            ActEncounterSnapshot? fallbackSnapshot = null;
             string? unmatchedNames = null;
             // NotACT exposes its internal ActionDataLock through this ACT-compatible
             // property. Keep every traversal of CombatantData/AttackType swings inside
@@ -3503,12 +3511,13 @@ public sealed class SelfHostedActRuntime : IDisposable
                     ownerRoster = null;
                     CacheActiveEncounterIdentities(identities);
                     var cachedIdentities = activeEncounterIdentities.Values.ToArray();
-                    foreach (var item in ResolveParsedPlayers(encounter, ObservedPlayers()))
+                    var observed = ObservedPlayers();
+                    foreach (var item in ResolveParsedPlayers(encounter, observed))
                         parsedPlayerIdentities[item.Identity.DisplayName] = item.Identity;
                     if (finished)
                     {
-                        effectiveDamageLedger.PrepareFinalSnapshot();
-                        ObserveCommittedDamageEvents(identities);
+                        effectiveDamageLedger.PrepareFinalSnapshot(observed);
+                        ObserveCommittedDamageEvents(observed);
                     }
                     var damageMetricDuration = encounterDurationTracker.ResolveDamageMetricDurationSeconds(
                         measurementEndTime, useObservedDamageEnd: finished);
@@ -3521,16 +3530,18 @@ public sealed class SelfHostedActRuntime : IDisposable
                         resolved.Any(static row => row.Identity is null && row.Combatant.Damage > 0);
                     var useEffectResultDamage = !useActAttribution && (!finished || effectiveDamageLedger.HasActionConfirmation) &&
                         Day0ParserPolicy.ShouldUseEffectResultConfirmedDamage(activeEncounterMode, CaptureStatus.IsClientHookActive);
+                    var confirmedDuty = useEffectResultDamage && effectiveDamageLedger.HasActionConfirmation;
                     var detailSnapshot = encounterDetailTracker.BuildSnapshot(activeEncounterMode, useActAttribution: !useEffectResultDamage);
                     HashSet<string>? noConfirmedDamage = null;
-                    ActCombatantSnapshot ToSnapshot((CombatantData Combatant, ActPlayerIdentity? Identity) item)
+                    ActCombatantSnapshot ToSnapshot((CombatantData? Combatant, ActPlayerIdentity? Identity) item)
                     {
-                        var displayName = item.Identity?.DisplayName ?? item.Combatant.Name;
+                        var name = item.Combatant?.Name ?? item.Identity?.DisplayName ?? ChineseCombatChatContext.LimitBreakActorName;
+                        var displayName = item.Identity?.DisplayName ?? name;
                         var detailTotals = detailSnapshot.TotalsByCombatant.GetValueOrDefault(displayName);
                         var effectiveDamage = 0L;
                         var isLimitBreakRow = item.Identity is null &&
                                               string.Equals(
-                                                  item.Combatant.Name,
+                                                  name,
                                                   ChineseCombatChatContext.LimitBreakActorName,
                                                   StringComparison.OrdinalIgnoreCase);
                         var hasEffectiveDamage = item.Identity is { EntityId: not 0 } &&
@@ -3541,20 +3552,14 @@ public sealed class SelfHostedActRuntime : IDisposable
                                                            effectiveDamageLedger.TryResolveLimitBreakDamage(
                                                                out effectiveDamage);
                         var confirmed = (hasEffectiveDamage || hasEffectiveLimitBreakDamage) && useEffectResultDamage;
-                        var totalDamage = confirmed ? effectiveDamage : item.Combatant.Damage;
-                        var hitCounts = confirmed ? detailTotals.EffectiveHits : GetDamageHitCounts(item.Combatant);
-                        if (confirmed && effectiveDamage == 0 && item.Combatant.Damage > 0)
+                        var totalDamage = confirmed ? effectiveDamage : item.Combatant?.Damage ?? 0;
+                        var hitCounts = confirmed || item.Combatant is null ? detailTotals.EffectiveHits : GetDamageHitCounts(item.Combatant);
+                        if (confirmed && effectiveDamage == 0 && item.Combatant?.Damage > 0)
                             (noConfirmedDamage ??= new(StringComparer.OrdinalIgnoreCase)).Add(displayName);
                         var totalHealing = detailTotals.TotalHealing;
                         var isLocalPlayer = item.Identity?.IsLocalPlayer == true ||
-                                            string.Equals(
-                                                item.Combatant.Name,
-                                                "YOU",
-                                                StringComparison.OrdinalIgnoreCase) ||
-                                            string.Equals(
-                                                item.Combatant.Name,
-                                                playerName(),
-                                                StringComparison.OrdinalIgnoreCase);
+                                            string.Equals(name, "YOU", StringComparison.OrdinalIgnoreCase) ||
+                                            string.Equals(name, playerName(), StringComparison.OrdinalIgnoreCase);
                         var totalOverheal = Math.Min(totalHealing, detailTotals.TotalOverheal);
                         return new ActCombatantSnapshot(
                             displayName,
@@ -3564,13 +3569,13 @@ public sealed class SelfHostedActRuntime : IDisposable
                             totalDamage,
                             totalHealing,
                             Math.Max(
-                                item.Combatant.Deaths,
+                                item.Combatant?.Deaths ?? 0,
                                 Math.Max(
                                     observedDeaths.GetValueOrDefault(displayName),
-                                    observedDeaths.GetValueOrDefault(item.Combatant.Name))),
+                                    observedDeaths.GetValueOrDefault(name))),
                             totalDamage / effectiveEncounterSeconds,
                             totalDamage / effectiveEncounterSeconds,
-                            item.Combatant.ExtDPS,
+                            confirmed ? totalDamage / effectiveEncounterSeconds : item.Combatant?.ExtDPS ?? 0,
                             hitCounts.DamageHits,
                             hitCounts.CriticalHits,
                             hitCounts.CriticalDirectHits,
@@ -3590,16 +3595,38 @@ public sealed class SelfHostedActRuntime : IDisposable
                             detailTotals.HealHits,
                             detailTotals.CriticalHeals);
                     }
-                    var combatants = resolved.Select(ToSnapshot).ToArray();
+                    var combatants = resolved.Select(item => ToSnapshot(item)).ToList();
                     var parsedPlayers = ResolveParsedPlayers(encounter, parsedPlayerIdentities.Values.ToArray())
                         .Select(item => ToSnapshot(item)).Concat(combatants.Where(item =>
-                            string.Equals(item.Name, ChineseCombatChatContext.LimitBreakActorName, StringComparison.OrdinalIgnoreCase))).ToArray();
-
-                    if (combatants.Length > 0 || parsedPlayers.Length > 0)
+                            string.Equals(item.Name, ChineseCombatChatContext.LimitBreakActorName, StringComparison.OrdinalIgnoreCase))).ToList();
+                    var visibleIds = combatants.Concat(parsedPlayers)
+                        .Select(static combatant => combatant.Id)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    if (confirmedDuty)
                     {
-                        var visibleIds = combatants.Concat(parsedPlayers)
-                            .Select(static combatant => combatant.Id)
-                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var (first, last) = encounterDurationTracker.ConfirmedDamageWindow;
+                        if (first != default && first < startTime) startTime = first;
+                        if (endTime is { } end && last > end) endTime = last;
+
+                        // ACT may omit the entire caster row. Project only confirmed hits for missing actors.
+                        IReadOnlyList<ActPlayerIdentity>? party = null;
+                        foreach (var (id, totals) in detailSnapshot.TotalsByCombatant)
+                        {
+                            if (totals.EffectiveHits.DamageHits == 0 || visibleIds.Contains(id)) continue;
+                            var limitBreak = id.Equals(ChineseCombatChatContext.LimitBreakActorName, StringComparison.OrdinalIgnoreCase);
+                            var owner = limitBreak ? null : encounterDetailTracker.FindDamageOwner(id);
+                            if (owner is null && !limitBreak) continue;
+                            var row = ToSnapshot((null, owner));
+                            if (row.TotalDamage <= 0) continue;
+                            party ??= ResolvePartyIdentities(identities, cachedIdentities, activeEncounterPartyCapacity);
+                            if (limitBreak || party.Any(member => member.EntityId == owner?.EntityId)) combatants.Add(row);
+                            parsedPlayers.Add(row);
+                            visibleIds.Add(row.Id);
+                        }
+                    }
+
+                    if (visibleIds.Count > 0)
+                    {
                         var visibleSummaries = detailSnapshot.ActionSummaries.Filter(visibleIds, noConfirmedDamage);
                         var visibleDeaths = detailSnapshot.DeathEvents
                             .Where(death => visibleIds.Contains(death.CombatantId))
@@ -3630,7 +3657,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                             DeathEvents = visibleDeaths,
                         };
                     }
-                    else if (!activeEncounterNamesLogged)
+                    else if (!confirmedDuty && !activeEncounterNamesLogged)
                     {
                         activeEncounterNamesLogged = true;
                         unmatchedNames = string.Join(
@@ -3638,10 +3665,9 @@ public sealed class SelfHostedActRuntime : IDisposable
                             encounter.Items.Values.Select(item => item.Name));
                     }
 
-                    fallbackSnapshot = CreateChatEncounterSnapshot(
-                        finished,
-                        identities);
-                    snapshot = MergeFallbackDamage(snapshot, fallbackSnapshot);
+                    // A confirmed zero is authoritative. Raw fallback includes tentative and excess damage.
+                    if (!confirmedDuty)
+                        snapshot = MergeFallbackDamage(snapshot, CreateChatEncounterSnapshot(finished, identities));
                     if (snapshot is not null)
                     {
                         activeEncounterPublished |= (snapshot.ParsedPlayers ?? snapshot.Combatants).Any(static combatant =>
@@ -3803,8 +3829,12 @@ public sealed class SelfHostedActRuntime : IDisposable
     public string? ResolveStatusName(uint statusId) => statusNames.GetValueOrDefault(statusId);
 
     public bool IsLimitBreakAction(uint actionId, string actionName)
-        => actionId != 0 && limitBreakActionIds.Contains(actionId) ||
-           !string.IsNullOrWhiteSpace(actionName) && limitBreakActionNames.Contains(actionName);
+        => MatchesLimitBreak(actionId, actionName, limitBreakActionIds, limitBreakActionNames);
+
+    // A PvP action may share the localized name of a PvE Limit Break.
+    internal static bool MatchesLimitBreak(uint actionId, string actionName,
+        IReadOnlySet<uint> ids, IReadOnlySet<string> names)
+        => actionId != 0 ? ids.Contains(actionId) : !string.IsNullOrWhiteSpace(actionName) && names.Contains(actionName);
 
     private static (HashSet<uint> Ids, HashSet<string> Names) LoadLimitBreakActions(IDataManager dataManager)
     {

@@ -33,6 +33,7 @@ internal static class EncounterResetSmokeTests
         Advanced_Combat_Tracker.Resources.NotActMainFormatter.SetupEnvironment();
         var inCombat = true;
         var partyContinues = false;
+        var scope = ParserScope.All;
         ActPlayerIdentity[] roster = [new("Self", "", "PLD", true, false)];
         try
         {
@@ -40,7 +41,8 @@ internal static class EncounterResetSmokeTests
                 () => true, () => "Self", () => roster, () => null, null!, DispatchProxy.Create<IFramework, NoOpPluginLogProxy>(), null!,
                 () => new(134, 0, EncounterMode.DutyAttempt, inCombat, false, false), null!, null!, null!, _ => null,
                 () => partyContinues, _ => new(), () => new Dictionary<string, HtmlOverlayWindowSettings>(), () => { },
-                () => false, (_, _) => false, getEncounterResetOptions: () => new(EncounterResetMode.AfterCombat, 5));
+                () => false, (_, _) => false, getParserScope: () => scope,
+                getEncounterResetOptions: () => new(EncounterResetMode.AfterCombat, 5));
             var snapshots = new List<(ActEncounterSnapshot Data, bool Finished)>();
             var pluginEvents = new List<bool>(); var resets = 0;
             runtime.EncounterChanged += (data, finished) => snapshots.Add((data, finished));
@@ -104,6 +106,7 @@ internal static class EncounterResetSmokeTests
             VerifyHealingSnapshots(runtime, snapshots);
             VerifyHitCounts(runtime, snapshots);
             VerifyConfirmedHits(runtime, snapshots);
+            VerifyDutyOwnership(runtime, snapshots);
             var parserRoster = roster;
             roster =
             [
@@ -112,15 +115,21 @@ internal static class EncounterResetSmokeTests
                 new("Alex", "B", "BLM", false, false) { EntityId = 0x10000003 },
             ];
             VerifySameNameRaidDamage(runtime, snapshots, roster);
+            VerifySameNameRaidDamage(runtime, snapshots, roster, players => roster = players);
+            scope = ParserScope.Auto;
+            VerifySameNameRaidDamage(runtime, snapshots, roster, players => roster = players, 185);
+            VerifyConfirmedRoster(runtime, snapshots);
             VerifyParserSwings(parserRoster);
         }
         finally { ActGlobals.oFormActMain = previous; }
     }
 
     private static void VerifySameNameRaidDamage(SelfHostedActRuntime runtime,
-        List<(ActEncounterSnapshot Data, bool Finished)> snapshots, ActPlayerIdentity[] party)
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots, ActPlayerIdentity[] party,
+        Action<ActPlayerIdentity[]>? updateRoster = null, int offset = 165)
     {
-        var start = At.AddSeconds(145);
+        var start = At.AddSeconds(updateRoster is null ? 145 : offset);
+        updateRoster?.Invoke(party[..2]);
         runtime.UpdateFrameworkState(start);
         var fight = new EncounterData("Self", "Boss room", null!) { Active = true };
         fight.StartTimes.Add(start.LocalDateTime);
@@ -146,9 +155,22 @@ internal static class EncounterResetSmokeTests
             Log(second, 37, $"40000010|Boss|{fields[42]}|80000");
         }
 
-        Hit(0, party[2], 10000);
+        Hit(0, party[2], updateRoster is null ? 10000 : 9887);
+        if (updateRoster is not null)
+        {
+            updateRoster(party);
+            runtime.UpdateFrameworkState(start.AddMilliseconds(500));
+        }
         Hit(1, party[0], 1000);
         Log(2, 26, "839|Standard Finish|30|10000001|Self|10000002|Alex|00");
+        if (updateRoster is not null)
+        {
+            updateRoster(party[..2]);
+            runtime.UpdateFrameworkState(start.AddSeconds(3));
+            Hit(3, party[2], 113);
+            updateRoster(party);
+            runtime.UpdateFrameworkState(start.AddSeconds(4));
+        }
         Hit(10, party[1], 10500);
         typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [fight]);
         var result = snapshots[^1].Data;
@@ -156,7 +178,8 @@ internal static class EncounterResetSmokeTests
         {
             var players = rows.ToDictionary(row => row.Name);
             Check(players.Count == 3 && players["Alex@A"].TotalDamage == 10500 &&
-                  players["Alex@B"].TotalDamage == 10000 && players["Self"].TotalDamage == 1000,
+                  players["Alex@B"].TotalDamage == 10000 && players["Alex@B"].DamageHits == (updateRoster is null ? 1 : 2) &&
+                  players["Self"].TotalDamage == 1000,
                 "Same-name combatants lost damage before rDPS attribution.");
             Check(Math.Abs(players["Alex@A"].Rdps - 1000) < 0.01 &&
                   Math.Abs(players["Alex@B"].Rdps - 1000) < 0.01 &&
@@ -287,6 +310,105 @@ internal static class EncounterResetSmokeTests
         Check(result.ActionSummaries.Single(s => s.Kind == ActActionSummaryKind.OutgoingDamage) is
             { TotalDamage: 65, Uses: 1, Crits: 1, DirectHits: 1, CriticalDirectHits: 1, MaxAmount: 65 },
             "Confirmed duty hit statistics diverged from skill details.");
+    }
+
+    private static void VerifyDutyOwnership(SelfHostedActRuntime runtime,
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots)
+    {
+        var start = At.AddSeconds(135);
+        runtime.UpdateFrameworkState(start);
+        var fight = new EncounterData("Self", "Boss room", null!) { Active = true };
+        fight.StartTimes.Add(start.LocalDateTime);
+        void Log(double second, string type, string body)
+        {
+            var at = start.AddSeconds(second);
+            var line = new LogLineEventArgs($"{type}|{at:O}|{body}", int.Parse(type), at.LocalDateTime, "Boss room", true);
+            typeof(SelfHostedActRuntime).GetMethod("OnBeforeLogLineRead", Flags)!.Invoke(runtime, [false, line]);
+        }
+
+        void Hit(int second, string source, string skill, int amount, int before, int after)
+        {
+            var fields = Enumerable.Repeat("", 53).ToArray();
+            $"{source}|AB|{skill}|40000010|Boss|03|{amount:X4}0000".Split('|').CopyTo(fields, 0);
+            fields[22] = before.ToString();
+            fields[23] = "200";
+            fields[42] = $"{second:X8}";
+            fields[44] = "1";
+            fields[45] = second == 1 ? "00000000" : "10000001";
+            fields[46] = "Self";
+            Log(second, "21", string.Join('|', fields));
+            // ACT can group an NPC with its owner. Confirmed duty damage must remain independent.
+            var swing = new MasterSwing(2, false, amount, start.AddSeconds(second).LocalDateTime, second,
+                skill, "Self", "damage", "Boss");
+            fight.AddCombatAction(swing);
+            typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!
+                .Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+            Log(second + 0.2, "37", $"40000010|Boss|{fields[42]}|{after}|200");
+        }
+
+        Log(0, "03", "40000020|Helper|23|64|10000001");
+        Hit(1, "10000001|Self", "Personal", 100, 200, 100);
+        Hit(2, "40000020|Helper", "Companion", 80, 100, 20);
+        Log(2.5, "03", "40000020|Pet|00|64|10000001");
+        Hit(3, "40000020|Pet", "Pet skill", 80, 100, 0);
+        typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [fight]);
+        var result = snapshots[^1].Data;
+        Check(snapshots[^1].Finished && fight.Items["SELF"].Damage == 260 &&
+              result.Combatants.Single() is { TotalDamage: 120, DamageHits: 2 } &&
+              result.ParsedPlayers!.Single().TotalDamage == 120, "Duty companion or overkill leaked into the final meter.");
+        var skills = result.ActionSummaries.Where(a => a.Kind == ActActionSummaryKind.OutgoingDamage)
+            .ToDictionary(a => a.ActionName, a => a.TotalDamage);
+        Check(skills.Count == 2 && skills["Personal"] == 100 && skills["Pet skill"] == 20,
+            "Final skill details diverged from confirmed pet damage.");
+    }
+
+    private static void VerifyConfirmedRoster(SelfHostedActRuntime runtime,
+        List<(ActEncounterSnapshot Data, bool Finished)> snapshots)
+    {
+        var start = At.AddSeconds(210);
+        runtime.UpdateFrameworkState(start);
+        var fight = new EncounterData("Self", "Boss room", null!) { Active = true };
+        fight.StartTimes.Add(start.LocalDateTime);
+        void Log(int offset, int type, string body)
+        {
+            var at = start.AddSeconds(offset);
+            var line = new LogLineEventArgs($"{type}|{at:O}|{body}", type, at.LocalDateTime, "Boss room", true);
+            typeof(SelfHostedActRuntime).GetMethod("OnBeforeLogLineRead", Flags)!.Invoke(runtime, [false, line]);
+        }
+        void Hit(int offset, string source, string skill, string target, int damage)
+        {
+            var fields = Enumerable.Repeat("", 44).ToArray();
+            $"{source}|AB|{skill}|{target}|03|{damage:X4}0000".Split('|').CopyTo(fields, 0);
+            fields[22] = "65";
+            fields[42] = $"123{offset}";
+            Log(offset, 21, string.Join('|', fields));
+        }
+
+        // The only ACT swing is pending. A different member has a confirmed lethal hit.
+        Hit(0, "10000001|Self", "Pending", "40000010|Boss", 500);
+        var swing = new MasterSwing(2, false, 500, start.LocalDateTime, 0, "Pending", "Self", "damage", "Boss");
+        fight.AddCombatAction(swing);
+        typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatAction", Flags)!
+            .Invoke(runtime, [false, new CombatActionEventArgs(swing)]);
+        Hit(1, "10000002|Alex", "Lethal", "40000010|Boss", 100);
+        Log(1, 37, "40000010|Boss|1231|0");
+        Hit(2, "10000003|Alex", "Friendly", "10000001|Self", 50);
+        Log(2, 37, "10000001|Self|1232|15");
+        runtime.UpdateFrameworkState(start.AddSeconds(3));
+        Check(!snapshots[^1].Finished && snapshots[^1].Data.Combatants.Sum(row => row.TotalDamage) == 65,
+            "The live party did not switch to confirmed totals.");
+        typeof(SelfHostedActRuntime).GetMethod("OnAfterCombatEnd", Flags)!.Invoke(runtime, [fight]);
+        var result = snapshots[^1].Data;
+        Check(snapshots[^1].Finished && result.StartTime == start, "The confirmed duty was not published.");
+        Check(result.EndTime == start.AddSeconds(1), "The confirmed hit must be inside the final encounter window.");
+        foreach (var rows in new[] { result.Combatants, result.ParsedPlayers! })
+            Check(rows.Sum(row => row.TotalDamage) == 65 &&
+                  rows.All(row => row.TotalDamage > 0 || row.ExtDps == 0) &&
+                  rows.Single(row => row.Name == "Alex@A") is { TotalDamage: 65, DamageHits: 1, HighestDamage: 65 },
+                $"Raw fallback replaced confirmed totals: {string.Join(", ", rows.Select(c => $"{c.Name}={c.TotalDamage}"))}.");
+        Check(result.ActionSummaries.Single(a => a.Kind == ActActionSummaryKind.OutgoingDamage) is
+            { CombatantId: "Alex@A", ActionName: "Lethal", TotalDamage: 65, Uses: 1 },
+            "The final skill list must use the same confirmed hits as the roster.");
     }
 
     private static void VerifyHealingSnapshots(SelfHostedActRuntime runtime,

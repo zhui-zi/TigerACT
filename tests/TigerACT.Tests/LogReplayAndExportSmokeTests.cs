@@ -12,6 +12,7 @@ internal static class LogReplayAndExportSmokeTests
         VerifyOwnership();
         await VerifySharedDamageAsync();
         await VerifyDutyDamageAsync();
+        await DutyAccountingTests.RunAsync(testRoot);
         await VerifyIdentityAndInterruptionAsync(testRoot);
         await VerifyLogImporterAndSinglePullExportAsync(testRoot);
         await VerifyLogReplayControllerAsync(testRoot);
@@ -42,9 +43,9 @@ internal static class LogReplayAndExportSmokeTests
         var players = pull.Snapshot.Combatants;
         Check(players.Single(p => p.Name == "Other") is { TotalDamage: 13, DamageHits: 1 },
             "An unattributed or concurrent tick leaked into the tagged ground effect.");
-        Check(players.Single(p => p.Name == "Alice") is { TotalDamage: > 100, DamageHits: 3 } &&
-              players.Single(p => p.Name == "Bob") is { TotalDamage: > 0, DamageHits: 2 },
-            "Shared damage was not assigned to both active casters, including the final deferred tick.");
+        Check(players.Single(p => p.Name == "Alice") is { TotalDamage: 200, DamageHits: 3 } &&
+              players.Single(p => p.Name == "Bob") is { TotalDamage: 100, DamageHits: 2 },
+            "Equal active effects must split the two server ticks evenly.");
         ActEncounterSnapshot? preview = null;
         using var replay = new LogReplayController((_, _, _, _) => { }, snapshot => preview = snapshot, () => { });
         replay.StartFromLines(lines, pull, new LogReplayOptions(Speed: 0, DispatchToOverlays: false,
@@ -100,6 +101,20 @@ internal static class LogReplayAndExportSmokeTests
         var field = NetworkLogImporter.ImportLines(lines, dutyDamageTerritories: new HashSet<uint> { 0x123 }).Encounters;
         Check(field.Count == 2 && field.Sum(p => p.Snapshot.Combatants.Sum(c => c.TotalDamage)) == 300,
             "A field encounter used the duty ledger.");
+
+        var repeatZone = $"01|{t.AddSeconds(2.3):O}|04D6|Duty|deadbeef";
+        string[] uninterrupted =
+        [
+            .. lines[2..6], Hit(2, "00000101", "07"), $"260|{t.AddSeconds(2.1):O}|1|0|1|0|deadbeef",
+            repeatZone, Hit(3, "00000102", "07"), Result(3.4, "00000102", 50),
+        ];
+        var continued = NetworkLogImporter.ImportLines(uninterrupted, dutyDamageTerritories: duties).Encounters.Single();
+        Check(continued.UseConfirmedDamage && continued.StartLineNumber == 4 &&
+              continued.Snapshot.Combatants.Single().TotalDamage == 100,
+            "A repeated duty header split off an unconfirmed opening hit.");
+        string[] interrupted = [.. uninterrupted[..6], $"260|{t.AddSeconds(2.2):O}|0|0|0|0|deadbeef", .. uninterrupted[6..]];
+        Check(NetworkLogImporter.ImportLines(interrupted, dutyDamageTerritories: duties).Encounters.Count == 2,
+            "A combat end was ignored across a repeated duty header.");
 
         string Heal(double seconds)
             => BuildActionLine("21", t.AddSeconds(seconds), "10000001", "Alice", "0087", "Cure",
