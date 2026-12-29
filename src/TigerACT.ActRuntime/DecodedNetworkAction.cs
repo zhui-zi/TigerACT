@@ -47,7 +47,9 @@ internal sealed class PendingActionQueue<T> where T : class
     }
 }
 
-internal readonly record struct NetworkDamageHit(long Amount, bool Critical, bool DirectHit);
+internal readonly record struct DirectedDamage(
+    string SourceId, string SourceName, string OwnerId, ActionTargetKey Target,
+    string TargetName, string ActionName, uint? ActionId, long? TargetCurrentHp, string TargetMaxHp);
 
 // One immutable decode travels with the parsed line, including when buffered before pull.
 internal sealed class DecodedNetworkAction
@@ -55,16 +57,19 @@ internal sealed class DecodedNetworkAction
     private const int FirstEffect = 8;
     private const int EffectCount = 8;
     internal const int OwnerField = 47;
-    private readonly HitBuffer hits;
-    private readonly int hitCount;
+    internal const string CounterName = "反击";
+    private readonly EffectBuffer effects;
+    private readonly int effectCount;
 
     [InlineArray(EffectCount)]
-    private struct HitBuffer
+    private struct EffectBuffer
     {
-        private NetworkDamageHit first;
+        private NetworkActionEffect first;
     }
 
-    internal ReadOnlySpan<NetworkDamageHit> Hits => hits[..hitCount];
+    internal ReadOnlySpan<NetworkActionEffect> Effects => effects[..effectCount];
+    internal int DamageHitCount { get; }
+    internal bool HasCounter { get; }
     internal uint? ActionId { get; }
     internal uint? SourceEntityId { get; }
     internal string SourceId { get; }
@@ -80,6 +85,26 @@ internal sealed class DecodedNetworkAction
         => fields.Length >= FirstEffect + 2 && fields[0] is "21" or "22" ? new(fields) : null;
 
     internal string ResolveOwnerId(ActorOwnership owners) => owners.ResolveActionOwner(SourceId, InlineOwnerId);
+
+    internal DirectedDamage ResolveDamage(string[] fields, ActorOwnership owners, bool counter)
+    {
+        var key = Target ?? ActionTargetKey.Create(null, fields[6]);
+        // A counter shares the packet, but the original caster receives its result.
+        return counter
+            ? new(key.TargetId, fields[7], owners.OwnerOf(key.TargetId), new(key.PacketId, SourceId),
+                fields[3], CounterName, null, fields.Length > 35 ? ParseDecimalLong(fields[34]) : null,
+                fields.Length > 35 ? fields[35] : string.Empty)
+            : new(SourceId, fields[3], ResolveOwnerId(owners), key, fields[7], fields[5], ActionId,
+                TargetCurrentHp, fields.Length > 25 ? fields[25] : string.Empty);
+    }
+
+    internal bool IsCounterHeal(NetworkActionEffect effect)
+    {
+        if (!HasCounter || !effect.IsHealing || !effect.IsSecondary || effect.AppliesToSource) return false;
+        foreach (var hit in Effects)
+            if (hit.IsCounter && hit.Amount == effect.Amount) return true;
+        return false;
+    }
 
     internal static string? ReadInlineOwner(string[] fields)
     {
@@ -108,21 +133,26 @@ internal sealed class DecodedNetworkAction
         var end = Math.Min(FirstEffect + 2 * EffectCount, fields.Length);
         for (var index = FirstEffect; index + 1 < end; index += 2)
         {
-            if (fields[index] is null or "" or "0" or "00000000" || fields[index + 1] is null ||
-                !FfxivActionEffectDecoder.TryDecodeDamage(fields[index], fields[index + 1],
-                    out var amount, out var critical, out var directHit))
+            if (fields[index] is null or "" or "0" or "00000000" ||
+                !FfxivActionEffectDecoder.TryDecode(fields[index], fields[index + 1], out var effect))
                 continue;
 
+            if (effect.Amount > 0)
+            {
+                effects[effectCount++] = effect;
+                HasCounter |= effect.IsCounter;
+            }
+            if (effect.IsHealing || effect.AppliesToSource) continue;
             // The raw fallback reports flags from all damage slots. Only positive hits
             // consume confirmations and guaranteed-hit samples.
-            Critical |= critical;
-            DirectHit |= directHit;
-            if (amount <= 0)
+            Critical |= effect.Critical;
+            DirectHit |= effect.DirectHit;
+            if (effect.Amount <= 0)
                 continue;
 
-            hits[hitCount++] = new NetworkDamageHit(amount, critical, directHit);
-            TotalDamage += amount;
-            HasCriticalDamage |= critical;
+            DamageHitCount++;
+            TotalDamage += effect.Amount;
+            HasCriticalDamage |= effect.Critical;
         }
     }
 }

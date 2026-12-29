@@ -632,7 +632,7 @@ internal sealed class RaidDpsEstimator
                     timestamp,
                     sourceId,
                     actionId,
-                    action.Hits.Length,
+                    action.DamageHitCount,
                     action.HasCriticalDamage);
             }
             if (dimensions == GuaranteedHitDimensions.None)
@@ -640,7 +640,7 @@ internal sealed class RaidDpsEstimator
                 return;
             }
 
-            EnqueueGuaranteedDimensions(key, action.Hits.Length, dimensions);
+            EnqueueGuaranteedDimensions(key, action.DamageHitCount, dimensions);
         }
     }
 

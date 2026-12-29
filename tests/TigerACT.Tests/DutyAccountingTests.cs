@@ -89,7 +89,7 @@ internal static class DutyAccountingTests
             var line = new ParsedLogLine(at, fields);
             damage.Observe(line, observed);
             details.Observe(line, observed);
-            if (started || line.Action is not { Hits.IsEmpty: false }) continue;
+            if (started || line.Action is not ({ DamageHitCount: > 0 } or { HasCounter: true })) continue;
             damage.StartEncounter(observed);
             details.StartEncounter(observed);
             started = true;
@@ -134,6 +134,12 @@ internal static class DutyAccountingTests
                 $"{hp}|1000|10000|10000|||0|0|0|0|1000|1000|10000|10000|||0|0|0|0|{second:X8}|0|1|{owner}|1|8D|8D|0.60|0|deadbeef";
         }
 
+        var reflected = Hit(1, 100, 1000).Replace("10000001|Alice|8D|Fire|40000010|Target",
+                "40000010|Target|8D|Fire|10000001|Alice")
+            .Replace("03|00640000|0|0|0|0|0|0|", "03|00640000|4E1C|70000|104|003C2000|710003|003CA000|");
+        yield return new("confirmed-counter", [.. header, reflected,
+            Result(1, 960).Replace("40000010|Target", "10000001|Alice"), Result(1, 940),
+            Hit(2, 70, 940), Result(2, 870)], 130, 60);
         string Combat(double second, int value) => $"260|{t.AddSeconds(second):O}|{value}|0|1|0|deadbeef";
         string Heal(double second) => $"21|{t.AddSeconds(second):O}|10000001|Alice|87|Cure|10000001|Alice|04|00640000";
         string Regen(double second) =>

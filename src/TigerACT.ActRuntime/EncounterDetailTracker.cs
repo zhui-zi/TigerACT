@@ -544,88 +544,51 @@ internal sealed class EncounterDetailTracker
         var targetMaxHp = fields.Length > 25 ? ParseDecimalLong(fields[25]) : null;
         long? runningSourceHp = null;
         long? sourceMaxHp = null;
-        for (var effectIndex = 8; effectIndex + 1 < Math.Min(24, fields.Length); effectIndex += 2)
+        foreach (var effect in action.Effects)
         {
-            if (FfxivActionEffectDecoder.TryDecodeHealing(
-                    fields[effectIndex],
-                    fields[effectIndex + 1],
-                    out var healAmount,
-                    out var healCritical,
-                    out var appliesToSource) && healAmount > 0)
+            // Advance both HP pools in packet order even when scope hides one of the actors.
+            var separateSource = effect.AppliesToSource && sourceId != targetId;
+            if (separateSource && fields.Length > 35)
             {
-                // One action can heal both actors. Self-targeted actions share a single HP pool.
-                var separateSource = appliesToSource && sourceId != targetId;
-                if (separateSource && fields.Length > 35)
-                {
-                    runningSourceHp ??= ParseDecimalLong(fields[34]);
-                    sourceMaxHp ??= ParseDecimalLong(fields[35]);
-                }
-                var recipient = appliesToSource ? sourcePlayer : targetPlayer;
-                ref var recipientHp = ref (separateSource ? ref runningSourceHp : ref runningHp);
-                var recipientMaxHp = separateSource ? sourceMaxHp : targetMaxHp;
-                var overheal = ComputeOverheal(healAmount, recipientHp, recipientMaxHp);
-                if (recipientHp.HasValue && recipientMaxHp is > 0)
-                {
-                    recipientHp = Math.Min(recipientMaxHp.Value, recipientHp.Value + healAmount);
-                }
+                runningSourceHp ??= ParseDecimalLong(fields[34]);
+                sourceMaxHp ??= ParseDecimalLong(fields[35]);
+            }
+            var recipient = effect.AppliesToSource ? sourcePlayer : targetPlayer;
+            var recipientId = effect.AppliesToSource ? sourceId : targetId;
+            ref var hp = ref (separateSource ? ref runningSourceHp : ref runningHp);
+            var maxHp = separateSource ? sourceMaxHp : targetMaxHp;
+            var counter = effect.IsCounter || action.IsCounterHeal(effect);
+            var actor = counter ? targetPlayer : sourcePlayer;
+            var actorName = counter ? targetName : sourceName;
+            var ability = counter ? DecodedNetworkAction.CounterName : actionName;
 
-                if (isLimitBreakAction != null &&
-                    action.ActionId is { } actionId &&
-                    isLimitBreakAction(actionId, actionName)) continue;
-                RecordHealingUnsafe(timestamp, sourcePlayer, sourceName, recipient, actionName,
-                    healAmount, overheal, healCritical, recipientHp, recipientMaxHp,
-                    packetId, appliesToSource ? sourceId : targetId);
+            if (effect.IsHealing)
+            {
+                var overheal = ComputeOverheal(effect.Amount, hp, maxHp);
+                if (hp.HasValue && maxHp is > 0)
+                    hp = Math.Min(maxHp.Value, hp.Value + effect.Amount);
+
+                if (!counter && action.ActionId is { } actionId &&
+                    isLimitBreakAction?.Invoke(actionId, actionName) == true) continue;
+                RecordHealingUnsafe(timestamp, actor, actorName, recipient, ability,
+                    effect.Amount, overheal, effect.Critical, hp, maxHp, packetId, recipientId);
                 continue;
             }
 
-            if (targetPlayer is null)
-            {
-                continue;
-            }
+            if (hp.HasValue) hp = Math.Max(0, hp.Value - effect.Amount);
+            if (recipient is null) continue;
 
-            if (FfxivActionEffectDecoder.TryDecodeDamage(
-                    fields[effectIndex],
-                    fields[effectIndex + 1],
-                    out var damageAmount,
-                    out var damageCritical,
-                    out var damageDirectHit) && damageAmount > 0)
-            {
-                if (runningHp.HasValue)
-                {
-                    runningHp = Math.Max(0, runningHp.Value - damageAmount);
-                }
-
-                observedRawIncomingDamage = true;
-                var attackerLabel = sourcePlayer?.DisplayName
-                    ?? (!string.IsNullOrWhiteSpace(sourceName) ? sourceName : "Unknown");
-                AddActionSampleUnsafe(
-                    rawIncomingDamage,
-                    new ActionBucketKey(
-                        targetPlayer.CombatantId,
-                        ActActionSummaryKind.IncomingDamage,
-                        actionName,
-                        attackerLabel),
-                    damageAmount,
-                    overheal: 0,
-                    isDamage: true,
-                    damageCritical,
-                    damageDirectHit);
-
-                var recap = new MutableRecapEvent(
-                    timestamp,
-                    ActDeathRecapEventKind.Damage,
-                    attackerLabel,
-                    actionName,
-                    damageAmount,
-                    overheal: 0,
-                    damageCritical,
-                    damageDirectHit,
-                    runningHp,
-                    targetMaxHp,
-                    sourcePlayer?.CombatantId);
-                AddRecapEventUnsafe(targetPlayer.CombatantId, recap);
-                RegisterPendingEffectResultUnsafe(packetId, targetId, recap);
-            }
+            observedRawIncomingDamage = true;
+            var attackerLabel = actor?.DisplayName
+                ?? (!string.IsNullOrWhiteSpace(actorName) ? actorName : "Unknown");
+            AddActionSampleUnsafe(rawIncomingDamage,
+                new(recipient.CombatantId, ActActionSummaryKind.IncomingDamage, ability, attackerLabel),
+                effect.Amount, 0, true, effect.Critical, effect.DirectHit);
+            var recap = new MutableRecapEvent(timestamp, ActDeathRecapEventKind.Damage,
+                attackerLabel, ability, effect.Amount, 0, effect.Critical, effect.DirectHit,
+                hp, maxHp, actor?.CombatantId);
+            AddRecapEventUnsafe(recipient.CombatantId, recap);
+            RegisterPendingEffectResultUnsafe(packetId, recipientId, recap);
         }
     }
 

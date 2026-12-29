@@ -32,7 +32,7 @@ internal static class LogTests
             {
                 $"20|{start:O}|40000001|Boss|9001|Flare|10000001|Alice|2.50|",
                 $"00|{start:O}|000A|Alice|private chat|deadbeef",
-                $"21|{start.AddSeconds(1):O}|40000001|Boss|9001|Flare|10000001|Alice|00006003|38804001|",
+                $"21|{start.AddSeconds(1):O}|40000001|Boss|9001|Flare|10000001|Alice|00006003|38804001|04|00328000|1C|70000|710003|0064A000|",
                 $"22|{start.AddSeconds(2):O}|10000002|Bob|87|Cure II|10000001|Alice|00200004|C3500000|",
                 $"26|{start.AddSeconds(3):O}|9E|Regen|15.00|10000002|Bob|10000001|Alice|00",
                 $"21|{start:O}|bad_id|Alice|90|Invalid|10000001|Alice|03|00640000|",
@@ -48,7 +48,8 @@ internal static class LogTests
                 rows[6].GetProperty("kind").GetString() == "cast", "Combat allowlist, bounds and order.");
             Check(rows[2].GetProperty("healing").GetInt64() == 10_000 &&
                 rows[4].GetProperty("healing").GetInt64() == 50_000 &&
-                rows[5].GetProperty("damage").GetInt64() == 80_000, "Network effects.");
+                rows[5].GetProperty("damage").GetInt64() == 80_000 &&
+                rows[5].GetProperty("self_healing").GetInt64() == 50, "Network effects must keep both directions separate.");
             foreach (var token in new[] { "Alice", "Bob", "private chat", "deadbeef", "10000001", "Network_", "Invalid" })
                 Check(!result.GetRawText().Contains(token, StringComparison.Ordinal), "Unexpected log metadata or name.");
 

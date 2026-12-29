@@ -563,7 +563,8 @@ public static class NetworkLogImporter
             if (type == "24") return fields.Length >= 19 && fields[4] == "HoT";
             if (type is not ("21" or "22") || fields.Length < 10) return false;
             for (var i = 8; i + 1 < Math.Min(24, fields.Length); i += 2)
-                if (FfxivActionEffectDecoder.TryDecodeHealing(fields[i], fields[i + 1], out var heal, out _, out _) && heal > 0)
+                if (FfxivActionEffectDecoder.TryDecode(fields[i], fields[i + 1], out var effect) &&
+                    effect.IsHealing && effect.Amount > 0)
                     return true;
             return false;
         }
@@ -587,7 +588,8 @@ public static class NetworkLogImporter
 
                 for (var i = 8; i + 1 < Math.Min(24, fields.Length); i += 2)
                 {
-                    if (FfxivActionEffectDecoder.TryDecodeDamage(fields[i], fields[i + 1], out var dmg, out _, out _) && dmg > 0)
+                    if (FfxivActionEffectDecoder.TryDecode(fields[i], fields[i + 1], out var effect) &&
+                        effect.IsOutgoingDamage && effect.Amount > 0)
                         return true;
                 }
 
@@ -972,30 +974,40 @@ public static class NetworkLogImporter
 
         private void ObserveAbility(in ParsedLogLine line, int lineNumber)
         {
-            if (line.Action is not { } action || action.Hits.IsEmpty) return;
-            var (timestamp, fields) = line;
-            var sourceId = action.SourceId;
-            var sourceName = fields[3].Trim();
-            var actionName = fields[5].Trim();
-            var targetId = NormalizeActorId(fields[6]);
-            var targetName = fields[7].Trim();
-            var owner = action.ResolveOwnerId(roster.Owners) is { Length: > 0 } ownerId
+            if (line.Action is not { } action) return;
+            if (action.DamageHitCount > 0) ObserveDirection(line, lineNumber, action, counter: false);
+            if (action.HasCounter) ObserveDirection(line, lineNumber, action, counter: true);
+        }
+
+        private void ObserveDirection(in ParsedLogLine line, int lineNumber, DecodedNetworkAction action, bool counter)
+        {
+            var damage = action.ResolveDamage(line.Fields, roster.Owners, counter);
+            var timestamp = line.Timestamp;
+            var sourceId = damage.SourceId;
+            var sourceName = damage.SourceName.Trim();
+            var actionName = damage.ActionName.Trim();
+            var targetId = damage.Target.TargetId;
+            var targetName = damage.TargetName.Trim();
+            var owner = damage.OwnerId is { Length: > 0 } ownerId
                 ? ResolvePlayerOwner(ownerId, string.Empty)
                 : ResolvePlayerOwner(sourceId, sourceName);
             var targetPlayer = ResolvePlayerOwner(targetId, targetName);
-            var isLimitBreak = isLimitBreakAction?.Invoke(action.ActionId ?? 0, actionName) == true ||
+            var isLimitBreak = !counter && (isLimitBreakAction?.Invoke(damage.ActionId ?? 0, actionName) == true ||
                                string.Equals(sourceName, ChineseCombatChatContext.LimitBreakActorName, StringComparison.OrdinalIgnoreCase) ||
                                string.Equals(sourceId, "E0000000", StringComparison.OrdinalIgnoreCase) &&
-                               actionName.Contains("Limit", StringComparison.OrdinalIgnoreCase);
+                               actionName.Contains("Limit", StringComparison.OrdinalIgnoreCase));
 
             if ((owner is not null || isLimitBreak) && IsHostile(owner, targetPlayer))
             {
                 MarkCombatActivity(timestamp, lineNumber);
                 if (dutyDamage is not null && rawFallback is null) return;
-                foreach (var hit in action.Hits)
+                foreach (var hit in action.Effects)
+                {
+                    if (!hit.IsOutgoingDamage || hit.IsCounter != counter) continue;
                     QueueRawDamage(new(timestamp, sourceId, sourceName, owner?.CombatantId ?? string.Empty,
                         targetId, targetName, string.IsNullOrWhiteSpace(actionName) ? "Attack" : actionName,
                         hit.Amount, hit.Critical, hit.DirectHit, IsPeriodic: false, isLimitBreak));
+                }
             }
             else if (targetPlayer is not null && owner is null)
             {

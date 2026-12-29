@@ -277,30 +277,31 @@ internal sealed class EncounterDurationTracker
 
     private bool ObserveActionEffectUnsafe(in ParsedLogLine line)
     {
-        if (line.Action is not { Target: { } key } action || action.Hits.IsEmpty)
+        if (line.Action is not { Target: not null } action) return false;
+        var changed = action.DamageHitCount > 0 && ObserveDirectionUnsafe(line, action, counter: false);
+        if (action.HasCounter) changed |= ObserveDirectionUnsafe(line, action, counter: true);
+        return changed;
+    }
+
+    private bool ObserveDirectionUnsafe(in ParsedLogLine line, DecodedNetworkAction action, bool counter)
+    {
+        var damage = action.ResolveDamage(line.Fields, owners, counter);
+        var targetId = damage.Target.TargetId;
+        if (!IsPartyOwnedUnsafe(damage.SourceId, damage.OwnerId) || partyActorIds.Contains(targetId) ||
+            !IncludesEventUnsafe(damage.SourceId, damage.OwnerId, targetId))
             return false;
 
-        var (timestamp, fields) = line;
-        var sourceId = action.SourceId;
-        var targetId = key.TargetId;
-        var ownerId = action.ResolveOwnerId(owners);
-        if (!IsPartyOwnedUnsafe(sourceId, ownerId) || partyActorIds.Contains(targetId) ||
-            !IncludesEventUnsafe(sourceId, ownerId, targetId))
-            return false;
-
-        var queue = pendingActions.ForTarget(key);
-        foreach (var hit in action.Hits)
+        var queue = pendingActions.ForTarget(damage.Target);
+        foreach (var hit in action.Effects)
         {
-            queue.Enqueue(new PendingDamage(
-                sourceId, fields[3], ownerId, targetId, fields[7], hit.Amount, action.TargetCurrentHp));
+            if (!hit.IsOutgoingDamage || hit.IsCounter != counter) continue;
+            queue.Enqueue(new PendingDamage(damage.SourceId, damage.SourceName, damage.OwnerId, targetId,
+                damage.TargetName, hit.Amount, damage.TargetCurrentHp));
         }
-        if (confirmActionDamage)
-        {
-            // A later EffectResult for the same hit only records the same span again.
-            RecordConfirmedDamageUnsafe(timestamp, sourceId, fields[3], ownerId, targetId, fields[7]);
-            return true;
-        }
-        return false;
+        if (!confirmActionDamage) return false;
+        // A later EffectResult for the same hit only records the same span again.
+        RecordConfirmedDamageUnsafe(line.Timestamp, damage.SourceId, damage.SourceName, damage.OwnerId, targetId, damage.TargetName);
+        return true;
     }
 
     private bool ObserveEffectResultUnsafe(

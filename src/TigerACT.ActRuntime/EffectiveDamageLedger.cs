@@ -341,37 +341,29 @@ internal sealed class EffectiveDamageLedger
 
     private void QueueActionEffectsUnsafe(in ParsedLogLine line)
     {
-        if (line.Action is not { Target: { } key } action || action.Hits.IsEmpty)
-            return;
+        if (line.Action is not { Target: not null } action) return;
+        if (action.DamageHitCount > 0) QueueDirectionUnsafe(line, action, counter: false);
+        if (action.HasCounter) QueueDirectionUnsafe(line, action, counter: true);
+    }
 
-        var (timestamp, fields) = line;
-        var sourceId = action.SourceId;
-        var ownerId = action.ResolveOwnerId(owners);
+    private void QueueDirectionUnsafe(in ParsedLogLine line, DecodedNetworkAction action, bool counter)
+    {
+        var damage = action.ResolveDamage(line.Fields, owners, counter);
+        var key = damage.Target;
         // The party snapshot can change between the action and its delayed result.
-        var credit = SelectCreditUnsafe(sourceId, ownerId, key.TargetId, out var owned);
-        if (!owned && !owners.IsCompanion(sourceId))
-            return;
+        var credit = SelectCreditUnsafe(damage.SourceId, damage.OwnerId, key.TargetId, out var owned);
+        if (!owned && !owners.IsCompanion(damage.SourceId)) return;
 
-        var isLimitBreak = isLimitBreakAction?.Invoke(action.ActionId ?? 0, fields[5]) == true;
-        var maxHp = ActorOwnership.IsPlayer(FullActorIdOrZero(key.TargetId)) ? ParseDecimalLong(fields[25]) ?? 0 : 0;
+        var isLimitBreak = !counter && isLimitBreakAction?.Invoke(damage.ActionId ?? 0, damage.ActionName) == true;
+        var maxHp = ActorOwnership.IsPlayer(FullActorIdOrZero(key.TargetId)) ? ParseDecimalLong(damage.TargetMaxHp) ?? 0 : 0;
         var queue = pendingActions.ForTarget(key);
-        foreach (var hit in action.Hits)
+        foreach (var hit in action.Effects)
         {
+            if (!hit.IsOutgoingDamage || hit.IsCounter != counter) continue;
             var pending = new PendingActionDamage(
-                timestamp,
-                sourceId,
-                fields[3],
-                ownerId,
-                key.TargetId,
-                fields[7],
-                fields[5],
-                hit.Amount,
-                action.TargetCurrentHp,
-                maxHp,
-                hit.Critical,
-                hit.DirectHit,
-                isLimitBreak,
-                credit);
+                line.Timestamp, damage.SourceId, damage.SourceName, damage.OwnerId, key.TargetId,
+                damage.TargetName, damage.ActionName, hit.Amount, damage.TargetCurrentHp, maxHp,
+                hit.Critical, hit.DirectHit, isLimitBreak, credit);
             queue.Enqueue(pending);
             RemoveMatchingNormalizedCandidateUnsafe(pending);
         }

@@ -2555,27 +2555,14 @@ public sealed class SelfHostedActRuntime : IDisposable
 
         var zone = logInfo.detectedZone ?? ActGlobals.oFormActMain.CurrentZone ?? string.Empty;
         ActEncounterSnapshot? completedEncounter = null;
-        if (NetworkDamageFallbackParser.TryParse(line, out var networkDamage) &&
-            !IsLimitBreakAction(networkDamage.ActionId, networkDamage.ActionName) &&
-            ResolveNetworkDamageActor(identities, networkDamage) is { } networkActor)
+        if (NetworkDamageFallbackParser.TryParse(line, out var networkDamage) || line.Action is { HasCounter: true })
         {
-            lock (encounterSync)
+            if (networkDamage.Damage > 0 && !IsLimitBreakAction(networkDamage.ActionId, networkDamage.ActionName))
+                completedEncounter = ObserveNetworkDamage(now, identities, networkDamage, zone);
+            if (NetworkDamageFallbackParser.TryParseCounter(line, out var counter))
             {
-                completedEncounter = RecordFallbackDamageUnsafe(
-                    now,
-                    networkActor.DisplayName,
-                    networkDamage.TargetName,
-                    networkDamage.Damage,
-                    networkDamage.ActionName,
-                    networkDamage.IsCritical,
-                    networkDamage.IsDirectHit,
-                    zone);
-                recentNetworkDamage.Add(new RecentNetworkDamage(
-                    now,
-                    networkActor.DisplayName,
-                    networkDamage.TargetName,
-                    networkDamage.Damage));
-                PruneRecentNetworkDamageUnsafe(now);
+                var previous = ObserveNetworkDamage(now, identities, counter, zone);
+                completedEncounter ??= previous;
             }
         }
         else
@@ -2642,6 +2629,20 @@ public sealed class SelfHostedActRuntime : IDisposable
         if (completedEncounter is not null)
         {
             DispatchEncounter(completedEncounter, true);
+        }
+    }
+
+    private ActEncounterSnapshot? ObserveNetworkDamage(DateTimeOffset now, IReadOnlyList<ActPlayerIdentity> identities,
+        NetworkDamageFallbackEvent damage, string zone)
+    {
+        if (ResolveNetworkDamageActor(identities, damage) is not { } actor) return null;
+        lock (encounterSync)
+        {
+            var previous = RecordFallbackDamageUnsafe(now, actor.DisplayName, damage.TargetName,
+                damage.Damage, damage.ActionName, damage.IsCritical, damage.IsDirectHit, zone);
+            recentNetworkDamage.Add(new RecentNetworkDamage(now, actor.DisplayName, damage.TargetName, damage.Damage));
+            PruneRecentNetworkDamageUnsafe(now);
+            return previous;
         }
     }
 

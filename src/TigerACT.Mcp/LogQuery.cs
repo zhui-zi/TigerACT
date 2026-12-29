@@ -240,13 +240,10 @@ internal sealed class LogQuery(string logDirectory)
         long damage = 0, healing = 0, selfHealing = 0;
         for (var i = 8; i + 1 < Math.Min(24, fields.Length); i += 2)
         {
-            if (FfxivActionEffectDecoder.TryDecodeDamage(fields[i], fields[i + 1], out var amount, out _, out _))
-                damage += amount;
-            else if (FfxivActionEffectDecoder.TryDecodeHealing(fields[i], fields[i + 1], out amount, out _, out var toSource))
-            {
-                if (toSource) selfHealing += amount;
-                else healing += amount;
-            }
+            if (!FfxivActionEffectDecoder.TryDecode(fields[i], fields[i + 1], out var effect)) continue;
+            if (effect.IsHealing && effect.AppliesToSource) selfHealing += effect.Amount;
+            else if (effect.IsHealing) healing += effect.Amount;
+            else if (!effect.AppliesToSource) damage += effect.Amount;
         }
         return new("ability", fields[3], fields[7], fields[5], damage, healing, selfHealing);
     }

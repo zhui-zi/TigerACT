@@ -24,6 +24,84 @@ public sealed class NetworkActionTests
         => new(Start.AddSeconds(second), $"37|time|{target}|Dummy|{packet}|{hp}");
 
     [Fact]
+    public void ScopeCannotChangeMissingHpInsideAnAction()
+    {
+        var target = Player with { Name = "Dummy", IsLocalPlayer = false, EntityId = 0x10000003 };
+        var line = Action(1, "03|00640000|04|00960000", target: "10000003");
+        line.Fields[25] = "1000";
+        foreach (var roster in new[] { Party, new[] { Player, target } })
+        {
+            var details = new EncounterDetailTracker();
+            details.StartEncounter(roster);
+            details.Observe(line, roster);
+            var stats = details.BuildSnapshot(EncounterMode.DutyAttempt).TotalsByCombatant[Player.CombatantId];
+            Assert.Equal((150L, 50L), (stats.TotalHealing, stats.TotalOverheal));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CounterAndAttackUseDifferentOwnersHpAndConfirmations(bool counterFirst)
+    {
+        var target = Player with { Name = "Dummy", IsLocalPlayer = false, EntityId = 0x10000003 };
+        ActPlayerIdentity[] both = [Player, target];
+        var line = Action(1, "03|00640000|4E1C|70000|104|003C2000|712003|003CA000|04|0050A000", target: "10000003");
+        line.Fields[25] = line.Fields[34] = line.Fields[35] = "1000";
+        Assert.True(NetworkDamageFallbackParser.TryParse(line, out var hit));
+        Assert.Equal((Player.EntityId, 100L, false), (hit.SourceId, hit.Damage, hit.IsCritical));
+        Assert.True(NetworkDamageFallbackParser.TryParseCounter(line, out var counter));
+        Assert.Equal((target.EntityId, 60L, true), (counter.SourceId, counter.Damage, counter.IsCritical));
+        var ledger = new EffectiveDamageLedger((_, _) => true);
+        var clock = new EncounterDurationTracker();
+        ledger.StartEncounter(both);
+        clock.StartEncounter(Start, [target]);
+        ledger.Observe(line);
+        clock.Observe(line, [target]);
+        var attackResult = Result(2, "10000003", hp: 960);
+        var counterResult = Result(2, "10000001", hp: 940);
+        foreach (var result in counterFirst ? new[] { counterResult, attackResult } : new[] { attackResult, counterResult })
+        {
+            Assert.True(ledger.Observe(result));
+            Assert.Equal(result == counterResult, clock.Observe(result, [target]));
+        }
+        Assert.False(ledger.Observe(attackResult));
+        Assert.False(ledger.Observe(counterResult));
+        Assert.True(ledger.TryResolveDamage(Player, out var dealt));
+        Assert.True(ledger.TryResolveDamage(target, out var returned));
+        Assert.Equal((100L, 60L), (dealt, returned));
+
+        foreach (var roster in new[] { Party, new[] { target }, both })
+        {
+            var details = new EncounterDetailTracker();
+            details.StartEncounter(roster);
+            details.Observe(line, roster);
+            var snapshot = details.BuildSnapshot(EncounterMode.DutyAttempt);
+            foreach (var player in roster)
+            {
+                var s = snapshot.TotalsByCombatant[player.CombatantId];
+                Assert.Equal(player == Player ? (60L, 80L, 80L, 20L) : (100L, 60L, 60L, 0L),
+                    (s.TotalDamageTaken, s.TotalHealing, s.TotalHealingTaken, s.TotalOverheal));
+            }
+            Assert.Equal(roster.Length, snapshot.TotalsByCombatant.Count);
+        }
+    }
+
+    [Fact]
+    public void CounterRequiresItsOwnConfirmationAndCapsAtCasterHp()
+    {
+        var ledger = new EffectiveDamageLedger();
+        ledger.StartEncounter(Party);
+        var line = Action(1, "03|00640000|1C|70000|710003|003CA000", "10000001", source: "4000000A|Boss");
+        line.Fields[34] = "25";
+        ledger.Observe(line);
+        Assert.False(ledger.Observe(Result(2, "10000001")));
+        Assert.Equal(0, ledger.GetSnapshot().OwnerDamage);
+        Assert.True(ledger.Observe(Result(2, hp: 0)));
+        Assert.Equal(25, ledger.GetSnapshot().OwnerDamage);
+    }
+
+    [Fact]
     public void FriendlyHitsDoNotIncreaseDamageAndOpposingPlayersStillCount()
     {
         var ally = Player with { Name = "Ally", IsLocalPlayer = false, EntityId = 0x10000002 };
@@ -326,9 +404,10 @@ public sealed class NetworkActionTests
         var decoded = Assert.IsType<DecodedNetworkAction>(line.Action);
         var replay = buffered.Dequeue();
         Assert.Same(decoded, replay.Action);
-        Assert.Equal(8, decoded.Hits.Length);
+        Assert.Equal(8, decoded.DamageHitCount);
+        Assert.Equal(8, decoded.Effects.Length);
         for (var i = 0; i < 8; i++)
-            Assert.Equal(i + 1, decoded.Hits[i].Amount);
+            Assert.Equal(i + 1, decoded.Effects[i].Amount);
         Assert.True(NetworkDamageFallbackParser.TryParse(replay, out var damage));
         Assert.Equal(36, damage.Damage);
         Assert.Null(Result(2).Action);

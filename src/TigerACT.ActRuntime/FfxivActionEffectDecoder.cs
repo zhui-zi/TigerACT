@@ -2,98 +2,30 @@ using System.Globalization;
 
 namespace TigerACT.ActRuntime;
 
+internal readonly record struct NetworkActionEffect(
+    long Amount, bool Critical, bool DirectHit, bool IsHealing, bool AppliesToSource, bool IsSecondary)
+{
+    internal bool IsCounter => !IsHealing && AppliesToSource && IsSecondary;
+    internal bool IsOutgoingDamage => !IsHealing && (!AppliesToSource || IsCounter);
+}
+
 internal static class FfxivActionEffectDecoder
 {
-    private static readonly HashSet<byte> DamageEffectTypes = [1, 3, 5, 6];
-    private const byte HealingEffectType = 4;
-
-    public static bool TryDecodeDamage(
-        string flagsText,
-        string valueText,
-        out long amount,
-        out bool critical,
-        out bool directHit)
+    internal static bool TryDecode(string flagsText, string valueText, out NetworkActionEffect effect)
     {
-        amount = 0;
-        critical = false;
-        directHit = false;
-        if (!TryDecodeEffect(
-                flagsText,
-                valueText,
-                out var type,
-                out _,
-                out var param0,
-                out _,
-                out amount) ||
-            !DamageEffectTypes.Contains(type))
-        {
-            amount = 0;
+        effect = default;
+        if (flagsText is not { Length: > 0 and <= 8 } || valueText is not { Length: <= 8 } ||
+            !uint.TryParse(flagsText, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var flags) ||
+            (flags & 0xff) is not (1 or 3 or 4 or 5 or 6) ||
+            !uint.TryParse(valueText.Length == 0 ? "0" : valueText,
+                NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var value))
             return false;
-        }
 
-        critical = (param0 & 0x20) != 0;
-        directHit = (param0 & 0x40) != 0;
-        return true;
-    }
-
-    public static bool TryDecodeHealing(
-        string flagsText,
-        string valueText,
-        out long amount,
-        out bool critical,
-        out bool appliesToSource)
-    {
-        amount = 0;
-        critical = false;
-        appliesToSource = false;
-        if (!TryDecodeEffect(
-                flagsText,
-                valueText,
-                out var type,
-                out var param1,
-                out _,
-                out var flags2,
-                out amount) ||
-            type != HealingEffectType)
-        {
-            amount = 0;
-            return false;
-        }
-
-        critical = (param1 & 0x20) != 0;
-        appliesToSource = (flags2 & 0x80) != 0;
-        return true;
-    }
-
-    private static bool TryDecodeEffect(
-        string flagsText,
-        string valueText,
-        out byte type,
-        out byte param1,
-        out byte param0,
-        out byte flags2,
-        out long amount)
-    {
-        type = 0;
-        param1 = 0;
-        param0 = 0;
-        flags2 = 0;
-        amount = 0;
-        var flags = flagsText.PadLeft(8, '0');
-        var value = valueText.PadLeft(8, '0');
-        if (flags.Length != 8 || value.Length != 8 ||
-            !byte.TryParse(flags.AsSpan(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out type) ||
-            !byte.TryParse(flags.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out param1) ||
-            !byte.TryParse(flags.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out param0) ||
-            !ushort.TryParse(value.AsSpan(0, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var baseAmount) ||
-            !byte.TryParse(value.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out flags2) ||
-            !byte.TryParse(value.AsSpan(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var flags1))
-        {
-            return false;
-        }
-
-        // Large values use a 16-bit base plus Flags1 * 65536 when Flags2 bit 0x40 is set.
-        amount = baseAmount + ((flags2 & 0x40) != 0 ? flags1 * 65_536L : 0);
+        // The low byte extends the base amount only when the large-value flag is set.
+        var amount = (value >> 16) + ((value & 0x4000) != 0 ? (value & 0xff) << 16 : 0);
+        var healing = (flags & 0xff) == 4;
+        effect = new(amount, (flags & (healing ? 0x200000u : 0x2000u)) != 0,
+            !healing && (flags & 0x4000) != 0, healing, (value & 0x8000) != 0, (value & 0x2000) != 0);
         return true;
     }
 }

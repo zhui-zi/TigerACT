@@ -41,6 +41,28 @@ internal static class NetworkDamageFallbackParser
         return true;
     }
 
+    internal static bool TryParseCounter(in ParsedLogLine line, out NetworkDamageFallbackEvent damageEvent)
+    {
+        damageEvent = default;
+        if (line.Action is not { HasCounter: true } action ||
+            !uint.TryParse(line.Fields[6], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var sourceId))
+            return false;
+
+        long amount = 0;
+        var critical = false;
+        var direct = false;
+        foreach (var effect in action.Effects)
+        {
+            if (!effect.IsCounter) continue;
+            amount += effect.Amount;
+            critical |= effect.Critical;
+            direct |= effect.DirectHit;
+        }
+        damageEvent = new(sourceId, line.Fields[7], line.Fields[3], DecodedNetworkAction.CounterName,
+            amount, critical, direct);
+        return true;
+    }
+
     private static bool TryParsePeriodicDamage(
         IReadOnlyList<string> fields,
         out NetworkDamageFallbackEvent damageEvent)
