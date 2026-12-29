@@ -76,6 +76,8 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
                     control.Enqueue(envelope);
                     break;
                 case HostMessagePriority.State:
+                    if (envelope.Type == HostMessageTypes.FfxivEntities)
+                        state.Remove(HostMessageTypes.FfxivEntityDelta);
                     state[envelope.Type] = envelope;
                     break;
                 case HostMessagePriority.SilverDasherState:
@@ -111,10 +113,12 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
         readable = null;
     }
 
+    internal void RecordDropped() => Interlocked.Increment(ref droppedDataMessages);
+
     /// <summary>Counts a message discarded because its deadline passed before it was written.</summary>
     public void RecordExpired(HostEnvelope envelope)
     {
-        Interlocked.Increment(ref droppedDataMessages);
+        RecordDropped();
         expired?.Invoke(envelope.Type);
     }
 
@@ -122,21 +126,26 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
     {
         while (true)
         {
-            Task wait;
+            Task? wait = null;
+            HostEnvelope envelope;
             lock (syncRoot)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 ObjectDisposedException.ThrowIf(disposed, this);
-                if (TryTakeLocked(out var envelope))
+                if (!TryTakeLocked(out envelope))
                 {
-                    if (envelope.Deadline is not { } deadline || deadline >= DateTimeOffset.UtcNow)
-                        return envelope;
-                    RecordExpired(envelope);
-                    continue;
+                    readable ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    wait = readable.Task;
                 }
+            }
 
-                readable ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                wait = readable.Task;
+            if (wait is null)
+            {
+                if (envelope.Deadline is not { } deadline || deadline >= DateTimeOffset.UtcNow)
+                    return envelope;
+                // Logging an expired frame must never hold up a framework-thread producer.
+                RecordExpired(envelope);
+                continue;
             }
 
             // Cancellation belongs to this read, not to the next session's reader.
@@ -154,10 +163,11 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
         // A continuously refreshed entity snapshot must not starve the ordered log lane.
         if (state.Count > 0 && (!stateSent || data.Count == 0))
         {
-            var pair = state.First();
-            state.Remove(pair.Key);
+            var key = state.First().Key;
+            if (key == HostMessageTypes.FfxivEntityDelta && state.ContainsKey(HostMessageTypes.FfxivEntities))
+                key = HostMessageTypes.FfxivEntities;
+            state.Remove(key, out envelope!);
             stateSent = true;
-            envelope = pair.Value;
             return true;
         }
 

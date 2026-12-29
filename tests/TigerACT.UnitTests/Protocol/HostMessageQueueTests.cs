@@ -1,3 +1,4 @@
+using System.Text.Json;
 using TigerACT.Infrastructure.Ipc;
 using TigerACT.Infrastructure.Processes;
 using TigerACT.Protocol;
@@ -9,6 +10,49 @@ public sealed class HostMessageQueueTests
 {
     private static HostEnvelope Event(long sequence, string type = HostMessageTypes.LogBatch)
         => HostEnvelope.Create("test", sequence, type, HostMessagePriority.Data, sequence);
+
+    [Fact]
+    public async Task SupersededAndExpiredCapturesNeverEncodeAndTheLatestPairKeepsItsWireFormat()
+    {
+        using var queue = new BoundedHostMessageQueue();
+        var now = DateTimeOffset.UtcNow;
+        var token = TestContext.Current.CancellationToken;
+        var actor = new HostFfxivCombatant(1, 0, 1, 25, 100, "Actor", 900, 1000, 50, 100, 0, 0, 0, 0,
+            true, 2, 3, 0.5f, 1.5f, 1, 2, 3, 4, 1, 1, "World", 0, 0, 3, 4, 1, 5, [new(158, 1, 3, 1)]);
+        var bad = new HostFfxivEntitySnapshot(123, 1, now, [actor with { PosX = float.NaN }], 1);
+        var full = bad with { Combatants = [actor], Epoch = 3 };
+        var delta = new HostFfxivEntityDelta(123, 1, now, now.AddMilliseconds(30),
+            [actor with { Statuses = [], PosX = 2 }], [2], 4, [1]);
+        var deadline = now.AddMinutes(1);
+        queue.TryEnqueue(HostEnvelope.QueueEntities("session", bad, DateTimeOffset.UnixEpoch));
+        queue.TryEnqueue(Event(1));
+        Assert.Equal(1, (await queue.DequeueAsync(token)).Sequence);
+        Assert.Equal(1, queue.DroppedDataMessages);
+        queue.TryEnqueue(HostEnvelope.QueueEntities("session", bad, deadline));
+        queue.TryEnqueue(HostEnvelope.QueueEntities("session", delta with { Epoch = 2 }, deadline));
+        queue.TryEnqueue(HostEnvelope.QueueEntities("session", full, deadline));
+        Assert.Equal(1, queue.DataCount);
+        queue.TryEnqueue(HostEnvelope.QueueEntities("session", delta, deadline));
+        foreach (var payload in new object[] { full, delta })
+        {
+            var frame = (await queue.DequeueAsync(token)) with { Sequence = 42 };
+            using var stream = new MemoryStream();
+            await HostFrameCodec.WriteAsync(stream, frame, token);
+            stream.Position = 0;
+            var received = await HostFrameCodec.ReadAsync(stream, token);
+            Assert.NotNull(received);
+            Assert.Equal(payload is HostFfxivEntitySnapshot ? HostMessageTypes.FfxivEntities : HostMessageTypes.FfxivEntityDelta, received.Type);
+            Assert.Equal("session", received.SessionId);
+            Assert.Equal(42, received.Sequence);
+            Assert.Equal(deadline, received.Deadline);
+            Assert.Equal(frame.CreatedAt, received.CreatedAt);
+            Assert.True(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(payload), received.Payload));
+        }
+        using var invalid = new MemoryStream();
+        await Assert.ThrowsAsync<EntityFrameEncodingException>(() =>
+            HostFrameCodec.WriteAsync(invalid, HostEnvelope.QueueEntities("session", bad, deadline), token).AsTask());
+        Assert.Equal(0, invalid.Length);
+    }
 
     [Theory]
     [InlineData(4)]

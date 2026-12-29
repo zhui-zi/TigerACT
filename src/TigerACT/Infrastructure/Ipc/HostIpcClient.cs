@@ -214,6 +214,10 @@ public sealed class HostIpcClient : IAsyncDisposable
         }
     }
 
+    internal bool TryEnqueueEntities(object entities)
+        => Status is HostConnectionStatus.Connected or HostConnectionStatus.Suspect &&
+           outbound.TryEnqueue(HostEnvelope.QueueEntities(sessionId, entities, DateTimeOffset.UtcNow.AddSeconds(2)));
+
     public bool TryEnqueue<T>(
         string type,
         HostMessagePriority priority,
@@ -335,11 +339,13 @@ public sealed class HostIpcClient : IAsyncDisposable
         status = HostConnectionStatus.Stopped;
     }
 
-    private async Task WriteLoopAsync(Stream target, CancellationToken cancellationToken)
+    internal async Task WriteLoopAsync(Stream target, CancellationToken cancellationToken)
     {
+        var nextEntityError = 0L;
         while (!cancellationToken.IsCancellationRequested)
         {
             var queued = await outbound.DequeueAsync(cancellationToken).ConfigureAwait(false);
+            if (queued.SessionId != sessionId) continue;
             if (queued.Deadline is { } deadline && deadline < DateTimeOffset.UtcNow)
             {
                 outbound.RecordExpired(queued);
@@ -357,6 +363,18 @@ public sealed class HostIpcClient : IAsyncDisposable
             {
                 await HostFrameCodec.WriteAsync(target, envelope, cancellationToken)
                     .ConfigureAwait(false);
+            }
+            catch (EntityFrameEncodingException ex)
+            {
+                // Encoding failed before touching the pipe. The next frame reuses this sequence.
+                Interlocked.Decrement(ref sendSequence);
+                outbound.RecordDropped();
+                if (Environment.TickCount64 >= nextEntityError)
+                {
+                    nextEntityError = Environment.TickCount64 + 10_000;
+                    logger.Error(ex, "Discarded an invalid entity capture.");
+                }
+                continue;
             }
             finally
             {

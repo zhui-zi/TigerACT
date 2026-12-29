@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Dalamud.Plugin.Services;
 using TigerACT.ActRuntime;
 using TigerACT.Core.Models;
@@ -169,6 +170,8 @@ public sealed partial class Plugin
     }
 
     private long nextUploadStatusPoll;
+    private long nextSlowFrameReport;
+    private string? hostEntitySession;
 
     private void OnFrameworkUpdateForHost(IFramework _)
     {
@@ -179,6 +182,24 @@ public sealed partial class Plugin
             return;
         }
 
+        var timing = new HostFrameTiming(Stopwatch.GetTimestamp());
+        try { UpdateHostFrame(ref timing); }
+        finally
+        {
+            if (timing.Finish(Stopwatch.GetTimestamp(), ref nextSlowFrameReport) is { } message)
+                ReportSlowHostFrame(message);
+        }
+    }
+
+    private void ReportSlowHostFrame(string message)
+        => StartBackgroundOperation(() =>
+        {
+            logger.Warning(message);
+            return Task.CompletedTask;
+        });
+
+    private void UpdateHostFrame(ref HostFrameTiming timing)
+    {
         CheckActiveParsers();
         if (uploads.IsValueCreated && Environment.TickCount64 >= nextUploadStatusPoll)
         {
@@ -189,7 +210,8 @@ public sealed partial class Plugin
         {
             return;
         }
-        var hostsActive = hostSupervisor?.IsRunning == true;
+        var host = hostSupervisor;
+        var hostsActive = host?.IsRunning == true;
         if (!actRuntime.IsParserRunning && !hostsActive)
         {
             if (nextHostEntitySnapshotAt != default || localPlayerPoseSnapshot != null)
@@ -203,7 +225,9 @@ public sealed partial class Plugin
             }
             return;
         }
+        timing.Enter("combat state", Stopwatch.GetTimestamp());
         encounterModeStateProvider.Update();
+        timing.Enter("overlay and pose", Stopwatch.GetTimestamp());
         var now = DateTimeOffset.UtcNow;
         if (actRuntime.IsOverlayRunning) UpdateHtmlOverlaySuppression(now);
         if (hostsActive)
@@ -216,10 +240,13 @@ public sealed partial class Plugin
         else if (localPlayerPoseSnapshot != null)
             Volatile.Write(ref localPlayerPoseSnapshot, null);
 
-        var fullSnapshotDue = now >= nextHostEntitySnapshotAt || (hostsActive && hostEntitySnapshotBaseline is null);
+        var session = host?.EntitySession;
+        var fullSnapshotDue = now >= nextHostEntitySnapshotAt ||
+            (hostsActive && (hostEntitySnapshotBaseline is null || session != hostEntitySession));
         if (!hostsActive)
         {
             if (!fullSnapshotDue) return;
+            timing.Enter("player roster", Stopwatch.GetTimestamp());
             nextHostEntitySnapshotAt = now.AddMilliseconds(500);
             hostEntitySnapshotBaseline = null;
             hostEntityBaselineById = null;
@@ -257,6 +284,7 @@ public sealed partial class Plugin
             var baselineById = hostEntityBaselineById;
             if (!fullSnapshotDue && baseline is not null && baselineById is not null)
             {
+                timing.Enter("entity delta", Stopwatch.GetTimestamp());
                 var directDelta = FfxivEntitySnapshotBuilder.TryBuildDeltaDirect(
                     objectTable,
                     partyList,
@@ -278,17 +306,19 @@ public sealed partial class Plugin
                         return;
                     }
 
-                    hostEntityEpochClock.MarkPublished(epoch);
-                    hostSupervisor?.PublishFfxivEntityDelta(() => System.Text.Json.JsonSerializer.SerializeToElement(directDelta));
+                    timing.Enter("enqueue delta", Stopwatch.GetTimestamp());
+                    if (host?.PublishFfxivEntityDelta(directDelta) == true)
+                        hostEntityEpochClock.MarkPublished(epoch);
                     return;
                 }
 
                 // Territory or local player changed; promote to a full snapshot immediately.
-                fullSnapshotDue = true;
                 nextHostEntitySnapshotAt = now.AddMilliseconds(500);
             }
 
+            timing.Enter("player roster", Stopwatch.GetTimestamp());
             RefreshRoster();
+            timing.Enter("entity snapshot", Stopwatch.GetTimestamp());
             List<ActPlayerIdentity>? nearby = ShouldScanNearby() ? new() : null;
             var snapshot = FfxivEntitySnapshotBuilder.Build(
                 objectTable,
@@ -298,10 +328,16 @@ public sealed partial class Plugin
                 now,
                 out var nextBaselineById, nearby) with { Epoch = epoch };
             PublishRoster(ref observedPlayerIdentitySnapshot, nearby?.ToArray() ?? []);
+            timing.Enter("enqueue snapshot", Stopwatch.GetTimestamp());
+            if (host?.PublishFfxivEntities(snapshot) != true)
+            {
+                hostEntitySnapshotBaseline = null;
+                hostEntityBaselineById = null;
+                return;
+            }
+            hostEntitySession = session;
             hostEntitySnapshotBaseline = snapshot;
             hostEntityBaselineById = nextBaselineById;
-            hostSupervisor?.PublishFfxivEntities(() => System.Text.Json.JsonSerializer.SerializeToElement(snapshot));
-
             hostEntityEpochClock.MarkPublished(epoch);
         }
         catch (Exception ex)

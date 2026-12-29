@@ -56,6 +56,24 @@ internal static class MissingStatusManagerSmokeTests
                 "A battle object without a status manager was dropped or corrupted the whole entity frame.");
         }
 
-        Console.WriteLine("Entity snapshot: battle object without a status manager kept its own row and the rest of the frame.");
+        var baseline = snapshot.Combatants.ToDictionary(x => x.Id);
+        var values = new Dictionary<string, object?>
+        {
+            ["EntityId"] = stable.EntityId, ["BaseId"] = stable.BaseId, ["ObjectKind"] = stable.ObjectKind,
+            ["Position"] = new Vector3(4, 5, 6),
+        };
+        var moving = EntityServiceProxy.Create<IGameObject>(values);
+        string? DeltaName() => FfxivEntitySnapshotBuilder.TryBuildDeltaDirect(
+            EntityServiceProxy.Create<IObjectTable>(new(), new IGameObject[] { moving }),
+            EntityServiceProxy.Create<IPartyList>(new()),
+            EntityServiceProxy.Create<IClientState>(new() { ["TerritoryType"] = 1363u }),
+            EntityServiceProxy.Create<IPlayerState>(new()), DateTimeOffset.UtcNow, snapshot, baseline, 1, [], [])
+            ?.Upserts.Single().Name;
+        if (DeltaName() != "Stable object") throw new InvalidOperationException("Moving object lost its baseline name.");
+        values["Name"] = new SeString(new TextPayload("Replacement"));
+        values["Address"] = (nint)123;
+        if (DeltaName() != "Replacement") throw new InvalidOperationException("A reused slot retained its old name.");
+
+        Console.WriteLine("Entity snapshot: missing status manager, moving object and reused slot passed.");
     }
 }

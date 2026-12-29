@@ -134,13 +134,13 @@ internal static class FfxivEntitySnapshotBuilder
                 // Only the position, HP or cast changed. The Host already holds these statuses
                 // from the baseline, and they are most of what an actor weighs on the wire.
                 (upsertsById ??= new Dictionary<uint, HostFfxivCombatant>())[entityId] =
-                    MapCombatantWithStatuses(gameObject, character, battleChara, partyTypesBuffer, Array.Empty<HostFfxivStatus>());
+                    MapCombatantWithStatuses(gameObject, character, battleChara, partyTypesBuffer, [], previous);
                 (keepStatusIds ??= new HashSet<uint>()).Add(entityId);
             }
             else
             {
                 (upsertsById ??= new Dictionary<uint, HostFfxivCombatant>())[entityId] =
-                    MapCombatantWithStatuses(gameObject, character, battleChara, partyTypesBuffer, CopyStatuses(statusList));
+                    MapCombatantWithStatuses(gameObject, character, battleChara, partyTypesBuffer, CopyStatuses(statusList), previous);
                 keepStatusIds?.Remove(entityId);
             }
         }
@@ -216,17 +216,26 @@ internal static class FfxivEntitySnapshotBuilder
         ICharacter? character,
         IBattleChara? battleChara,
         IReadOnlyDictionary<uint, int> partyTypes,
-        HostFfxivStatus[] statuses)
+        HostFfxivStatus[] statuses,
+        HostFfxivCombatant? previous = null)
     {
         var player = gameObject as IPlayerCharacter;
         var homeWorldId = player?.HomeWorld.RowId ?? 0;
+        var pos = gameObject.Position;
+        var address = gameObject.Address.ToInt64();
+        var nameId = character?.NameId ?? 0;
+        var baseId = gameObject.BaseId;
+        // Moving actors keep their names between full captures. A reused slot must read its own name.
+        var name = previous is { Name.Length: > 0 } && address == previous.Address &&
+                   nameId == previous.BNpcNameId && baseId == previous.BNpcId && previous.WorldId == homeWorldId
+            ? previous.Name : gameObject.Name.TextValue;
         return new HostFfxivCombatant(
             gameObject.EntityId,
             gameObject.OwnerId,
             unchecked((byte)gameObject.ObjectKind),
             unchecked((int)(character?.ClassJob.RowId ?? 0)),
             character?.Level ?? 0,
-            gameObject.Name.TextValue,
+            name,
             character?.CurrentHp ?? 0,
             character?.MaxHp ?? 0,
             character?.CurrentMp ?? 0,
@@ -240,19 +249,19 @@ internal static class FfxivEntitySnapshotBuilder
             ToEntityId(battleChara?.CastTargetObjectId ?? 0),
             battleChara?.CurrentCastTime ?? 0,
             battleChara?.TotalCastTime ?? 0,
-            gameObject.Position.X,
-            gameObject.Position.Y,
-            gameObject.Position.Z,
+            pos.X,
+            pos.Y,
+            pos.Z,
             gameObject.Rotation,
             player?.CurrentWorld.RowId ?? 0,
             homeWorldId,
             ResolveHomeWorldName(player, homeWorldId),
-            character?.NameId ?? 0,
-            gameObject.BaseId,
+            nameId,
+            baseId,
             ToEntityId(gameObject.TargetObjectId),
             gameObject.CurrentDistance,
             partyTypes.GetValueOrDefault(gameObject.EntityId),
-            gameObject.Address.ToInt64(),
+            address,
             statuses);
     }
 

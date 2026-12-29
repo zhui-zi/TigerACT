@@ -33,7 +33,35 @@ internal static class TriggerEventOrderingSmokeTests
         await Case("noisy-combat-keeps-both-edges", () => NoisyCombatKeepsBothEdgesAsync(testRoot));
         await Case("log-burst-survives-callback-wait", () => LogBurstSurvivesCallbackWaitAsync(testRoot));
         await Case("log-lines-name-the-next-entity-capture", () => LogLinesNameTheNextEntityCaptureAsync(testRoot));
+        await Case("bad-capture-does-not-break-writer", () => InvalidCaptureAsync(testRoot));
         return failures;
+    }
+
+    private static async Task InvalidCaptureAsync(string root)
+    {
+        var running = CreateRunningSupervisor(root, "capture-recovery");
+        using var stream = new MemoryStream();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            var invalid = new HostFfxivCombatant(1, 0, 1, 1, 1, "Actor", 1, 1, 0, 0, 0, 0, 0, 0,
+                false, 0, 0, 0, 0, float.NaN, 0, 0, 0, 0, 0, "", 0, 0, 0, 0, 0, 0, []);
+            running.Queue.TryEnqueue(HostEnvelope.Create("old", 0, HostMessageTypes.LogBatch, HostMessagePriority.Data, 0));
+            Require(running.Supervisor.PublishFfxivEntities(new(1, 1, DateTimeOffset.UtcNow, [invalid], 1)),
+                "The producer rejected a capture before the writer could encode it.");
+            running.Client.TryEnqueue(HostMessageTypes.LogBatch, HostMessagePriority.Data, 1);
+            var writer = running.Client.WriteLoopAsync(stream, timeout.Token);
+            // MemoryStream writes complete synchronously. The writer now awaits the next frame.
+            timeout.Cancel();
+            try { await writer; }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+            stream.Position = 0;
+            var first = await HostFrameCodec.ReadAsync(stream, CancellationToken.None);
+            Require(running.Client.DroppedDataMessages == 1 && running.Client.LastWrittenSequence == 1 &&
+                first is { Type: HostMessageTypes.LogBatch, Sequence: 1 } && first.Payload.GetInt32() == 1 &&
+                stream.Position == stream.Length, "A rejected capture lost, reordered or corrupted the next log.");
+        }
+        finally { await StopAsync(running); }
     }
 
     private static async Task ZoneFollowsEarlierLogsAsync(string root)
@@ -205,6 +233,8 @@ internal static class TriggerEventOrderingSmokeTests
             client,
             logger,
             entityEpochClock: entityEpochClock);
+        SetField(client, "sessionId", name);
+        SetField(supervisor, "sessionId", name);
         SetField(client, "status", HostConnectionStatus.Connected);
         SetField(supervisor, "state", HostSupervisorState.Running);
         var queue = (BoundedHostMessageQueue)(typeof(HostIpcClient)
@@ -229,7 +259,12 @@ internal static class TriggerEventOrderingSmokeTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
             try
             {
-                sent.Add(await queue.DequeueAsync(timeout.Token));
+                var frame = (await queue.DequeueAsync(timeout.Token)) with { Sequence = sent.Count + 1 };
+                using var stream = new MemoryStream();
+                await HostFrameCodec.WriteAsync(stream, frame, CancellationToken.None);
+                stream.Position = 0;
+                sent.Add(await HostFrameCodec.ReadAsync(stream, CancellationToken.None)
+                    ?? throw new InvalidDataException("Missing IPC frame."));
             }
             catch (OperationCanceledException)
             {

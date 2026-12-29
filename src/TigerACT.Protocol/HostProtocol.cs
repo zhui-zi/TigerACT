@@ -76,6 +76,23 @@ public sealed record HostEnvelope(
     DateTimeOffset? Deadline,
     JsonElement Payload)
 {
+    // Only detached game snapshots may bypass eager encoding. The writer serializes
+    // them directly into the pooled frame after queue coalescing and expiry checks.
+    [JsonIgnore]
+    internal object? Entities { get; private init; }
+
+    public static HostEnvelope QueueEntities(string sessionId, object entities, DateTimeOffset deadline)
+    {
+        var type = entities switch
+        {
+            HostFfxivEntitySnapshot => HostMessageTypes.FfxivEntities,
+            HostFfxivEntityDelta => HostMessageTypes.FfxivEntityDelta,
+            _ => throw new ArgumentException("Expected an entity snapshot or delta.", nameof(entities)),
+        };
+        return new(HostProtocol.CurrentVersion, sessionId, 0, type, HostMessagePriority.State,
+            null, DateTimeOffset.UtcNow, deadline, default) { Entities = entities };
+    }
+
     public static HostEnvelope Create<T>(
         string sessionId,
         long sequence,
@@ -325,8 +342,19 @@ public sealed record HostDiagnostic(
     bool IsWindowsFormsThread,
     long RepeatCount);
 
+// Mirrors the envelope on the wire without allocating an intermediate JsonDocument.
+internal readonly record struct EntityFrame(
+    int ProtocolVersion, string SessionId, long Sequence, string Type, HostMessagePriority Priority,
+    string? CorrelationId, DateTimeOffset CreatedAt, DateTimeOffset? Deadline, object Payload);
+
 [JsonSerializable(typeof(HostEnvelope))]
+[JsonSerializable(typeof(EntityFrame))]
+[JsonSerializable(typeof(HostFfxivEntitySnapshot))]
+[JsonSerializable(typeof(HostFfxivEntityDelta))]
 internal sealed partial class HostProtocolJsonContext : JsonSerializerContext;
+
+public sealed class EntityFrameEncodingException(Exception cause)
+    : Exception("Cannot encode the captured entities.", cause);
 
 public static class HostFrameCodec
 {
@@ -400,13 +428,32 @@ public static class HostFrameCodec
         using var frameWriter = new PooledFrameBufferWriter();
         using (var jsonWriter = new Utf8JsonWriter(frameWriter))
         {
-            JsonSerializer.Serialize(jsonWriter, envelope, HostProtocolJsonContext.Default.HostEnvelope);
+            if (envelope.Entities is { } entities)
+            {
+                var frame = new EntityFrame(envelope.ProtocolVersion, envelope.SessionId, envelope.Sequence, envelope.Type,
+                    envelope.Priority, envelope.CorrelationId, envelope.CreatedAt, envelope.Deadline, entities);
+                try
+                {
+                    JsonSerializer.Serialize(jsonWriter, frame, HostProtocolJsonContext.Default.EntityFrame);
+                }
+                catch (Exception ex) when (ex is ArgumentException or JsonException or NotSupportedException)
+                {
+                    // A transient non-finite game value must not terminate the Host writer.
+                    throw new EntityFrameEncodingException(ex);
+                }
+            }
+            else
+            {
+                JsonSerializer.Serialize(jsonWriter, envelope, HostProtocolJsonContext.Default.HostEnvelope);
+            }
         }
 
         if (frameWriter.PayloadLength > HostProtocol.MaximumFrameBytes)
         {
-            throw new InvalidDataException(
+            var error = new InvalidDataException(
                 $"IPC frame is {frameWriter.PayloadLength} bytes; maximum is {HostProtocol.MaximumFrameBytes}.");
+            if (envelope.Entities is not null) throw new EntityFrameEncodingException(error);
+            throw error;
         }
 
         await stream.WriteAsync(frameWriter.FinalizeFrame(), cancellationToken).ConfigureAwait(false);
