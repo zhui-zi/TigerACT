@@ -24,6 +24,8 @@ public sealed record ImportedLogEncounter(
     internal IReadOnlyDictionary<int, List<PeriodicDamageShare>> DamageShares { get; init; } =
         new Dictionary<int, List<PeriodicDamageShare>>();
     internal bool UseConfirmedDamage { get; init; }
+    // The next zone or duty starts outside the replay range but can supply this pull's end time.
+    internal string? ClosingBoundary { get; init; }
 }
 
 public sealed record ImportedLogSession(
@@ -172,6 +174,8 @@ public static class NetworkLogImporter
                         marked |= marker;
                         if (marker || index >= encounter.StartLineNumber && index <= encounter.EndLineNumber)
                             writer.WriteLine(line);
+                        if (index == encounter.EndLineNumber && encounter.ClosingBoundary is { } boundary)
+                            writer.WriteLine(boundary);
                         index++;
                         if (marked && index > encounter.EndLineNumber) break;
                     }
@@ -363,7 +367,7 @@ public static class NetworkLogImporter
                         active.AdvanceLineNumber(lineNumber);
                         break;
                     }
-                    FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown);
+                    FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown, closingBoundary: rawLine);
                     prePullRegens.Clear();
                     periodicDamage.Reset();
                     if (fields.Length >= 4)
@@ -420,7 +424,7 @@ public static class NetworkLogImporter
                         }
                         if (command == "40000001")
                         {
-                            FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown);
+                            FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown, closingBoundary: rawLine);
                         }
                     }
                     active?.ObserveFields(timestamp, fields, lineNumber);
@@ -688,7 +692,7 @@ public static class NetworkLogImporter
         }
 
         private void FinalizeActive(DateTimeOffset endTime, int endLineNumber, ImportedLogOutcome outcome,
-            bool combatEnded = false)
+            bool combatEnded = false, string? closingBoundary = null)
         {
             dutyInCombat = false;
             if (active?.ClearedAt is { } clear)
@@ -696,6 +700,7 @@ public static class NetworkLogImporter
                 // Only a combat-end signal can extend elapsed time beyond a clear.
                 if (!combatEnded || endTime < clear) endTime = clear;
                 outcome = ImportedLogOutcome.Cleared;
+                closingBoundary = null;
             }
             preCombatHeals.Clear();
             periodicDamage.Effects.ClearPending();
@@ -709,7 +714,7 @@ public static class NetworkLogImporter
             active = null;
             if (built is not null)
             {
-                completed.Add(built);
+                completed.Add(closingBoundary is null ? built : built with { ClosingBoundary = closingBoundary });
                 nextEncounterIndex++;
             }
         }

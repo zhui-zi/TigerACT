@@ -35,6 +35,10 @@ internal static class DutyAccountingTests
             void Check(string step, ActEncounterSnapshot result)
             {
                 if (step != "import") LocalLogTest.VerifyAccounting(pull.Snapshot, result, $"{name}/{step}");
+                if (name.StartsWith("boundary-", StringComparison.Ordinal) &&
+                    (pull.EndLineNumber != lines.Length - 2 || result.EndTime != Start.AddSeconds(7) ||
+                     result.CombatDuration != TimeSpan.FromSeconds(6) || result.TerritoryId != 0x4D6))
+                    failures.Add($"{name}/{step} lost the closing time or replayed the next zone.");
                 if (name == "healing-after-clear" &&
                     (pull.Outcome != ImportedLogOutcome.Cleared || result.CombatDuration != TimeSpan.FromSeconds(2) ||
                      result.StartTime != Start.AddSeconds(1) || result.EndTime != Start.AddSeconds(8.2)))
@@ -144,6 +148,10 @@ internal static class DutyAccountingTests
         string Heal(double second) => $"21|{t.AddSeconds(second):O}|10000001|Alice|87|Cure|10000001|Alice|04|00640000";
         string Regen(double second) =>
             $"24|{t.AddSeconds(second):O}|10000001|Alice|HoT|9E|32|900|1000|10000|10000|||0|0|0|0|10000001|Alice|0|1000|10000";
+        yield return new("boundary-zone", [.. header, Hit(1, 100, 200), Result(1, 100), Heal(3),
+            $"01|{t.AddSeconds(7):O}|0081|Town|deadbeef"], 100, 100);
+        yield return new("boundary-director", [.. header, Hit(1, 100, 200), Result(1, 100), Heal(3),
+            $"33|{t.AddSeconds(7):O}|80000001|40000001|00|0|0|0|deadbeef"], 100, 100);
         yield return new("healing-before-hit", [.. header, Heal(0.5), Heal(1.6), Hit(3, 100, 200),
             Combat(3.05, 1), Result(3, 100)], 100, 100);
         var petRegen = $"26|{t:O}|9E|Regen|15.00|10000001|Alice|40000011|Helper|00";

@@ -56,6 +56,9 @@ internal static class LocalLogTest
                 .OrderBy(a => a.CombatantId, StringComparer.Ordinal).ThenBy(a => a.Kind)
                 .ThenBy(a => a.ActionName, StringComparer.Ordinal);
 
+        if (original.StartTime != restored.StartTime || original.EndTime != restored.EndTime ||
+            original.CombatDuration != restored.CombatDuration)
+            throw new InvalidDataException($"Elapsed or damage time changed during {step}.");
         // A matching group total can hide a transfer between two players or skills.
         if (!Skills(original).SequenceEqual(Skills(restored)))
             throw new InvalidDataException($"Per-player damage or healing skills changed during {step}.");
