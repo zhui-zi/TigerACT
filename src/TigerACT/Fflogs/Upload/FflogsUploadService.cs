@@ -102,25 +102,28 @@ public sealed class FflogsUploadService : IDisposable
     // fights on its own, and a helper that exited took the FFLogs session with it.
     public void Tick()
     {
-        if (helper.ProcessId == 0)
-        {
-            lock (sync)
-            {
-                status = SignedOut;
-                statusRevision++;
-            }
-            return;
-        }
-
         var now = Environment.TickCount64;
-        lock (sync)
+        if (!Monitor.TryEnter(sync)) return;
+        try
         {
-            if (statusPoll is { IsCompleted: false } || now - lastStatusPoll < StatusIntervalMs) return;
+            if (lifetime.IsCancellationRequested || statusPoll is { IsCompleted: false } ||
+                now - lastStatusPoll < StatusIntervalMs) return;
             lastStatusPoll = now;
+            var revision = statusRevision;
             statusPoll = RunAsync(async token =>
             {
                 try
                 {
+                    // ProcessId shares a lock with process startup and shutdown.
+                    token.ThrowIfCancellationRequested();
+                    if (helper.ProcessId == 0)
+                    {
+                        lock (sync)
+                        {
+                            if (revision == statusRevision) status = SignedOut;
+                        }
+                        return false;
+                    }
                     await SendAsync(new FflogsUploadRequest { Operation = FflogsUploadProtocol.Status }, token).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is FflogsUploadException or OperationCanceledException)
@@ -131,6 +134,7 @@ public sealed class FflogsUploadService : IDisposable
                 return true;
             }, CancellationToken.None);
         }
+        finally { Monitor.Exit(sync); }
     }
 
     public Task LoginAsync(string email, string password, bool chineseSite, CancellationToken cancellationToken = default)

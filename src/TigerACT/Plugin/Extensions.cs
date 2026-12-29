@@ -56,16 +56,19 @@ public sealed partial class Plugin
 
     private HostPermissionSnapshot BuildHostPermissionSnapshot() => extensions.Shared;
 
+    private Task? parserConflictCheck;
+
     private void CheckActiveParsers()
     {
         long now = Environment.TickCount64;
-        if (now < nextConflictCheck) return;
+        if (now < nextConflictCheck || parserConflictCheck is { IsCompleted: false }) return;
         nextConflictCheck = now + 3000;
-        var conflict = FindConflict();
-        if (Interlocked.Exchange(ref conflictingParser, conflict) == conflict)
-            return;
-        StartBackgroundOperation(async () =>
+        // InstalledPlugins takes the plugin manager lock, including during updates.
+        parserConflictCheck = StartBackgroundOperation(async () =>
         {
+            var conflict = FindConflict();
+            shutdown.Token.ThrowIfCancellationRequested();
+            if (Interlocked.Exchange(ref conflictingParser, conflict) == conflict) return;
             await startup.WaitAsync(shutdown.Token).ConfigureAwait(false);
             await changes.WaitAsync(shutdown.Token).ConfigureAwait(false);
             try

@@ -33,6 +33,7 @@ internal static class FflogsUploadSmokeTests
         var executable = Path.Combine(PackagedHostDirectory(), CompatibilityHostAssets.ExecutableName);
         Assert(File.Exists(executable), $"Packaged Host executable is missing: {executable}");
         var engine = await ResolvePinnedEngineAsync(root);
+        await PollDuringStartupAsync(root, engine);
         await using var site = FakeSite.Start();
         var log = SyntheticLog.Write(Path.Combine(root, "logs"));
 
@@ -369,6 +370,28 @@ internal static class FflogsUploadSmokeTests
         Assert(report.Segments.Count == 6 && report.MasterTables == 6 &&
             new[] { "startup-a", "early-a", "late-a", "next-a" }.All(tag => report.Segments.Count(s => s.Contains(tag, StringComparison.Ordinal)) == 1),
             "A late duty was lost or uploaded twice.");
+    }
+
+    private static async Task PollDuringStartupAsync(string root, FflogsUploadEngine engine)
+    {
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var service = new FflogsUploadService(Logger(), () =>
+        {
+            entered.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(15));
+            return null;
+        }, Path.Combine(root, "unavailable.dat"), root, (_, _) => Task.FromResult(engine));
+        var login = FailureAsync(() => service.LoginAsync("player@example.com", "test", false));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // The helper lock is held until the frame callback returns.
+            await Task.Run(service.Tick).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally { release.Set(); }
+        Assert((await login).Code == FflogsUploadException.HostUnavailable && !service.IsLoggedIn,
+            "A status poll raced the failed helper startup.");
     }
 
     private static async Task CancellationAsync(FflogsUploadService service, FakeSite site, SyntheticLog log)

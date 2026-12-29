@@ -521,10 +521,14 @@ internal static class NativeUiTests
             void SetConflict(string? name)
             {
                 services.ActiveParser = name;
+                var frameThread = Environment.CurrentManagedThreadId;
+                services.PluginListThread = 0;
                 Set("nextConflictCheck", 0L);
                 Draw("CheckActiveParsers");
                 var operations = (List<Task>)Field("backgroundOperations").GetValue(plugin)!;
                 Task.WhenAll(operations.ToArray()).WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+                if (services.PluginListThread == 0 || services.PluginListThread == frameThread)
+                    throw new Exception("Parser polling must query installed plugins off the framework thread.");
                 if ((string?)Field("conflictingParser").GetValue(plugin) != name)
                     throw new Exception("Active parser identity did not follow the plugin list.");
             }
@@ -774,6 +778,7 @@ internal sealed class UiFixtureServices(DirectoryInfo directory, PluginConfigura
     internal object PluginConfig { get; set; } = config;
     internal Func<uint, ISharedImmediateTexture>? GameIcon { get; set; }
     internal string? ActiveParser { get; set; }
+    internal int PluginListThread { get; set; }
     private readonly Dictionary<Type, object> services = new();
     internal object Get(Type type)
     {
@@ -801,6 +806,7 @@ internal sealed class UiFixtureServices(DirectoryInfo directory, PluginConfigura
             case "SavePluginConfig": Saves++; return null;
             case "get_InstalledPlugins":
             {
+                PluginListThread = Environment.CurrentManagedThreadId;
                 var element = type.GenericTypeArguments.Single();
                 var parsers = Array.CreateInstance(element, ActiveParser == null ? 0 : 1);
                 if (ActiveParser == null) return parsers;
