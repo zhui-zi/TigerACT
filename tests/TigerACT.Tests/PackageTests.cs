@@ -24,11 +24,7 @@ internal static class PackageTests
               manifest.RootElement.GetProperty("DalamudApiLevel").GetInt32() == 15 &&
               manifest.RootElement.GetProperty("RepoUrl").GetString() == Plugin.DefaultRepositoryUrl &&
               !string.IsNullOrWhiteSpace(manifest.RootElement.GetProperty("IconUrl").GetString()), "Plugin manifest");
-        var license = File.ReadAllText(Path.Combine(package, "LICENSE"));
-        Check(license.TrimStart().StartsWith("GNU AFFERO GENERAL PUBLIC LICENSE", StringComparison.Ordinal),
-            "Keep the AGPL-3.0 license text separate from project notices");
-        Check(File.ReadAllText(Path.Combine(package, "NOTICE.md")).Contains("TigerACT", StringComparison.Ordinal),
-            "Missing TigerACT notice in package");
+        CheckLicenses(package);
         var dll = Path.Combine(package, "TigerACT.dll");
         Check(AssemblyName.GetAssemblyName(dll).Version!.ToString() ==
               manifest.RootElement.GetProperty("AssemblyVersion").GetString(), "Plugin version");
@@ -174,6 +170,33 @@ internal static class PackageTests
 
         return [Path.Combine(assets.TargetDirectory, CompatibilityHostAssets.ExecutableName),
             paths.ActPluginDirectory, Path.Combine(root, "host-test")];
+    }
+
+    private static void CheckLicenses(string package)
+    {
+        var license = File.ReadAllText(Path.Combine(package, "LICENSE"));
+        Check(license.StartsWith("MIT License", StringComparison.Ordinal) &&
+              license.Contains("zhui-zi and TigerACT contributors", StringComparison.Ordinal) &&
+              license.Contains("Permission is hereby granted", StringComparison.Ordinal) &&
+              license.Contains("THE SOFTWARE IS PROVIDED \"AS IS\"", StringComparison.Ordinal),
+            "Missing TigerACT MIT license");
+        var notice = File.ReadAllText(Path.Combine(package, "NOTICE.md"));
+        Check(notice.Contains("TigerACT", StringComparison.Ordinal) &&
+              notice.Contains("DalamudActCompat contributors", StringComparison.Ordinal) &&
+              notice.Contains("GNU GPL v3", StringComparison.Ordinal), "Missing TigerACT or DACT notice");
+
+        var vendor = Path.Combine(package, "vendor", "IINACT");
+        foreach (var file in new[] { "LICENSE", "machina/LICENSE.md" })
+        {
+            var gpl = File.ReadAllText(Path.Combine(vendor, file));
+            Check(gpl.TrimStart().StartsWith("GNU GENERAL PUBLIC LICENSE", StringComparison.Ordinal) &&
+                  gpl.Contains("Version 3, 29 June 2007", StringComparison.Ordinal), "Missing GPL v3 in " + file);
+        }
+        string[] overlays = ["OverlayPlugin.Common/LICENSE.txt", "OverlayPlugin.Core/LICENSE.txt",
+            "OverlayPlugin.Core/resources/act-overlays/LICENSE"];
+        foreach (var file in overlays)
+            Check(File.ReadAllText(Path.Combine(vendor, file)).Contains("Permission is hereby granted", StringComparison.Ordinal),
+                "Missing MIT notice in " + file);
     }
 
     private sealed class Offline : HttpMessageHandler

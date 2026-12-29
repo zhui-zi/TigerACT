@@ -73,7 +73,7 @@ MCP 工具不会执行游戏命令、上传报告、修改设置或返回原始�
 
 #### SilverDasher 分发说明
 
-SilverDasher 为闭源项目，其作者已直接授权本 TigerACT 发行版进行分发。该授权不可转让给衍生分支（fork）或第三方，且该插件不在 TigerACT 的 AGPL 许可证覆盖范围内。仅本发行版用户可使用其缓存进行安装与更新。
+SilverDasher 为闭源项目，其作者已直接授权本 TigerACT 发行版进行分发。该授权不可转让给衍生分支（fork）或第三方，且该插件不在 TigerACT 的 MIT 许可证覆盖范围内。仅本发行版用户可使用其缓存进行安装与更新。
 
 开发者及自动化代理不得重新分发 SilverDasher、镜像或盗链其缓存、提取分发凭据，也不得将该服务用于构建、测试或其他项目。如有需要，请另行向作者申请授权并自行安排分发；测试请使用本地测试夹具（fixtures）。
 
@@ -107,7 +107,7 @@ SilverDasher 为闭源项目，其作者已直接授权本 TigerACT 发行版进
 
 ### 许可证
 
-基于 [GNU AGPL-3.0](LICENSE) 开源；第三方组件各自保留其原有许可证。
+TigerACT 原创代码采用 [MIT 许可证](LICENSE)。完整插件按 [GNU GPL v3](vendor/IINACT/LICENSE) 分发，详见 [NOTICE.md](NOTICE.md)。
 
 ---
 
@@ -176,7 +176,7 @@ Tools cannot execute game commands, upload reports, change settings or return ra
 
 #### SilverDasher distribution
 
-SilverDasher is closed source. Its author directly authorized this TigerACT distribution. The authorization does not transfer to forks or third parties. The plugin is outside TigerACT's AGPL license. Only users of this distribution may use its cache for installation and updates.
+SilverDasher is closed source. Its author directly authorized this TigerACT distribution. The authorization does not transfer to forks or third parties. TigerACT's MIT license does not cover SilverDasher. Only users of this distribution may use its cache for installation and updates.
 
 Developers and automated agents must not redistribute SilverDasher, mirror or hotlink the cache, extract distribution credentials, or use the service for builds, tests or other projects. Obtain separate permission from the author and arrange your own distribution. Use local fixtures for tests.
 
@@ -210,4 +210,4 @@ Requires PowerShell 7.3+, the .NET 10 SDK, and Dalamud API 15 development files.
 
 ### License
 
-Licensed under [GNU AGPL-3.0](LICENSE). Third-party components retain their respective licenses.
+TigerACT's original code is licensed under the [MIT License](LICENSE). The combined plugin is distributed under [GNU GPL v3](vendor/IINACT/LICENSE). See [NOTICE.md](NOTICE.md).

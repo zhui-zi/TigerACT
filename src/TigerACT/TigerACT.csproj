@@ -39,6 +39,11 @@
     <Content Include="../../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../NOTICE.md" Link="NOTICE.md" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../vendor/IINACT/LICENSE" Link="vendor/IINACT/LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../vendor/IINACT/machina/LICENSE.md" Link="vendor/IINACT/machina/LICENSE.md" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../vendor/IINACT/OverlayPlugin.Common/LICENSE.txt" Link="vendor/IINACT/OverlayPlugin.Common/LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../vendor/IINACT/OverlayPlugin.Core/LICENSE.txt" Link="vendor/IINACT/OverlayPlugin.Core/LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../vendor/IINACT/OverlayPlugin.Core/resources/act-overlays/LICENSE" Link="vendor/IINACT/OverlayPlugin.Core/resources/act-overlays/LICENSE" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <Target Name="CopyCompatibilityHost" BeforeTargets="DefaultDalamudPackagerDebug;DefaultDalamudPackagerRelease">
