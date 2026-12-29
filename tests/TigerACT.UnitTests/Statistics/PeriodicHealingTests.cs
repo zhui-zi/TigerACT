@@ -73,6 +73,28 @@ public sealed class PeriodicHealingTests
     }
 
     [Fact]
+    public void ClearWithoutCombatEndDoesNotAbsorbAnotherPullOrLateHeals()
+    {
+        var pulls = NetworkLogImporter.ImportLines([
+            $"01|{At(0):O}|123|Duty",
+            $"03|{At(0):O}|{Tank}|25|64|00000000",
+            $"03|{At(0):O}|{Mage}|18|64|00000000",
+            $"260|{At(1):O}|1|1", Pull(2), Regen(3),
+            $"33|{At(4):O}|80000001|40000003", Tick(5), Pull(6), Tick(7),
+            $"260|{At(8):O}|1|0", Regen(9), $"33|{At(10):O}|80000001|40000003",
+            Tick(11), Tick(22),
+        ], dutyDamageTerritories: new HashSet<uint> { 0x123 }).Encounters;
+        Assert.Equal(2, pulls.Count);
+        Assert.All(pulls, pull =>
+        {
+            Assert.Equal(ImportedLogOutcome.Cleared, pull.Outcome);
+            Assert.Equal(701, pull.Snapshot.Combatants.Sum(p => p.TotalHealing));
+        });
+        Assert.Equal(At(4), pulls[0].Snapshot.EndTime);
+        Assert.Equal(At(10), pulls[1].Snapshot.EndTime);
+    }
+
+    [Fact]
     public void CombinedTickSplitsByPotencyWithoutLosingHealingOrOverheal()
     {
         var fight = Assert.Single(Import(Pull(1), Regen(2),

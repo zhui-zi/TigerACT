@@ -630,9 +630,13 @@ public sealed class LogReplayController : IDisposable
         }
 
         public ActEncounterSnapshot? BuildSnapshot(DateTimeOffset currentTime, bool isActive)
-            => builder is { HasMeaningfulCombat: true }
-                ? builder.BuildLivePreviewSnapshot(currentTime, isActive)
-                : null;
+        {
+            if (builder is not { HasMeaningfulCombat: true }) return null;
+            // The imported damage clock can stop before the final healing lines.
+            if (encounter.Snapshot.EndTime is { } end && (!isActive || currentTime > end))
+                currentTime = end;
+            return builder.BuildLivePreviewSnapshot(currentTime, isActive);
+        }
 
     }
 }

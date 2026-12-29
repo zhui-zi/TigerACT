@@ -34,7 +34,10 @@ internal static class DutyAccountingTests
 
             void Check(string step, ActEncounterSnapshot result)
             {
-                if (step != "import") LocalLogTest.VerifyDamage(pull.Snapshot, result, $"{name}/{step}");
+                if (step != "import") LocalLogTest.VerifyAccounting(pull.Snapshot, result, $"{name}/{step}");
+                if (name == "healing-after-clear" &&
+                    (pull.Outcome != ImportedLogOutcome.Cleared || result.CombatDuration != TimeSpan.FromSeconds(2)))
+                    failures.Add($"{step} extended damage time or lost the duty clear.");
                 if (name == "alliance-list")
                 {
                     var snapshot = TigerACT.Parser.ActEncounterMapper.Map(result);
@@ -65,10 +68,16 @@ internal static class DutyAccountingTests
         damage.SetPeriodicEffects(effects);
         var details = new EncounterDetailTracker();
         var started = false;
+        var inCombat = false;
         foreach (var raw in lines)
         {
             if (!NetworkLogImporter.TryParseLogLineHeader(raw, out var type, out var at, out var fields)) continue;
-            if (type == "33") break;
+            if (type == "260")
+            {
+                if (fields[2] == "0" && fields[3] == "0") break;
+                inCombat = fields[2] == "1";
+            }
+            if (type == "33" && (!inCombat || fields[3] != "40000003")) break;
             if (type == "03" && fields[2] == "10000002") observed = [Player, Other];
             if (type == "11") party = fields[3..^1].Contains("10000002") ? observed : [Player];
             if (type == "38" && !damage.NeedsStatusList(at))
@@ -79,7 +88,7 @@ internal static class DutyAccountingTests
             var line = new ParsedLogLine(at, fields);
             damage.Observe(line, observed);
             details.Observe(line, observed);
-            if (started || type is not ("21" or "22")) continue;
+            if (started || line.Action is not { Hits.IsEmpty: false }) continue;
             damage.StartEncounter(observed);
             details.StartEncounter(observed);
             started = true;
@@ -123,6 +132,20 @@ internal static class DutyAccountingTests
                 $"03|{amount:X4}0000|{heal}|0|0|0|0|0|0|0|0|0|0|0|0|" +
                 $"{hp}|1000|10000|10000|||0|0|0|0|1000|1000|10000|10000|||0|0|0|0|{second:X8}|0|1|{owner}|1|8D|8D|0.60|0|deadbeef";
         }
+
+        string Combat(double second, int value) => $"260|{t.AddSeconds(second):O}|{value}|0|1|0|deadbeef";
+        string Heal(double second) => $"21|{t.AddSeconds(second):O}|10000001|Alice|87|Cure|10000001|Alice|04|00640000";
+        string Regen(double second) =>
+            $"24|{t.AddSeconds(second):O}|10000001|Alice|HoT|9E|32|900|1000|10000|10000|||0|0|0|0|10000001|Alice|0|1000|10000";
+        yield return new("healing-before-hit", [.. header, Heal(0.5), Heal(1.6), Hit(3, 100, 200),
+            Combat(3.05, 1), Result(3, 100)], 100, 100);
+        yield return new("healing-repeat-zone", [.. header, Hit(1, 100, 200), Combat(1.05, 1), Result(1, 100),
+            $"01|{t.AddSeconds(5):O}|4D6|Duty|deadbeef", Regen(6), Regen(9), Combat(10, 0), Regen(12)], 100, 100);
+        yield return new("healing-after-clear", [.. header, Hit(1, 100, 200), Combat(1.05, 1), Result(1, 100),
+            $"33|{t.AddSeconds(3):O}|80000001|40000003|00|0|0|0|deadbeef", Heal(4), Regen(5), Regen(8),
+            Combat(8.2, 0), Regen(11)], 100, 200);
+        yield return new("healing-wipe", [.. header, Hit(1, 100, 200), Combat(1.05, 1), Result(1, 100),
+            Regen(2), $"33|{t.AddSeconds(3):O}|80000001|40000005|00|0|0|0|deadbeef", Heal(4), Combat(6, 0)], 100, 50);
 
         yield return new("owner-companion", [.. header, Spawn("23"), Hit(1, 100, 200), Result(1, 100),
             Hit(2, 80, 100, true), Result(2, 20), Hit(3, 120, 100), Result(3, 0)], 120, 0);

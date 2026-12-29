@@ -249,6 +249,8 @@ public static class NetworkLogImporter
         private readonly List<OpeningLine> opening = [];
         private readonly Queue<(int Number, DateTimeOffset Time, string[] Fields)> preCombatHeals = [];
         private bool IsDuty => dutyDamageTerritories?.Contains(currentTerritoryId) == true;
+        private bool dutyInCombat;
+        private DateTimeOffset? clearedAt;
 
         private readonly record struct OpeningLine(int Number, DateTimeOffset Time, string Raw, string[] Fields);
 
@@ -344,9 +346,24 @@ public static class NetworkLogImporter
         private void ProcessParsed(int lineNumber, DateTimeOffset timestamp, string rawLine, string[] fields)
         {
             var type = fields[0].Trim();
+            // ACT can stay in combat for several seconds after a clear. Stop at a new
+            // attack or a bounded timeout if the combat-end line is missing.
+            if (clearedAt is { } clear &&
+                (timestamp - clear > TimeSpan.FromSeconds(10) || IsMeaningfulCombatTrigger(type, fields)))
+                FinalizeActive(clear, lineNumber - 1, ImportedLogOutcome.Cleared);
+
             switch (type)
             {
                 case "01":
+                    if (dutyInCombat && active is not null && clearedAt is null && fields.Length >= 4 &&
+                        uint.TryParse(fields[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var zone) &&
+                        zone == currentTerritoryId && timestamp - active.LastCombatTime <= IdleEncounterSplitGap)
+                    {
+                        // An in-duty teleport can repeat ChangeZone without ending combat.
+                        lastZoneLine = rawLine;
+                        active.AdvanceLineNumber(lineNumber);
+                        break;
+                    }
                     FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown);
                     prePullRegens.Clear();
                     periodicDamage.Reset();
@@ -398,6 +415,11 @@ public static class NetworkLogImporter
                             periodicDamage.Reset();
                             active?.ObserveFields(timestamp, fields, lineNumber);
                             var outcome = command == "40000003" ? ImportedLogOutcome.Cleared : ImportedLogOutcome.Wipe;
+                            if (outcome == ImportedLogOutcome.Cleared && dutyInCombat && active is not null)
+                            {
+                                clearedAt ??= timestamp;
+                                return;
+                            }
                             FinalizeActive(timestamp, lineNumber, outcome);
                             return;
                         }
@@ -418,17 +440,10 @@ public static class NetworkLogImporter
                         FinalizeActive(timestamp, lineNumber, ImportedLogOutcome.Unknown);
                         return;
                     }
-                    if (active is null && IsDuty && fields.Length >= 4 && fields[2] == "1")
+                    if (IsDuty && fields.Length >= 4 && fields[2] == "1")
                     {
-                        // Combat can begin with healing, several seconds before the first damaging hit.
-                        TrimHeals(timestamp);
-                        var first = preCombatHeals.TryPeek(out var heal) ? heal.Number : lineNumber;
-                        active = BeginEncounter(timestamp, first);
-                        while (preCombatHeals.TryDequeue(out var item))
-                        {
-                            CaptureParticipants(item.Fields[0], item.Fields);
-                            active.ObserveFields(item.Time, item.Fields, item.Number);
-                        }
+                        dutyInCombat = true;
+                        active ??= BeginEncounter(timestamp, lineNumber);
                     }
                     active?.ObserveFields(timestamp, fields, lineNumber);
                     break;
@@ -496,7 +511,6 @@ public static class NetworkLogImporter
                     return;
                 }
 
-                preCombatHeals.Clear();
                 active = BeginEncounter(timestamp, lineNumber);
             }
 
@@ -520,17 +534,25 @@ public static class NetworkLogImporter
 
         private ActiveEncounterBuilder BeginEncounter(DateTimeOffset timestamp, int lineNumber)
         {
+            // The first hit and the combat flag can arrive in either order.
+            TrimHeals(timestamp);
+            if (preCombatHeals.TryPeek(out var heal)) lineNumber = heal.Number;
             var builder = new ActiveEncounterBuilder(sourceIdentity, nextEncounterIndex, currentTerritoryId,
                 currentZoneName, timestamp, lineNumber, CaptureContextHeaderLines(timestamp), roster,
                 resolveStatusName, isLimitBreakAction, useConfirmedDamage: IsDuty);
             prePullRegens.Clear();
+            while (preCombatHeals.TryDequeue(out var item))
+            {
+                CaptureParticipants(item.Fields[0], item.Fields);
+                builder.ObserveFields(item.Time, item.Fields, item.Number);
+            }
             return builder;
         }
 
         private void TrimHeals(DateTimeOffset timestamp)
         {
             while (preCombatHeals.TryPeek(out var item) &&
-                   (timestamp - item.Time > TimeSpan.FromSeconds(2) || preCombatHeals.Count >= 1024))
+                   (timestamp - item.Time > EncounterDetailTracker.PreEncounterRawLineLifetime || preCombatHeals.Count >= 1024))
                 preCombatHeals.Dequeue();
         }
 
@@ -663,6 +685,14 @@ public static class NetworkLogImporter
 
         private void FinalizeActive(DateTimeOffset endTime, int endLineNumber, ImportedLogOutcome outcome)
         {
+            dutyInCombat = false;
+            if (clearedAt is { } clear)
+            {
+                // Keep the healing lines in exports without extending the damage clock.
+                endTime = clear;
+                outcome = ImportedLogOutcome.Cleared;
+                clearedAt = null;
+            }
             preCombatHeals.Clear();
             periodicDamage.Effects.ClearPending();
             if (active is null)

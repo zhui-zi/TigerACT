@@ -10,7 +10,7 @@ namespace TigerACT.ActRuntime;
 /// </summary>
 internal sealed class EncounterDetailTracker
 {
-    private static readonly TimeSpan PreEncounterRawLineLifetime = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan PreEncounterRawLineLifetime = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan DeathRecapWindow = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DeathDeduplicationWindow = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan PendingEffectResultLifetime = TimeSpan.FromSeconds(4);
