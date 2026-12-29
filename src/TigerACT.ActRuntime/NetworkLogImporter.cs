@@ -250,7 +250,6 @@ public static class NetworkLogImporter
         private readonly Queue<OpeningLine> preCombatHeals = [];
         private bool IsDuty => dutyDamageTerritories?.Contains(currentTerritoryId) == true;
         private bool dutyInCombat;
-        private DateTimeOffset? clearedAt;
 
         private readonly record struct OpeningLine(int Number, DateTimeOffset Time, string Raw, string[] Fields);
 
@@ -348,14 +347,14 @@ public static class NetworkLogImporter
             var type = fields[0].Trim();
             // ACT can stay in combat for several seconds after a clear. Stop at a new
             // attack or a bounded timeout if the combat-end line is missing.
-            if (clearedAt is { } clear &&
+            if (active?.ClearedAt is { } clear &&
                 (timestamp - clear > TimeSpan.FromSeconds(10) || IsMeaningfulCombatTrigger(type, fields)))
                 FinalizeActive(clear, lineNumber - 1, ImportedLogOutcome.Cleared);
 
             switch (type)
             {
                 case "01":
-                    if (dutyInCombat && active is not null && clearedAt is null && fields.Length >= 4 &&
+                    if (dutyInCombat && active is { ClearedAt: null } && fields.Length >= 4 &&
                         uint.TryParse(fields[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var zone) &&
                         zone == currentTerritoryId && timestamp - active.LastCombatTime <= IdleEncounterSplitGap)
                     {
@@ -415,11 +414,7 @@ public static class NetworkLogImporter
                             periodicDamage.Reset();
                             active?.ObserveFields(timestamp, fields, lineNumber);
                             var outcome = command == "40000003" ? ImportedLogOutcome.Cleared : ImportedLogOutcome.Wipe;
-                            if (outcome == ImportedLogOutcome.Cleared && dutyInCombat && active is not null)
-                            {
-                                clearedAt ??= timestamp;
-                                return;
-                            }
+                            if (outcome == ImportedLogOutcome.Cleared && dutyInCombat && active is not null) return;
                             FinalizeActive(timestamp, lineNumber, outcome);
                             return;
                         }
@@ -437,7 +432,7 @@ public static class NetworkLogImporter
                         fields[3].Trim() == "0")
                     {
                         active?.ObserveFields(timestamp, fields, lineNumber);
-                        FinalizeActive(timestamp, lineNumber, ImportedLogOutcome.Unknown);
+                        FinalizeActive(timestamp, lineNumber, ImportedLogOutcome.Unknown, combatEnded: true);
                         return;
                     }
                     if (IsDuty && fields.Length >= 4 && fields[2] == "1")
@@ -690,15 +685,15 @@ public static class NetworkLogImporter
             if (actorAddLineById.TryGetValue(id, out var header)) headers.Add(header);
         }
 
-        private void FinalizeActive(DateTimeOffset endTime, int endLineNumber, ImportedLogOutcome outcome)
+        private void FinalizeActive(DateTimeOffset endTime, int endLineNumber, ImportedLogOutcome outcome,
+            bool combatEnded = false)
         {
             dutyInCombat = false;
-            if (clearedAt is { } clear)
+            if (active?.ClearedAt is { } clear)
             {
-                // Keep the healing lines in exports without extending the damage clock.
-                endTime = clear;
+                // Only a combat-end signal can extend elapsed time beyond a clear.
+                if (!combatEnded || endTime < clear) endTime = clear;
                 outcome = ImportedLogOutcome.Cleared;
-                clearedAt = null;
             }
             preCombatHeals.Clear();
             periodicDamage.Effects.ClearPending();
@@ -890,6 +885,7 @@ public static class NetworkLogImporter
         public int LastCombatLineNumber => lastCombatLineNumber;
         public int LastLineNumber => lastLineNumber;
         public bool HasMeaningfulCombat => hasMeaningfulCombat;
+        internal DateTimeOffset? ClearedAt { get; private set; }
 
         public void RefreshContext()
         {
@@ -909,6 +905,8 @@ public static class NetworkLogImporter
         public void ObserveFields(DateTimeOffset timestamp, string[] fields, int lineNumber)
         {
             AdvanceLineNumber(lineNumber);
+            if (fields.Length >= 4 && fields[0] == "33" && fields[3].Trim() == "40000003")
+                ClearedAt ??= timestamp;
 
             var line = new ParsedLogLine(timestamp, fields);
             if (fields.Length >= 2 && fields[0] is "21" or "22" or "24" or "25")
@@ -1175,7 +1173,9 @@ public static class NetworkLogImporter
 
         private ActEncounterSnapshot BuildSnapshotCore(DateTimeOffset endTime, bool isActive)
         {
-            var duration = endTime - firstCombatTime;
+            // HPS uses elapsed time. Damage rates stop at the clear even if healing continues.
+            var damageEnd = ClearedAt is { } clear && clear < endTime ? clear : endTime;
+            var duration = damageEnd - firstCombatTime;
             if (duration < TimeSpan.FromSeconds(1))
             {
                 duration = TimeSpan.FromSeconds(1);
@@ -1240,7 +1240,7 @@ public static class NetworkLogImporter
                 enemyName,
                 combatants)
             {
-                TimeAnchor = isActive ? EncounterTimeAnchor.Frozen(firstCombatTime + duration) : null,
+                TimeAnchor = isActive ? EncounterTimeAnchor.Frozen(endTime > damageEnd ? endTime : firstCombatTime + duration) : null,
                 CombatDuration = duration,
                 EncounterMode = territoryId > 0 ? EncounterMode.DutyAttempt : EncounterMode.OpenWorld,
                 TerritoryId = territoryId,

@@ -36,8 +36,9 @@ internal static class DutyAccountingTests
             {
                 if (step != "import") LocalLogTest.VerifyAccounting(pull.Snapshot, result, $"{name}/{step}");
                 if (name == "healing-after-clear" &&
-                    (pull.Outcome != ImportedLogOutcome.Cleared || result.CombatDuration != TimeSpan.FromSeconds(2)))
-                    failures.Add($"{step} extended damage time or lost the duty clear.");
+                    (pull.Outcome != ImportedLogOutcome.Cleared || result.CombatDuration != TimeSpan.FromSeconds(2) ||
+                     result.StartTime != Start.AddSeconds(1) || result.EndTime != Start.AddSeconds(8.2)))
+                    failures.Add($"{step} mixed elapsed and damage time: {result.StartTime:O} to {result.EndTime:O}, {result.CombatDuration}.");
                 if (name == "alliance-list")
                 {
                     var snapshot = TigerACT.Parser.ActEncounterMapper.Map(result);
