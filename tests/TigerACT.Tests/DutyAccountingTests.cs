@@ -139,6 +139,13 @@ internal static class DutyAccountingTests
             $"24|{t.AddSeconds(second):O}|10000001|Alice|HoT|9E|32|900|1000|10000|10000|||0|0|0|0|10000001|Alice|0|1000|10000";
         yield return new("healing-before-hit", [.. header, Heal(0.5), Heal(1.6), Hit(3, 100, 200),
             Combat(3.05, 1), Result(3, 100)], 100, 100);
+        var petRegen = $"26|{t:O}|9E|Regen|15.00|10000001|Alice|40000011|Helper|00";
+        var petTick = $"24|{t.AddSeconds(2):O}|40000011|Helper|HoT|0|32|900|1000|10000|10000|||0|0|0|0|E0000000||0|0|0";
+        yield return new("healing-pet-regen", [.. header, Spawn("00"), petRegen, Heal(1.6), petTick,
+            Hit(3, 100, 200), Result(3, 100)], 100, 150);
+        yield return new("healing-removed-before-hit", [.. header, Spawn("00"), petRegen, petTick,
+            $"30|{t.AddSeconds(2.1):O}|9E|Regen|0|10000001|Alice|40000011|Helper|00",
+            Hit(3, 100, 200), Result(3, 100)], 100, 50);
         yield return new("healing-repeat-zone", [.. header, Hit(1, 100, 200), Combat(1.05, 1), Result(1, 100),
             $"01|{t.AddSeconds(5):O}|4D6|Duty|deadbeef", Regen(6), Regen(9), Combat(10, 0), Regen(12)], 100, 100);
         yield return new("healing-after-clear", [.. header, Hit(1, 100, 200), Combat(1.05, 1), Result(1, 100),

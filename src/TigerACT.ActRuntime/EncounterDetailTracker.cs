@@ -123,7 +123,7 @@ internal sealed class EncounterDetailTracker
 
     internal bool Observe(in ParsedLogLine line, IReadOnlyList<ActPlayerIdentity> identities)
     {
-        var (timestamp, fields) = line;
+        var fields = line.Fields;
         // Every parsed line passes through here; only these types carry anything the details
         // use, and the rest must not pay for the lock and the identity refresh.
         if (fields.Length < 2 || fields[0] is not ("03" or "21" or "22" or "24" or "25" or "26" or "30" or "37"))
@@ -133,12 +133,7 @@ internal sealed class EncounterDetailTracker
 
         lock (syncRoot)
         {
-            if (fields[0] is "26" or "30")
-            {
-                regens.Observe(timestamp, fields);
-                return false;
-            }
-            UpdateTrackedIdentitiesUnsafe(identities);
+            if (fields[0] is not ("26" or "30")) UpdateTrackedIdentitiesUnsafe(identities);
             if (fields[0] == "03")
             {
                 owners.ObserveSpawn(fields);
@@ -147,7 +142,7 @@ internal sealed class EncounterDetailTracker
 
             if (!encounterActive)
             {
-                line.Buffer(preEncounterRawLines, PreEncounterRawLineLifetime);
+                line.Buffer(preEncounterRawLines, PreEncounterRawLineLifetime, regens);
                 return false;
             }
 
@@ -505,6 +500,10 @@ internal sealed class EncounterDetailTracker
                 break;
             case "24":
                 ObservePeriodicEffectUnsafe(timestamp, fields);
+                break;
+            case "26":
+            case "30":
+                regens.Observe(timestamp, fields);
                 break;
             case "25":
                 regens.Observe(timestamp, fields);

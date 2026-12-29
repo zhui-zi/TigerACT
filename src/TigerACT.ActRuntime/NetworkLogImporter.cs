@@ -247,7 +247,7 @@ public static class NetworkLogImporter
         private List<string> headers = [];
         private int nextEncounterIndex = 1;
         private readonly List<OpeningLine> opening = [];
-        private readonly Queue<(int Number, DateTimeOffset Time, string[] Fields)> preCombatHeals = [];
+        private readonly Queue<OpeningLine> preCombatHeals = [];
         private bool IsDuty => dutyDamageTerritories?.Contains(currentTerritoryId) == true;
         private bool dutyInCombat;
         private DateTimeOffset? clearedAt;
@@ -502,11 +502,10 @@ public static class NetworkLogImporter
             {
                 if (!startsFight)
                 {
-                    if (type is "26" or "30" or "25") prePullRegens.Observe(timestamp, fields, rawLine);
-                    if (IsDuty && IsPlayerHealing(type, fields))
+                    if (type is "26" or "30" or "25" || IsDuty && IsHealing(type, fields))
                     {
+                        preCombatHeals.Enqueue(new(lineNumber, timestamp, rawLine, fields));
                         TrimHeals(timestamp);
-                        preCombatHeals.Enqueue((lineNumber, timestamp, fields));
                     }
                     return;
                 }
@@ -536,9 +535,10 @@ public static class NetworkLogImporter
         {
             // The first hit and the combat flag can arrive in either order.
             TrimHeals(timestamp);
-            if (preCombatHeals.TryPeek(out var heal)) lineNumber = heal.Number;
+            var (first, contextTime) = preCombatHeals.TryPeek(out var heal)
+                ? (heal.Number, heal.Time) : (lineNumber, timestamp);
             var builder = new ActiveEncounterBuilder(sourceIdentity, nextEncounterIndex, currentTerritoryId,
-                currentZoneName, timestamp, lineNumber, CaptureContextHeaderLines(timestamp), roster,
+                currentZoneName, timestamp, first, CaptureContextHeaderLines(contextTime), roster,
                 resolveStatusName, isLimitBreakAction, useConfirmedDamage: IsDuty);
             prePullRegens.Clear();
             while (preCombatHeals.TryDequeue(out var item))
@@ -551,15 +551,22 @@ public static class NetworkLogImporter
 
         private void TrimHeals(DateTimeOffset timestamp)
         {
+            // Preserve changes after the first buffered heal in wire order. Applying a
+            // later status removal first would orphan the preceding tick.
             while (preCombatHeals.TryPeek(out var item) &&
-                   (timestamp - item.Time > EncounterDetailTracker.PreEncounterRawLineLifetime || preCombatHeals.Count >= 1024))
+                   (item.Fields[0] is "26" or "30" or "25" ||
+                    timestamp - item.Time > EncounterDetailTracker.PreEncounterRawLineLifetime || preCombatHeals.Count > 1024))
+            {
                 preCombatHeals.Dequeue();
+                prePullRegens.Observe(item.Time, item.Fields, item.Raw);
+            }
         }
 
-        private bool IsPlayerHealing(string type, string[] fields)
+        private static bool IsHealing(string type, string[] fields)
         {
-            if (type == "24") return fields.Length > 6 && fields[4] == "HoT" && IsPlayerActorId(fields[2]);
-            if (type is not ("21" or "22") || fields.Length < 10 || !IsPlayerAction(fields)) return false;
+            // Only the detail tracker can resolve pooled heals on pets and other NPCs.
+            if (type == "24") return fields.Length >= 19 && fields[4] == "HoT";
+            if (type is not ("21" or "22") || fields.Length < 10) return false;
             for (var i = 8; i + 1 < Math.Min(24, fields.Length); i += 2)
                 if (FfxivActionEffectDecoder.TryDecodeHealing(fields[i], fields[i + 1], out var heal, out _, out _) && heal > 0)
                     return true;
