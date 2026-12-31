@@ -111,6 +111,8 @@ public sealed partial class ActPluginPackageInstaller
                 candidates = discoverEntryPoints(stagingDirectory);
                 manifest = CreateGenericManifest(stagingDirectory, candidates);
             }
+            if (userInitiated && IsSpecializedPluginId(manifest.Id))
+                throw new InvalidDataException("该插件标识由内置扩展保留，无法手动导入。");
             ValidateManifest(manifest, stagingDirectory);
             if (expectedPluginId is not null &&
                 !string.Equals(manifest.Id, expectedPluginId, StringComparison.OrdinalIgnoreCase))
@@ -376,6 +378,7 @@ public sealed partial class ActPluginPackageInstaller
         }
 
         var root = Path.GetFullPath(stagingDirectory) + Path.DirectorySeparatorChar;
+        var budget = new TigerACT.Infrastructure.Resources.ArchiveBudget(MaximumExpandedBytes);
         foreach (var entry in archive.Entries)
         {
             var destination = Path.GetFullPath(Path.Combine(stagingDirectory, entry.FullName));
@@ -391,7 +394,7 @@ public sealed partial class ActPluginPackageInstaller
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            entry.ExtractToFile(destination, overwrite: false);
+            budget.Extract(entry, destination);
         }
     }
 

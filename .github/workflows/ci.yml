@@ -1,0 +1,30 @@
+name: Windows checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Check release compatibility
+        shell: powershell
+        run: ./scripts/test-release.ps1
+      - name: Check scripts and vendor manifests
+        shell: pwsh
+        run: |
+          ./scripts/test-release.ps1
+          ./scripts/test-locks.ps1
+      - run: dotnet build src/TigerACT.Protocol -c Release
+      - run: dotnet build src/TigerACT.Mcp -c Release
+      - run: dotnet run --project tests/TigerACT.McpTests -c Release

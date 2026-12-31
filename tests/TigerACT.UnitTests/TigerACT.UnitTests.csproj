@@ -31,6 +31,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/TigerACT/TigerACT.csproj" />
+    <ProjectReference Include="../../src/TigerACT.Mcp/TigerACT.Mcp.csproj" Aliases="McpServer" />
     <ProjectReference Include="../../src/TigerACT.Host/TigerACT.Host.csproj" />
     <Compile Include="../TigerACT.Tests/HistoryFixture.cs" Link="Fixtures/HistoryFixture.cs" />
     <Compile Include="../TigerACT.Tests/SampleEncounterFactory.cs" Link="Fixtures/SampleEncounterFactory.cs" />

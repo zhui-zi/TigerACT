@@ -67,7 +67,6 @@ public sealed class FflogsRequestGuardTests
             var attempt = guard.Synchronize(settings);
             Assert.True(guard.CanRequest(attempt));
             Assert.True(guard.RecordFailure(attempt, error));
-            guard.RequestManualRetry();
             clock.Now = clock.Now.AddSeconds(seconds);
             Assert.Equal(clock.Now, guard.Failure?.RetryAt);
         }
@@ -76,6 +75,17 @@ public sealed class FflogsRequestGuardTests
         Assert.Equal(clock.Now.AddSeconds(30), guard.Failure?.RetryAt);
     }
 
+    [Fact]
+    public void ManualRetryClearsLocalNetworkDelay()
+    {
+        var guard = new FflogsRequestGuard(clock);
+        var attempt = guard.Synchronize(settings);
+        Assert.True(guard.RecordFailure(attempt, new(FflogsFailureKind.Network, "offline")));
+        Assert.False(guard.CanRequest(attempt));
+        guard.RequestManualRetry();
+        Assert.Null(guard.Failure);
+        Assert.True(guard.CanRequest(guard.Synchronize(settings)));
+    }
     [Fact]
     public void RejectedCredentialsPauseRequestsWithoutExposingResponseText()
     {

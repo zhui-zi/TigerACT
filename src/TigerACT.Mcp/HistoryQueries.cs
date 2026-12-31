@@ -3,16 +3,18 @@ using TigerACT.Protocol;
 
 namespace TigerACT.Mcp;
 
-internal sealed class HistoryQueries(string profileDirectory)
+internal sealed partial class HistoryQueries(string profileDirectory, LogQuery? logs = null)
 {
     public async Task<object> QueryAsync(string tool, JsonElement args, bool anonymize, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
         var list = tool is "list_encounters" or "get_progression";
-        var limit = args.TryGetProperty("limit", out var take) ? take.GetInt32() : list ? 10 : 20;
+        var timeline = tool == "get_fight_timeline";
+        var review = timeline || tool is "get_mitigation_coverage" or "get_raid_buff_alignment";
+        var limit = args.TryGetProperty("limit", out var take) ? take.GetInt32() : list ? 10 : timeline ? 100 : review ? 50 : 20;
         var offset = args.TryGetProperty("offset", out var skip) ? skip.GetInt32() : 0;
         uint? territory = args.TryGetProperty("territory_id", out var zone) ? zone.GetUInt32() : null;
-        if (limit is < 1 or > 100 || offset < 0 || territory == 0)
+        if (limit < 1 || limit > (timeline ? 200 : 100) || offset < 0 || territory == 0)
             throw new ArgumentException("Invalid page or territory.");
 
         if (tool == "get_progression")
@@ -26,7 +28,7 @@ internal sealed class HistoryQueries(string profileDirectory)
             id = value;
         }
         var player = args.TryGetProperty("player", out var filter) ? filter.GetString() : null;
-        return await EncountersAsync(tool, id, player, territory, offset, limit, anonymize, token).ConfigureAwait(false);
+        return await EncountersAsync(tool, id, player, territory, offset, limit, anonymize, args, token).ConfigureAwait(false);
     }
 
     private FileStream? Open(string name)
@@ -41,8 +43,10 @@ internal sealed class HistoryQueries(string profileDirectory)
     }
 
     private async Task<object> EncountersAsync(string tool, Guid? id, string? player, uint? territory,
-        int offset, int limit, bool anonymize, CancellationToken token)
+        int offset, int limit, bool anonymize, JsonElement args, CancellationToken token)
     {
+        var filter = args.TryGetProperty("filter", out var category) ? category.GetString() : "all";
+        var query = args.TryGetProperty("query", out var search) ? search.GetString() : null;
         using var file = Open("encounters.json");
         var rows = new List<(DateTimeOffset Start, object Summary)>();
         if (file != null)
@@ -53,8 +57,13 @@ internal sealed class HistoryQueries(string profileDirectory)
             {
                 if (entry is null) throw new JsonException();
                 // Duty folders contain pulls. A populated parent already merges its ACT fragments.
-                Fight[] pulls = entry is { SegmentRecords.Length: > 0, Combatants.Length: 0 }
-                    && entry.ParsedPlayers is not { Length: > 0 } ? entry.SegmentRecords : [entry];
+                var duty = entry.IsImportedDuty || entry is { SegmentRecords.Length: > 0, Combatants.Length: 0 }
+                    && entry.ParsedPlayers is not { Length: > 0 };
+                if (filter == "open_world" && duty || filter == "duty" && !duty) continue;
+                // Older clients can still hold the ID of a populated imported parent.
+                var parentRequested = id == entry.Id && entry.Combatants is { Length: > 0 };
+                Fight[] pulls = duty && !parentRequested && entry.SegmentRecords is { Length: > 0 }
+                    ? entry.SegmentRecords : [entry];
                 foreach (var pull in pulls)
                 {
                     token.ThrowIfCancellationRequested();
@@ -64,7 +73,13 @@ internal sealed class HistoryQueries(string profileDirectory)
                         throw new JsonException();
                     if (territory != null && (pull.TerritoryId ?? entry.TerritoryId) != territory) continue;
                     if (id != null && id != pull.Id) continue;
-                    var summary = Summary(pull, entry.TerritoryId, anonymize);
+                    if (tool is "get_fight_timeline" or "get_mitigation_coverage" or "get_raid_buff_alignment")
+                        return await Task.Run(() => Review(tool, pull, args, offset, limit, anonymize, token), token)
+                            .ConfigureAwait(false);
+                    var enemy = Enemy(pull, anonymize);
+                    if (query != null && pull.ZoneName?.Contains(query, StringComparison.OrdinalIgnoreCase) != true &&
+                        enemy?.Contains(query, StringComparison.OrdinalIgnoreCase) != true) continue;
+                    var summary = Summary(pull, entry.TerritoryId, enemy, duty);
                     if (id != null) return Details(tool, pull, summary, player, offset, limit, anonymize);
                     rows.Add((pull.StartTime, summary));
                 }
@@ -83,7 +98,20 @@ internal sealed class HistoryQueries(string profileDirectory)
     private static string? Actor(string? name, bool anonymize)
         => anonymize && !string.IsNullOrWhiteSpace(name) ? DataPrivacy.Alias(name) : name;
 
-    private static object Summary(Fight fight, uint? territory, bool anonymize)
+    private static bool Npc(string? id) => id?.Length == 8 && LogQuery.Id(id) >> 24 == 0x40;
+
+    private static string? Enemy(Fight fight, bool anonymous)
+    {
+        var name = fight.EnemyName;
+        if (!anonymous || string.IsNullOrEmpty(name)) return name;
+        bool Matches(string? actor) => actor?.Split('@')[0].Equals(name, StringComparison.OrdinalIgnoreCase) == true;
+        var knownPlayer = fight.Combatants.Concat(fight.ParsedPlayers ?? []).Any(p => !Npc(p.Id) && Matches(p.Name))
+            || fight.DeathEvents.Any(d => Matches(d.CombatantName) || d.RecapEvents?.Any(e =>
+                e.SourceId != null && LogQuery.Id(e.SourceId) >> 24 == 0x10 && Matches(e.SourceName)) == true);
+        return knownPlayer || DataPrivacy.PrivateLabel(name) ? DataPrivacy.Alias(name) : name;
+    }
+
+    private static object Summary(Fight fight, uint? territory, string? enemy, bool duty)
     {
         var duration = fight.CombatDuration is { TotalSeconds: > 0 } combat
             ? combat : (fight.EndTime ?? fight.StartTime) - fight.StartTime;
@@ -91,7 +119,7 @@ internal sealed class HistoryQueries(string profileDirectory)
         {
             encounter_id = fight.Id, territory_id = fight.TerritoryId ?? territory,
             zone = fight.ZoneName,
-            enemy = fight.EnemyName == fight.ZoneName ? fight.ZoneName : Actor(fight.EnemyName, anonymize),
+            enemy, duty,
             start_time = fight.StartTime, end_time = fight.EndTime,
             duration_seconds = Math.Max(0, duration.TotalSeconds),
             total_damage = fight.Combatants.Sum(p => p.TotalDamage),
@@ -107,14 +135,42 @@ internal sealed class HistoryQueries(string profileDirectory)
         var roster = fight.Combatants.Concat(fight.ParsedPlayers ?? [])
             .DistinctBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase);
-        var aliases = anonymize ? McpLiveProtocol.RosterAliases(roster.Values.Select(p => p.Name)) : null;
-        string? Name(string? name) => name is null ? null : aliases?.GetValueOrDefault(name) ?? Actor(name, anonymize);
+        var aliases = anonymize ? McpLiveProtocol.RosterAliases(roster.Values.Where(p => !Npc(p.Id)).Select(p => p.Name)) : null;
+        var enemy = Enemy(fight, anonymize);
+        string? Name(string? name, string? id = null)
+        {
+            if (!anonymize || string.IsNullOrEmpty(name)) return name;
+            if (aliases!.TryGetValue(name, out var alias)) return alias;
+            if ((Npc(id) || id == null && (name == enemy || roster.Values.Any(p => Npc(p.Id) && p.Name == name)))
+                && !DataPrivacy.PrivateLabel(name)) return name;
+            return DataPrivacy.Alias(name);
+        }
         if (tool == "get_encounter")
             return new
             {
                 encounter = summary,
                 combatants = fight.Combatants.Select(p => new
                 {
+                    adps = p.Adps,
+                    ndps = p.Ndps,
+                    ext_dps = p.ExtDps,
+                    effective_healing = p.EffectiveHealing,
+                    effective_hps = p.EHps,
+                    active_uptime_percent = p.ActiveUptimePercent,
+                    raid_buff_given = p.RaidBuffGivenDamage,
+                    raid_buff_received = p.RaidBuffReceivedDamage,
+                    damage_hits = p.DamageHits,
+                    critical_hits = p.CriticalHits,
+                    direct_hits = p.DirectHits,
+                    critical_direct_hits = p.CriticalDirectHits,
+                    highest_damage_action = p.HighestDamageAction,
+                    highest_damage = p.HighestDamage,
+                    party_group = p.PartyGroup,
+                    fflogs_percentile = p.FflogsPercentile,
+                    fflogs_metric = p.FflogsMetric,
+                    raid_buff_breakdown_truncated = p.RaidBuffBreakdown?.Length > 16,
+                    raid_buff_breakdown = (p.RaidBuffBreakdown ?? []).OrderByDescending(b => b.Damage).Take(16)
+                        .Select(b => new { status_id = b.StatusId, actor = Name(b.Actor), given = b.Given, damage = b.Damage }),
                     player = Name(p.Name), is_local_player = p.IsLocalPlayer, job = p.Job,
                     damage = p.TotalDamage, healing = p.TotalHealing, overheal = p.TotalOverheal,
                     damage_taken = p.TotalDamageTaken, deaths = p.Deaths, dps = p.Dps, enc_dps = p.EncDps, rdps = p.Rdps,
@@ -147,7 +203,8 @@ internal sealed class HistoryQueries(string profileDirectory)
                     events = d.RecapEvents?.Select(e => new
                     {
                         timestamp = e.Timestamp, kind = e.Kind == 1 ? "healing" : "damage",
-                        source = Name(e.SourceName), action = e.ActionName, amount = e.Amount, overheal = e.Overheal,
+                        source = Name(e.SourceName, e.SourceId), active_mitigations = e.ActiveMitigations ?? [],
+                        action = e.ActionName, amount = e.Amount, overheal = e.Overheal,
                         critical = e.IsCritical, direct = e.IsDirect, hp_after = e.TargetHpAfter, max_hp = e.TargetMaxHp,
                     }).ToArray(),
                 }).ToArray(),
@@ -188,6 +245,7 @@ internal sealed class HistoryQueries(string profileDirectory)
             throw new JsonException();
         var matches = attempts.Where(p => territory == null || p.TerritoryId == territory)
             .OrderByDescending(p => p.StartTime).ToArray();
+        var maxPhase = matches.Select(p => p.Phase).DefaultIfEmpty(1).Max();
         var page = matches.Skip(offset).Take(limit).ToArray();
         return new
         {
@@ -199,27 +257,54 @@ internal sealed class HistoryQueries(string profileDirectory)
                 boss_hp_fraction = p.BossHpFraction, first_death_seconds = p.FirstDeathSeconds,
                 cast_near_first_death = p.WipeCast,
             }).ToArray(),
-            page_wipe_points = page.Where(p => !p.Cleared).GroupBy(p => new
+            page_wipe_points = Wipes(page, 3),
+            all_wipe_points = Wipes(matches, int.MaxValue),
+            average_progress = matches.Length == 0 ? 0 : matches.Average(p => p.Cleared
+                ? maxPhase : p.Phase - Math.Clamp(p.BossHpFraction, 0, 1)),
+        };
+
+        static object Wipes(Attempt[] page, int take) =>
+            page.Where(p => !p.Cleared).GroupBy(p => new
             {
                 territory_id = p.TerritoryId, phase = p.Phase, cast_near_first_death = p.WipeCast,
                 boss = string.IsNullOrEmpty(p.WipeCast) ? p.Bosses.LastOrDefault() : null,
                 hp_bucket_percent = string.IsNullOrEmpty(p.WipeCast)
                     ? (int?)Math.Round(Math.Clamp(p.BossHpFraction, 0, 1) * 10) * 10 : null,
-            }).OrderByDescending(group => group.Count()).ThenByDescending(group => group.Key.phase).Take(3)
-                .Select(group => new { point = group.Key, count = group.Count() }).ToArray(),
-        };
+            }).OrderByDescending(group => group.Count()).ThenByDescending(group => group.Key.phase).Take(take)
+                .Select(group => new { point = group.Key, count = group.Count() }).ToArray();
     }
 
     // Read only the fields needed for queries. Never return persisted objects to a client.
     private sealed record Fight(Guid Id, DateTimeOffset StartTime, DateTimeOffset? EndTime, TimeSpan? CombatDuration,
         string ZoneName, string EnemyName, uint? TerritoryId, bool IsImported, Player[] Combatants,
-        Player[]? ParsedPlayers, Death[] DeathEvents, Skill[] ActionSummaries, Fight[]? SegmentRecords);
+        Player[]? ParsedPlayers, Death[] DeathEvents, Skill[] ActionSummaries, Fight[]? SegmentRecords, bool IsImportedDuty);
     private sealed record Player(string Id, string Name, string Job, bool IsLocalPlayer, long TotalDamage,
-        long TotalHealing, long TotalOverheal, long TotalDamageTaken, int Deaths, double Dps, double EncDps, double Rdps);
+        long TotalHealing, long TotalOverheal, long TotalDamageTaken, int Deaths, double Dps, double EncDps, double Rdps,
+        double Adps,
+        double Ndps,
+        double ExtDps,
+        double EHps,
+        double ActiveUptimePercent,
+        double RaidBuffGivenDamage,
+        double RaidBuffReceivedDamage,
+        int DamageHits,
+        int CriticalHits,
+        int DirectHits,
+        int CriticalDirectHits,
+        string? HighestDamageAction,
+        long HighestDamage,
+        int PartyGroup,
+        double? FflogsPercentile,
+        string? FflogsMetric,
+        Transfer[]? RaidBuffBreakdown)
+    {
+        public long EffectiveHealing => Math.Max(0, TotalHealing - Math.Max(0, TotalOverheal));
+    }
+    private sealed record Transfer(uint StatusId, string Actor, bool Given, double Damage);
     private sealed record Death(DateTimeOffset Timestamp, string CombatantId, string CombatantName,
         string? LastDamageSource, string? LastDamageAction, long LastDamageAmount, Recap[]? RecapEvents);
     private sealed record Recap(DateTimeOffset Timestamp, int Kind, string SourceName, string ActionName,
-        long Amount, long Overheal, bool IsCritical, bool IsDirect, long? TargetHpAfter, long? TargetMaxHp);
+        long Amount, long Overheal, bool IsCritical, bool IsDirect, long? TargetHpAfter, long? TargetMaxHp, string? SourceId, string[]? ActiveMitigations);
     private sealed record Skill(string CombatantId, string ActionName, int Kind, string CounterpartyName,
         int Uses, long TotalDamage, long TotalHealing, long TotalOverheal, int Crits, int DirectHits,
         int CriticalDirectHits, long MinAmount, long MaxAmount);

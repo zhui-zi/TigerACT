@@ -12,6 +12,16 @@ public sealed class HostMessageQueueTests
         => HostEnvelope.Create("test", sequence, type, HostMessagePriority.Data, sequence);
 
     [Fact]
+    public async Task FieldInstanceStaysBetweenLogBatches()
+    {
+        using var queue = new BoundedHostMessageQueue();
+        queue.TryEnqueue(Event(1));
+        queue.TryEnqueue(Event(2, HostMessageTypes.FieldInstance));
+        queue.TryEnqueue(Event(3));
+        foreach (var expected in new[] { 1, 2, 3 })
+            Assert.Equal(expected, (await queue.DequeueAsync(TestContext.Current.CancellationToken)).Sequence);
+    }
+    [Fact]
     public async Task SupersededAndExpiredCapturesNeverEncodeAndTheLatestPairKeepsItsWireFormat()
     {
         using var queue = new BoundedHostMessageQueue();
@@ -124,13 +134,14 @@ public sealed class HostMessageQueueTests
         Assert.Equal(0, queue.DataCount);
     }
 
-    [Fact]
-    public async Task DataOverflowPreservesExactlyOneZoneChange()
+    [Theory]
+    [InlineData(HostMessageTypes.ZoneChanged)]
+    [InlineData(HostMessageTypes.FieldInstance)]
+    public async Task DataOverflowPreservesOrderedState(string type)
     {
         using var queue = new BoundedHostMessageQueue();
         var session = Guid.NewGuid().ToString("N");
-        queue.TryEnqueue(HostEnvelope.Create(session, 1, HostMessageTypes.ZoneChanged, HostMessagePriority.Data,
-            new HostZoneEvent(1238, "Kept", DateTimeOffset.UnixEpoch)));
+        queue.TryEnqueue(Event(1, type));
         for (var index = 0; index < HostProtocol.DataQueueCapacity + 16; index++)
             queue.TryEnqueue(HostEnvelope.Create(session, index + 2, HostMessageTypes.LogBatch, HostMessagePriority.Data, new { index }));
 
@@ -138,7 +149,7 @@ public sealed class HostMessageQueueTests
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var zones = 0;
         while (queue.DataCount > 0)
-            if ((await queue.DequeueAsync(timeout.Token)).Type == HostMessageTypes.ZoneChanged) zones++;
+            if ((await queue.DequeueAsync(timeout.Token)).Type == type) zones++;
         Assert.Equal(1, zones);
     }
 

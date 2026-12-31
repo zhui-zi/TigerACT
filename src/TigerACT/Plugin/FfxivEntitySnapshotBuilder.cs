@@ -28,9 +28,10 @@ internal static class FfxivEntitySnapshotBuilder
         IPlayerState playerState,
         DateTimeOffset timestamp,
         out Dictionary<uint, HostFfxivCombatant> combatantsById,
-        List<ActPlayerIdentity>? nearby = null)
+        List<ActPlayerIdentity>? nearby = null, Dictionary<uint, int>? partyTypesBuffer = null)
     {
-        var partyTypes = BuildPartyTypes(partyList);
+        var partyTypes = partyTypesBuffer ?? new Dictionary<uint, int>();
+        FillPartyTypes(partyList, partyTypes);
         var currentPlayerId = NormalizeEntityId(
             objectTable.LocalPlayer?.EntityId ?? playerState.EntityId);
         combatantsById = new Dictionary<uint, HostFfxivCombatant>(Math.Max(16, objectTable.Length));
@@ -175,13 +176,6 @@ internal static class FfxivEntitySnapshotBuilder
             KeepStatusIds: keepStatuses);
     }
 
-    private static Dictionary<uint, int> BuildPartyTypes(IPartyList partyList)
-    {
-        var result = new Dictionary<uint, int>(partyList.Length);
-        FillPartyTypes(partyList, result);
-        return result;
-    }
-
     private static void FillPartyTypes(IPartyList partyList, Dictionary<uint, int> result)
     {
         result.Clear();
@@ -195,6 +189,9 @@ internal static class FfxivEntitySnapshotBuilder
 
             index++;
         }
+        if (!partyList.IsAlliance) return;
+        foreach (var (member, _) in PartyRosterReader.Read(partyList))
+            if (IsValidEntityId(member.EntityId)) result.TryAdd(member.EntityId, 2);
     }
 
     private static HostFfxivCombatant MapCombatant(
@@ -226,7 +223,7 @@ internal static class FfxivEntitySnapshotBuilder
         var nameId = character?.NameId ?? 0;
         var baseId = gameObject.BaseId;
         // Moving actors keep their names between full captures. A reused slot must read its own name.
-        var name = previous is { Name.Length: > 0 } && address == previous.Address &&
+        var name = previous is not null && address == previous.Address &&
                    nameId == previous.BNpcNameId && baseId == previous.BNpcId && previous.WorldId == homeWorldId
             ? previous.Name : gameObject.Name.TextValue;
         return new HostFfxivCombatant(
@@ -394,12 +391,7 @@ internal static class FfxivEntitySnapshotBuilder
             return false;
         }
 
-        // Only marshal SeString Name if the actor spawned with an empty name in the baseline.
-        if (previous.Name.Length == 0 && !string.IsNullOrEmpty(gameObject.Name.TextValue))
-        {
-            return false;
-        }
-
+        // Full snapshots refresh names that were empty at spawn.
         return true;
     }
 

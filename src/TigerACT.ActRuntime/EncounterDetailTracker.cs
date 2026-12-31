@@ -1,6 +1,7 @@
 using Advanced_Combat_Tracker;
 using System.Globalization;
 using static TigerACT.ActRuntime.ParsedLogLine;
+using static TigerACT.ActRuntime.DefenseCatalog;
 
 namespace TigerACT.ActRuntime;
 
@@ -22,6 +23,46 @@ internal sealed class EncounterDetailTracker
     private readonly Func<string, string, bool>? includeCombatEvent;
     private readonly Func<uint, string?>? resolveStatusName;
     private readonly Func<uint, string, bool>? isLimitBreakAction;
+    private readonly Dictionary<(string Target, string Source, uint Status), (string Name, bool Enemy, DateTimeOffset Until)> defenses = [];
+
+    private DateTimeOffset pruneDefensesAt;
+
+    private void ObserveDefense(DateTimeOffset time, string[] fields)
+    {
+        if (defenses.Count > 0 && time >= pruneDefensesAt)
+        {
+            foreach (var (key, value) in defenses)
+                if (value.Until <= time) defenses.Remove(key);
+            pruneDefensesAt = time.AddSeconds(5);
+        }
+        if (fields[0] == "25" && fields.Length > 2)
+        {
+            var victim = NormalizeActorId(fields[2]);
+            foreach (var key in defenses.Keys.Where(k => k.Target == victim).ToArray()) defenses.Remove(key);
+            return;
+        }
+        if (fields.Length < 9 || fields[0] is not ("26" or "30") ||
+            !uint.TryParse(fields[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var status)) return;
+        var id = (NormalizeActorId(fields[7]), NormalizeActorId(fields[5]), status);
+        defenses.Remove(id);
+        if (fields[0] == "30" || id.Item1.Length == 0) return;
+        var name = resolveStatusName?.Invoke(status) ?? fields[3];
+        if (!DefensiveStatuses.Contains(name) && !OffensiveDebuffs.Contains(name)) name = fields[3];
+        var enemy = OffensiveDebuffs.Contains(name);
+        if (!enemy && !DefensiveStatuses.Contains(name)) return;
+        if (!double.TryParse(fields[4], CultureInfo.InvariantCulture, out var duration) || duration is not (> 0 and < 86400)) return;
+        defenses[id] = (name, enemy, time.AddSeconds(duration));
+    }
+
+    private string[] Mitigations(DateTimeOffset time, string victim, string attacker)
+    {
+        List<string>? names = null;
+        foreach (var (key, effect) in defenses)
+            if (time < effect.Until && key.Target == (effect.Enemy ? attacker : victim))
+                (names ??= []).Add(effect.Name);
+        return names?.Distinct().ToArray() ?? [];
+    }
+
     private readonly PeriodicEffectTracker regens = PeriodicEffectTracker.Healing();
     private readonly ActorOwnership owners = new();
     private readonly Dictionary<string, ActPlayerIdentity> trackedByActorId = new(StringComparer.OrdinalIgnoreCase);
@@ -71,7 +112,7 @@ internal sealed class EncounterDetailTracker
         ArgumentNullException.ThrowIfNull(identities);
         lock (syncRoot)
         {
-            if (encounterActive) regens.Clear();
+            if (encounterActive) { regens.Clear(); defenses.Clear(); }
             ClearEncounterDataUnsafe();
             // Start each fight from the players around now; otherwise every player seen
             // since the parser started (a city full of them) stays registered all session.
@@ -95,6 +136,7 @@ internal sealed class EncounterDetailTracker
         {
             ClearEncounterDataUnsafe();
             regens.Clear();
+            defenses.Clear();
             preEncounterRawLines.Clear();
             encounterActive = false;
         }
@@ -106,6 +148,7 @@ internal sealed class EncounterDetailTracker
         {
             ClearEncounterDataUnsafe();
             regens.Clear();
+            defenses.Clear();
             preEncounterRawLines.Clear();
             owners.Clear();
             trackedByActorId.Clear();
@@ -142,7 +185,13 @@ internal sealed class EncounterDetailTracker
 
             if (!encounterActive)
             {
-                line.Buffer(preEncounterRawLines, PreEncounterRawLineLifetime, regens);
+                while (preEncounterRawLines.TryPeek(out var first) && line.Timestamp - first.Timestamp > PreEncounterRawLineLifetime)
+                {
+                    preEncounterRawLines.Dequeue();
+                    regens.Observe(first.Timestamp, first.Fields);
+                    ObserveDefense(first.Timestamp, first.Fields);
+                }
+                preEncounterRawLines.Enqueue(line);
                 return false;
             }
 
@@ -218,7 +267,7 @@ internal sealed class EncounterDetailTracker
                 {
                     RecordDeathUnsafe(
                         timestamp,
-                        victimIdentity.DisplayName,
+                        victimIdentity.CombatantId,
                         victimIdentity.DisplayName,
                         swing.Attacker,
                         NormalizeActionName(swing.AttackType, string.Empty));
@@ -271,7 +320,7 @@ internal sealed class EncounterDetailTracker
                     AddActionSampleUnsafe(
                         swingIncomingDamage,
                         new ActionBucketKey(
-                            victimIdentity.DisplayName,
+                            victimIdentity.CombatantId,
                             ActActionSummaryKind.IncomingDamage,
                             actionName,
                             sourceName),
@@ -284,7 +333,7 @@ internal sealed class EncounterDetailTracker
                     if (!observedRawIncomingDamage)
                     {
                         AddRecapEventUnsafe(
-                            victimIdentity.DisplayName,
+                            victimIdentity.CombatantId,
                             new MutableRecapEvent(
                                 timestamp,
                                 ActDeathRecapEventKind.Damage,
@@ -296,7 +345,7 @@ internal sealed class EncounterDetailTracker
                                 isDirectHit,
                                 targetHpAfter: null,
                                 targetMaxHp: null,
-                                sourceId: null));
+                                sourceId: null, Mitigations(timestamp, FormatActorId(victimIdentity.EntityId), "")));
                     }
                 }
                 return;
@@ -310,7 +359,7 @@ internal sealed class EncounterDetailTracker
                     AddActionSampleUnsafe(
                         swingOutgoingHealing,
                         new ActionBucketKey(
-                            attackerIdentity.DisplayName,
+                            attackerIdentity.CombatantId,
                             ActActionSummaryKind.OutgoingHealing,
                             actionName,
                             string.Empty),
@@ -328,7 +377,7 @@ internal sealed class EncounterDetailTracker
                     AddActionSampleUnsafe(
                         swingIncomingHealing,
                         new ActionBucketKey(
-                            victimIdentity.DisplayName,
+                            victimIdentity.CombatantId,
                             ActActionSummaryKind.IncomingHealing,
                             actionName,
                             healerLabel),
@@ -341,7 +390,7 @@ internal sealed class EncounterDetailTracker
                     if (rawHealingCount == 0)
                     {
                         AddRecapEventUnsafe(
-                            victimIdentity.DisplayName,
+                            victimIdentity.CombatantId,
                             new MutableRecapEvent(
                                 timestamp,
                                 ActDeathRecapEventKind.Healing,
@@ -353,7 +402,7 @@ internal sealed class EncounterDetailTracker
                                 isDirect: false,
                                 targetHpAfter: null,
                                 targetMaxHp: null,
-                                sourceId: attackerIdentity?.DisplayName));
+                                sourceId: attackerIdentity?.CombatantId));
                     }
                 }
             }
@@ -402,7 +451,7 @@ internal sealed class EncounterDetailTracker
             RegisterTrackedIdentityUnsafe(victim);
             RecordDeathUnsafe(
                 timestamp,
-                victim.DisplayName,
+                victim.CombatantId,
                 victim.DisplayName,
                 lastDamageSource: null,
                 lastDamageAction: null);
@@ -491,6 +540,7 @@ internal sealed class EncounterDetailTracker
     private void ObserveActiveRawLineUnsafe(in ParsedLogLine line)
     {
         var (timestamp, fields) = line;
+        ObserveDefense(timestamp, fields);
         PrunePendingEffectResultsUnsafe(timestamp);
         switch (fields[0])
         {
@@ -586,7 +636,7 @@ internal sealed class EncounterDetailTracker
                 effect.Amount, 0, true, effect.Critical, effect.DirectHit);
             var recap = new MutableRecapEvent(timestamp, ActDeathRecapEventKind.Damage,
                 attackerLabel, ability, effect.Amount, 0, effect.Critical, effect.DirectHit,
-                hp, maxHp, actor?.CombatantId);
+                hp, maxHp, actor?.CombatantId, Mitigations(timestamp, recipientId, sourceId));
             AddRecapEventUnsafe(recipient.CombatantId, recap);
             RegisterPendingEffectResultUnsafe(packetId, recipientId, recap);
         }
@@ -728,7 +778,7 @@ internal sealed class EncounterDetailTracker
                     isDirect: false,
                     hpAfter,
                     targetMaxHp,
-                    sourcePlayer?.CombatantId));
+                    sourcePlayer?.CombatantId, Mitigations(timestamp, targetId, sourceId)));
         }
     }
 
@@ -1192,7 +1242,7 @@ internal sealed class EncounterDetailTracker
         bool isDirect,
         long? targetHpAfter,
         long? targetMaxHp,
-        string? sourceId)
+        string? sourceId, string[]? mitigations = null)
     {
         public DateTimeOffset Timestamp { get; } = timestamp;
         public ActDeathRecapEventKind Kind { get; } = kind;
@@ -1218,7 +1268,7 @@ internal sealed class EncounterDetailTracker
                 IsDirect,
                 TargetHpAfter,
                 TargetMaxHp,
-                SourceId);
+                SourceId, mitigations);
     }
 }
 

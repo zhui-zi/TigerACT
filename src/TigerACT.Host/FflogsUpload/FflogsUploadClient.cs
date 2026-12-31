@@ -78,6 +78,7 @@ namespace TigerACT.Host.FflogsUpload
             var inner = new HttpClientHandler
             {
                 CookieContainer = _cookies,
+                AllowAutoRedirect = false,
                 UseCookies = true,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             };
@@ -204,7 +205,7 @@ namespace TigerACT.Host.FflogsUpload
             using var response = await HttpClient.PostAsync("/desktop-client/create-report", content, cancellationToken).ConfigureAwait(false);
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.OK)
-                throw new HttpRequestException($"Create report failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
+                throw UploadError(response);
 
             string code;
             try
@@ -326,12 +327,15 @@ namespace TigerACT.Host.FflogsUpload
             _liveLogTask = Task.Run(async () =>
             {
                 string reportCode = null;
+                var lastMaster = 0;
+                var lastSegment = 0;
                 try
                 {
                     await liveParser.StartLiveLogAsync(logDirectory, regionCode, uploadPreviousFights,
-                        async (masterData, fight, segmentId, startTime, endTime) =>
+                        async (masterData, fight, segmentId, startTime, endTime, token) =>
                         {
-                            var token = liveLogCts.Token;
+                            // Cancellation can leave a partially sent batch in the parser for the final drain.
+                            if (segmentId <= lastSegment) return;
                             if (reportCode == null)
                             {
                                 await LiveStepAsync(async () =>
@@ -342,10 +346,15 @@ namespace TigerACT.Host.FflogsUpload
                                 _liveReportCode = reportCode;
                                 liveParser.SetReportCode(reportCode);
                             }
-                            await LiveStepAsync(() => UploadMasterTableAsync(reportCode, masterData, segmentId, token),
-                                segmentId, token).ConfigureAwait(false);
+                            if (segmentId > lastMaster)
+                            {
+                                await LiveStepAsync(() => UploadMasterTableAsync(reportCode, masterData, segmentId, token),
+                                    segmentId, token).ConfigureAwait(false);
+                                lastMaster = segmentId;
+                            }
                             await LiveStepAsync(() => UploadSegmentAsync(reportCode, fight, segmentId, startTime, endTime, true, token),
                                 segmentId, token).ConfigureAwait(false);
+                            lastSegment = segmentId;
                             Interlocked.Increment(ref _liveFightCount);
                         }, liveLogCts.Token).ConfigureAwait(false);
                 }
@@ -405,7 +414,7 @@ namespace TigerACT.Host.FflogsUpload
                 {
                     _liveError = $"第 {segment} 场同步中断，{seconds} 秒后重试。已同步的场次会保留。";
                     UploadLog.Warn($"[LiveLog] Segment {segment} pending ({error.GetType().Name}).");
-                    await Task.Delay(TimeSpan.FromSeconds(seconds), token).ConfigureAwait(false);
+                    await Task.Delay(RetryDelay(error, seconds), token).ConfigureAwait(false);
                     seconds = Math.Min(30, seconds * 2);
                 }
                 catch (Exception error)
@@ -417,15 +426,29 @@ namespace TigerACT.Host.FflogsUpload
             }
         }
 
-        private async Task WithRetryAsync(Func<Task> action, CancellationToken cancellationToken, int maxRetries = MaxRetries)
+        internal static HttpRequestException UploadError(HttpResponseMessage response)
+        {
+            var error = new HttpRequestException($"Upload failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
+            if (response.StatusCode == HttpStatusCode.TooManyRequests && response.Headers.RetryAfter is { } retry)
+                error.Data["RetryAfter"] = retry.Delta ?? (retry.Date - DateTimeOffset.UtcNow) ?? TimeSpan.Zero;
+            return error;
+        }
+
+        internal static TimeSpan RetryDelay(Exception error, double seconds)
+            => error.Data["RetryAfter"] is TimeSpan wait && wait > TimeSpan.Zero ? wait : TimeSpan.FromSeconds(seconds);
+
+        internal static async Task WithRetryAsync(Func<Task> action, CancellationToken cancellationToken, int maxRetries = MaxRetries)
         {
             for (int attempt = 0; attempt <= maxRetries; attempt++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try { await action().ConfigureAwait(false); return; }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex) when (attempt < maxRetries)
+                catch (Exception ex) when (attempt < maxRetries && !cancellationToken.IsCancellationRequested &&
+                    (ex is TaskCanceledException or IOException || ex is HttpRequestException http &&
+                        (http.StatusCode is null or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests ||
+                         (int)http.StatusCode >= 500)))
                 {
-                    var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
+                    var delay = RetryDelay(ex, Math.Pow(2, attempt));
                     UploadLog.Warn($"[Retry] {attempt + 1}/{maxRetries} failed ({ex.GetType().Name}). Retrying in {delay.TotalSeconds}s");
                     await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
                 }
@@ -491,7 +514,7 @@ namespace TigerACT.Host.FflogsUpload
             using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = content };
             request.Headers.Accept.ParseAdd("application/json");
             using var response = await HttpClient.SendAsync(request, token).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode) throw UploadError(response);
             if (await IsHtmlAsync(response, token).ConfigureAwait(false))
                 throw new HttpRequestException("Unexpected HTML upload response.");
         }
@@ -535,7 +558,7 @@ namespace TigerACT.Host.FflogsUpload
                     {
                         using var response = await HttpClient.PostAsync($"/desktop-client/terminate-report/{reportCode}", null, timeout.Token).ConfigureAwait(false);
                         if (!response.IsSuccessStatusCode)
-                            throw new HttpRequestException($"Terminate failed with status {(int)response.StatusCode}");
+                            throw UploadError(response);
                     }, timeout.Token).ConfigureAwait(false);
                 }
             }

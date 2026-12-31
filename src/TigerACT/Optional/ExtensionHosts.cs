@@ -31,7 +31,7 @@ public sealed partial class Plugin
             AllowSynchronousContinuations = false,
         });
         hostCommands = queue;
-        hostCommandCancellation = new();
+        hostCommandCancellation = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token);
         hostCommandWorker = RunHostCommandBrokerAsync(queue.Reader, hostCommandCancellation.Token);
         host.CommandRequested += OnHostCommandRequested;
         host.PostNamazuHeadingRequested += OnPostNamazuHeadingRequested;
@@ -43,41 +43,47 @@ public sealed partial class Plugin
 
     private void ReleaseHostOverlays()
     {
-        Interlocked.Exchange(ref pictoActOverlay, null)?.Dispose();
-        Interlocked.Exchange(ref triggernometryNativeBridge, null)?.Dispose();
+        try { Interlocked.Exchange(ref pictoActOverlay, null)?.Dispose(); }
+        catch (Exception ex) { logger.Error(ex, "PictoACT overlay cleanup failed."); }
+        try { Interlocked.Exchange(ref triggernometryNativeBridge, null)?.Dispose(); }
+        catch (Exception ex) { logger.Error(ex, "Native bridge cleanup failed."); }
     }
 
     private async Task StopExtensionsAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (hostSupervisor is { } shared)
+        try
         {
-            Volatile.Write(ref silverDasherEventsEnabled, 0);
-            shared.CommandRequested -= OnHostCommandRequested;
-            shared.PostNamazuHeadingRequested -= OnPostNamazuHeadingRequested;
-            shared.SilverDasherNotificationRequested -= OnSilverDasherNotificationRequested;
-            shared.GenericTtsRequested -= OnHostGenericTtsRequested;
-            shared.MemoryProtectionChanged -= OnHostMemoryProtectionChanged;
-            hostCommands?.Writer.TryComplete();
-            hostCommands = null;
-            if (hostCommandCancellation != null)
+            if (hostSupervisor is { } shared)
             {
-                await hostCommandCancellation.CancelAsync().ConfigureAwait(false);
-                if (hostCommandWorker != null) await hostCommandWorker.ConfigureAwait(false);
-                hostCommandCancellation.Dispose();
-                hostCommandCancellation = null;
-                hostCommandWorker = null;
-            }
-            hostSupervisor = null;
-            Interlocked.Exchange(ref pendingPostNamazuHeading, null);
-            await shared.DisposeAsync().ConfigureAwait(false);
-            if (!shutdown.IsCancellationRequested && (pictoActOverlay != null || triggernometryNativeBridge != null))
-            {
-                try
+                Volatile.Write(ref silverDasherEventsEnabled, 0);
+                shared.CommandRequested -= OnHostCommandRequested;
+                shared.PostNamazuHeadingRequested -= OnPostNamazuHeadingRequested;
+                shared.SilverDasherNotificationRequested -= OnSilverDasherNotificationRequested;
+                shared.GenericTtsRequested -= OnHostGenericTtsRequested;
+                shared.MemoryProtectionChanged -= OnHostMemoryProtectionChanged;
+                hostCommands?.Writer.TryComplete();
+                hostCommands = null;
+                if (hostCommandCancellation != null)
                 {
-                    await services.Framework.RunOnFrameworkThread(ReleaseHostOverlays)
-                        .WaitAsync(shutdown.Token).ConfigureAwait(false);
+                    await hostCommandCancellation.CancelAsync().ConfigureAwait(false);
+                    if (hostCommandWorker != null) await hostCommandWorker.ConfigureAwait(false);
+                    hostCommandCancellation.Dispose();
+                    hostCommandCancellation = null;
+                    hostCommandWorker = null;
                 }
+                hostSupervisor = null;
+                Interlocked.Exchange(ref pendingPostNamazuHeading, null);
+                await shared.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (pictoActOverlay != null || triggernometryNativeBridge != null)
+            {
+                // DetachDalamudResources also releases both on the framework thread during unload.
+                var release = services.Framework.RunOnFrameworkThread(ReleaseHostOverlays);
+                try { await release.WaitAsync(shutdown.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
             }
         }

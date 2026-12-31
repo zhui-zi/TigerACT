@@ -171,7 +171,7 @@ public sealed partial class Plugin
     private void ImportManualExtension(string packagePath)
     {
         var importedName = Path.GetFileNameWithoutExtension(packagePath);
-        RunExtensionOperation("manual-import", $"{importedName} 已导入并启用", async (token, beginApply, operation) =>
+        RunExtensionOperationCore("manual-import", () => $"{importedName} 已导入并启用", async (token, beginApply, operation) =>
         {
             var stopped = false;
             async Task StopAsync()
@@ -227,6 +227,10 @@ public sealed partial class Plugin
 
     private void RunExtensionOperation(string id, string message,
         Func<CancellationToken, Func<Task>, ExtensionOperation, Task> update)
+        => RunExtensionOperationCore(id, () => message, update);
+
+    private void RunExtensionOperationCore(string id, Func<string> message,
+        Func<CancellationToken, Func<Task>, ExtensionOperation, Task> update)
     {
         var operation = new ExtensionOperation();
         if (!BeginExtensionOperation(id, operation)) return;
@@ -251,7 +255,7 @@ public sealed partial class Plugin
                 await update(token, BeginApply, operation).ConfigureAwait(false);
                 SaveConfiguration();
                 RecordUpdate(id, operation.UpdateWarning);
-                ShowMessage(message);
+                ShowMessage(message());
                 extensionOperations.TryRemove(id, out _);
             }
             catch (Exception ex) when (!shutdown.IsCancellationRequested)

@@ -172,7 +172,11 @@ public static partial class HostPluginBridge
             .CreateDelegate(typeof(Action<string, string>), plugin);
     }
 
+    internal static readonly bool DrawingDiagnosticsEnabled =
+        Environment.GetEnvironmentVariable("TIGERACT_DRAW_DIAG") == "1";
+
     private static bool DrawingDiagnosticsAllowed() =>
+        DrawingDiagnosticsEnabled &&
         FfxivRepositoryInstance.GetCurrentTerritoryID() is 1238 or 1363 && IsAllowed("triggernometry", "ReadCombatLogs");
 
     private static object? Member(object? obj, string name) => obj?.GetType().GetProperty(name, DiagnosticMembers)?.GetValue(obj)
@@ -351,6 +355,7 @@ public static partial class HostPluginBridge
 
     private static void WriteDrawingDiagnostic(string stage, Dictionary<string, object?> data, bool error = false)
     {
+        if (!DrawingDiagnosticsEnabled) return;
         var zone = FfxivRepositoryInstance.GetCurrentTerritoryID();
         if (!DrawingBudget.Take(zone, error, out var dropped, stage is "received" or "queued")) return;
         data["schema"] = 1; data["stage"] = stage; data["zone"] = zone;

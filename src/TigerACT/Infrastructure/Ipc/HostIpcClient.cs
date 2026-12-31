@@ -132,7 +132,7 @@ public sealed class HostIpcClient : IAsyncDisposable
             lastWrittenSequence = 0;
             receivedSequence = 0;
             hostLastReceivedSequence = 0;
-            lastHeartbeatTicks = DateTimeOffset.UtcNow.UtcTicks;
+            lastHeartbeatTicks = Stopwatch.GetTimestamp();
             lastHostProgressTicks = lastHeartbeatTicks;
             Volatile.Write(ref pendingWriteStartedTicks, 0);
             hostWorkingSetBytes = 0;
@@ -358,7 +358,7 @@ public sealed class HostIpcClient : IAsyncDisposable
             };
             // When the Host stops reading, a pending write can stall before its sequence
             // appears in the acknowledgement gap.
-            Volatile.Write(ref pendingWriteStartedTicks, DateTimeOffset.UtcNow.UtcTicks);
+            Volatile.Write(ref pendingWriteStartedTicks, Stopwatch.GetTimestamp());
             try
             {
                 await HostFrameCodec.WriteAsync(target, envelope, cancellationToken)
@@ -388,7 +388,7 @@ public sealed class HostIpcClient : IAsyncDisposable
                 // Start the processing-stall budget when a new unacknowledged
                 // window opens. Otherwise an idle connection would make the
                 // next legitimate event appear five seconds overdue instantly.
-                Volatile.Write(ref lastHostProgressTicks, DateTimeOffset.UtcNow.UtcTicks);
+                Volatile.Write(ref lastHostProgressTicks, Stopwatch.GetTimestamp());
             }
         }
     }
@@ -466,12 +466,12 @@ public sealed class HostIpcClient : IAsyncDisposable
 
     // Moves a "last seen" timestamp forward by the pause, never past the present: the reader
     // may already have stored a fresh value after the pause ended.
-    internal static long ForgivePause(long baselineUtcTicks, TimeSpan pause, long nowUtcTicks)
-        => Math.Min(nowUtcTicks, baselineUtcTicks + pause.Ticks);
+    internal static long ForgivePause(long baselineTicks, TimeSpan pause, long nowTicks)
+        => Math.Min(nowTicks, baselineTicks + (long)(pause.TotalSeconds * Stopwatch.Frequency));
 
     private void ForgiveWatchdogPause(TimeSpan pause)
     {
-        var now = DateTimeOffset.UtcNow.UtcTicks;
+        var now = Stopwatch.GetTimestamp();
         Volatile.Write(ref lastHeartbeatTicks,
             ForgivePause(Volatile.Read(ref lastHeartbeatTicks), pause, now));
         Volatile.Write(ref lastHostProgressTicks,
@@ -506,8 +506,7 @@ public sealed class HostIpcClient : IAsyncDisposable
             var pause = MeasureWatchdogPause(Stopwatch.GetElapsedTime(previousTick, tick));
             previousTick = tick;
             if (pause > TimeSpan.Zero) ForgiveWatchdogPause(pause);
-            var elapsed = DateTimeOffset.UtcNow -
-                          new DateTimeOffset(Volatile.Read(ref lastHeartbeatTicks), TimeSpan.Zero);
+            var elapsed = Stopwatch.GetElapsedTime(Volatile.Read(ref lastHeartbeatTicks));
             if (elapsed >= HostProtocol.DeadAfter)
             {
                 MarkFaulted(new TimeoutException(
@@ -518,7 +517,7 @@ public sealed class HostIpcClient : IAsyncDisposable
             var pendingWriteSince = Volatile.Read(ref pendingWriteStartedTicks);
             var pendingWriteElapsed = pendingWriteSince == 0
                 ? TimeSpan.Zero
-                : DateTimeOffset.UtcNow - new DateTimeOffset(pendingWriteSince, TimeSpan.Zero);
+                : Stopwatch.GetElapsedTime(pendingWriteSince);
             if (pendingWriteElapsed >= ReaderStallLimit)
             {
                 MarkFaulted(new TimeoutException(
@@ -529,10 +528,7 @@ public sealed class HostIpcClient : IAsyncDisposable
 
             var lastWritten = Volatile.Read(ref lastWrittenSequence);
             var hostAcknowledged = Volatile.Read(ref hostLastReceivedSequence);
-            var progressElapsed = DateTimeOffset.UtcNow -
-                                  new DateTimeOffset(
-                                      Volatile.Read(ref lastHostProgressTicks),
-                                      TimeSpan.Zero);
+            var progressElapsed = Stopwatch.GetElapsedTime(Volatile.Read(ref lastHostProgressTicks));
             if (lastWritten > hostAcknowledged &&
                 progressElapsed >= HostProtocol.DeadAfter)
             {
@@ -560,7 +556,7 @@ public sealed class HostIpcClient : IAsyncDisposable
         switch (envelope.Type)
         {
             case HostMessageTypes.Heartbeat:
-                Volatile.Write(ref lastHeartbeatTicks, DateTimeOffset.UtcNow.UtcTicks);
+                Volatile.Write(ref lastHeartbeatTicks, Stopwatch.GetTimestamp());
                 var heartbeat = envelope.Payload.Deserialize<HostHeartbeat>()
                                 ?? throw new InvalidDataException(
                                     "ACT Host sent an invalid heartbeat.");
@@ -581,7 +577,7 @@ public sealed class HostIpcClient : IAsyncDisposable
                         heartbeat.LastReceivedSequence);
                     Volatile.Write(
                         ref lastHostProgressTicks,
-                        DateTimeOffset.UtcNow.UtcTicks);
+                        Stopwatch.GetTimestamp());
                 }
 
                 Volatile.Write(ref hostWorkingSetBytes, heartbeat.WorkingSetBytes);
@@ -610,7 +606,7 @@ public sealed class HostIpcClient : IAsyncDisposable
                 break;
             case HostMessageTypes.Hello:
             case HostMessageTypes.HelloAck:
-                Volatile.Write(ref lastHeartbeatTicks, DateTimeOffset.UtcNow.UtcTicks);
+                Volatile.Write(ref lastHeartbeatTicks, Stopwatch.GetTimestamp());
                 logger.Information($"ACT Host handshake completed for session {sessionId}.");
                 break;
             case HostMessageTypes.ShutdownAck:

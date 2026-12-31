@@ -41,7 +41,8 @@ public sealed class AudioSettingsTests
         };
 
         Assert.True(settings.Normalize());
-        Assert.Equal(NativeEdgeTtsSynthesizer.DefaultVoice, settings.BuiltInEdgeVoice);
+        Assert.Empty(settings.BuiltInEdgeVoice);
+        Assert.Equal("zh-TW-HsiaoChenNeural", NativeEdgeTtsSynthesizer.ResolveDefaultVoiceForLanguage("zh-TW"));
         Assert.Equal(string.Empty, settings.BuiltInEdgeProxy);
         Assert.Equal(string.Empty, settings.OutputDeviceId);
         Assert.Equal(string.Empty, settings.OutputDeviceName);

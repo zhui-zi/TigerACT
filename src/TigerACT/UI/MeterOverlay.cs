@@ -52,7 +52,9 @@ public sealed partial class Plugin
     private string meterClock = "00:00";
     private bool meterCollapsed;
     private float meterExpandProgress = 1f;
-    private Vector2? meterPosition;
+    private Vector2 meterPosition;
+    private Vector2? meterAnchorPosition;
+    private bool draggingMeter;
     private (Vector2 Size, int HeightLimit)? resizeStart;
     private bool meterSizeChanged;
     private MeterDisplayScope previousScope = MeterDisplayScope.Party;
@@ -128,10 +130,18 @@ public sealed partial class Plugin
         if (meter.IsLocked) flags |= ImGuiWindowFlags.NoMove;
         if (meter.IsLocked && meter.ClickThroughWhenLocked) flags |= ImGuiWindowFlags.NoInputs;
         ImGui.SetNextWindowSize(new Vector2(width, height), ImGuiCond.Always);
-        var prefer = !resetMeter && meterPosition is { } last ? last : viewport.WorkPos + new Vector2(1.4f, 5.5f) * Em;
+        if (resetMeter)
+        {
+            meter.WindowLeft = meter.WindowTop = null;
+            meterAnchorPosition = null;
+            SaveConfiguration();
+        }
+        if (meterAnchorPosition == null && meter.WindowLeft is float left && meter.WindowTop is float savedTop &&
+            float.IsFinite(left) && float.IsFinite(savedTop)) meterAnchorPosition = new(left, savedTop);
+        var prefer = meterAnchorPosition ?? viewport.WorkPos + new Vector2(1.4f, 5.5f) * Em;
         var limit = Vector2.Max(viewport.WorkPos, viewport.WorkPos + viewport.WorkSize - new Vector2(width, height));
         ImGui.SetNextWindowPos(Vector2.Clamp(prefer, viewport.WorkPos, limit),
-            resetMeter || meterPosition.HasValue ? ImGuiCond.Always : ImGuiCond.FirstUseEver);
+            resetMeter || meterAnchorPosition.HasValue ? ImGuiCond.Always : ImGuiCond.FirstUseEver);
         resetMeter = false;
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, Vector2.Zero);
@@ -144,13 +154,13 @@ public sealed partial class Plugin
             if (!draw) return;
             ImGui.SetWindowFontScale(meter.FontScale);
             var canvas = ImGui.GetWindowDrawList();
-            var origin = ImGui.GetWindowPos();
+            var origin = meterPosition = ImGui.GetWindowPos();
             meterColors = new MeterColors(meter.BackgroundOpacity);
             canvas.AddRectFilled(origin, origin + new Vector2(width, bar), meterColors.Bar, rounding, ImDrawFlags.RoundCornersTop);
             canvas.AddLine(new Vector2(origin.X, origin.Y + bar - 0.5f),
                 new Vector2(origin.X + width, origin.Y + bar - 0.5f), meterColors.Hairline, 1f);
             DrawMeterHeader(canvas, encounter, meter, origin, width, bar, expand);
-            meterPosition = ImGui.GetWindowPos();
+            meterAnchorPosition ??= Vector2.Clamp(prefer, viewport.WorkPos, limit) == prefer ? origin : prefer;
 
             var showEstimates = configuration.Fflogs.Enabled;
             var displayKey = (meter.Layout, meter.Columns, meter.PlayerIdentityMode, meter.DpsMetric,
@@ -241,6 +251,55 @@ public sealed partial class Plugin
 
             canvas.AddRect(origin, origin + new Vector2(width, height), meterColors.OuterBorder,
                 rounding, ImDrawFlags.None, 1f);
+            if (ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows) && ImGui.IsMouseReleased(ImGuiMouseButton.Right))
+                ImGui.OpenPopup("##meter-menu");
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8) * UiScale);
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(8, 5) * UiScale);
+            if (ImGui.BeginPopup("##meter-menu"))
+            {
+                if (ImGui.BeginMenu("切换战斗"))
+                {
+                    if (ImGui.MenuItem("返回实时统计")) ReturnToLive();
+                    foreach (var option in meterService.GetQuickHistoryOptions(zoneNameLocalizer.Localize))
+                        if (ImGui.MenuItem($"{option.StartTime.LocalDateTime:MM-dd HH:mm}  {option.Title}##{option.EncounterId}"))
+                        {
+                            logReplayController.Stop();
+                            meterService.SelectHistoryEncounter(option.EncounterId);
+                        }
+                    ImGui.EndMenu();
+                }
+                if (ImGui.BeginMenu("切换口径"))
+                {
+                    foreach (var (metric, label) in MeterMetrics)
+                        if (ImGui.MenuItem(label, "", meter.DpsMetric == metric))
+                        {
+                            meter.DpsMetric = metric;
+                            meter.SortMode = MeterSortMode.Dps;
+                            meterService.Invalidate();
+                            SaveConfiguration();
+                        }
+                    ImGui.EndMenu();
+                }
+                if (ImGui.MenuItem("切分/重置当前战斗"))
+                {
+                    ReturnToLive();
+                    parserEngine.ResetCurrentEncounter();
+                }
+                if (encounter != null && ImGui.MenuItem("复制战绩摘要"))
+                    ImGui.SetClipboardText(EncounterTextExporter.Format(encounter, meter, text, zoneNameLocalizer.Localize));
+                if (ImGui.MenuItem("锁定悬浮窗", "", meter.IsLocked))
+                {
+                    meter.IsLocked = !meter.IsLocked;
+                    SaveConfiguration();
+                }
+                if (ImGui.MenuItem("鼠标穿透", "", meter.ClickThroughWhenLocked))
+                {
+                    meter.ClickThroughWhenLocked = !meter.ClickThroughWhenLocked;
+                    SaveConfiguration();
+                }
+                ImGui.EndPopup();
+            }
+            ImGui.PopStyleVar(2);
         }
         finally
         {
@@ -401,8 +460,17 @@ public sealed partial class Plugin
         ImGui.SetCursorScreenPos(origin + new Vector2(height, 0));
         ImGui.InvisibleButton("##title", new Vector2(Math.Max(1, width - height * 4), height));
         if (!meter.IsLocked && ImGui.IsItemActive() && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
-            ImGui.SetWindowPos(origin + ImGui.GetIO().MouseDelta);
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) OpenPage(Page.Meter);
+        {
+            meterAnchorPosition = origin + ImGui.GetIO().MouseDelta;
+            draggingMeter = true;
+        }
+        else if (draggingMeter && meterAnchorPosition is { } position)
+        {
+            draggingMeter = false;
+            meter.WindowLeft = position.X;
+            meter.WindowTop = position.Y;
+            SaveConfiguration();
+        }
 
         center.X = origin.X + width - 2.5f * height;
         var blurMin = new Vector2(origin.X + width - 3f * height, origin.Y);
@@ -627,7 +695,7 @@ public sealed partial class Plugin
         }
         else meterGeometry.DrawValues(canvas, origin.X, y, frame, lineIndex, meterColors);
         if (!hovered) return;
-        if (ImGui.IsItemClicked() || ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        if (ImGui.IsItemClicked())
         {
             var kind = meter.SortMode switch
             {

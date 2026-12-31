@@ -911,15 +911,21 @@ public sealed partial class Plugin
         if (!ImGui.BeginCombo("##" + label, selected.Label ?? "请选择")) return;
         try
         {
-            foreach (var item in items)
+            for (var i = 0; i < items.Count; i++)
             {
-                var active = EqualityComparer<T>.Default.Equals(item.Id, current);
-                if (ImGui.Selectable(item.Label, active))
+                var item = items[i];
+                ImGui.PushID(i);
+                try
                 {
-                    apply(item.Id);
-                    if (save) SaveConfiguration();
+                    var active = EqualityComparer<T>.Default.Equals(item.Id, current);
+                    if (ImGui.Selectable(item.Label, active))
+                    {
+                        apply(item.Id);
+                        if (save) SaveConfiguration();
+                    }
+                    if (active) ImGui.SetItemDefaultFocus();
                 }
-                if (active) ImGui.SetItemDefaultFocus();
+                finally { ImGui.PopID(); }
             }
         }
         finally { ImGui.EndCombo(); }

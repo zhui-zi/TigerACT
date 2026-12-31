@@ -34,14 +34,14 @@
 
 ### 功能特性
 
-- **原生统计悬浮窗**：基于 ImGui 的悬浮窗，支持伤害、承伤、治疗、技能明细、截图用随机 NPC 匿名化、精简模式与鼠标穿透锁定。
+- **原生统计悬浮窗**：查看伤害、承伤、治疗、技能明细、aDPS / nDPS、团辅贡献、有效治疗量（eHPS）和活跃时间占比。队伍死亡时间轴列出倒地时生效的减伤。右键可切换战斗或指标、分段、复制结果，支持自定义导出模板、截图匿名、精简模式和鼠标穿透。
 - **日志与回放**：记录 ACT Network 日志、追踪副本开荒进度，支持回放单个日志或单日志 ZIP 压缩包。历史索引缺失或损坏时会自动从有效的战斗快照重建；存储暂不可用时，新记录会暂存于 `.pending` 文件中等待写入。
-- **Cactbot 与网页悬浮窗**：内置 Cactbot（Raidboss 时间轴/播报及其他模块），并支持自定义 WebView2 悬浮窗与 OverlayPlugin 模板。网页捕获帧率可在设置中选择 15、30（默认）或 60 FPS。
+- **Cactbot 与网页悬浮窗**：可调整原生 Raidboss 外观，点击“测试时间轴与播报”检查整套流程，或关闭原生显示切回 WebView2。支持其他模块、自定义网页和 OverlayPlugin 模板，网页捕获可选 15、30（默认）或 60 FPS。
 - **ACT 扩展**：按需启动的独立进程宿主，支持 Triggernometry、PostNamazu、Simulant、SilverDasher，以及手动导入第三方 `IActPluginV1` `.dll`/`.zip` 插件。托管更新失败且存在备份时，会自动回滚至先前的可用版本；若将回放日志行发送至触发器，回放结束后会自动重启宿主。
-- **TTS 与音频**：支持 Windows 语音合成与自定义音频输出设备路由。
-- **FF Logs**：国服 / 国际服默认以私密（Private）方式上传；从历史记录上传前需确认战斗、日志文件与可见性。实时记录（Live Logging）遇到步骤中断时会在当前报告内重试，并保留已确认的片段。统计悬浮窗与历史记录中的可选 DPS 百分位估算使用单独的 API 凭据，保存在本地插件配置中。
+- **TTS 与音频**：支持 Windows SAPI（可选 OneCore 语音）、EdgeTTS 代理与缓存清理、覆盖 EdgeTTS.Dalamud 语音参数，以及输出设备路由测试。
+- **FF Logs**：国服 / 国际服默认以私密（Private）方式上传；从历史记录上传前需确认战斗、日志文件与可见性。实时记录（Live Logging）遇到步骤中断时会在当前报告内重试，并保留已确认的片段。百分位估算使用独立 API 凭据，动态查找区域、首领和分区（含绝本、极神），可选 rDPS 或 DPS。Windows DPAPI 保护本地保存的 API ClientSecret 和上传密码。
 
-#### 只读 MCP
+#### 只读 MCP 2.0
 
 打开 **基础设置 → AI 接入（MCP）**，即可复制当前配置对应的 Codex 命令或 Antigravity 配置。
 移动插件目录或更改日志目录后，请刷新客户端配置。
@@ -64,11 +64,12 @@ Antigravity 可将以下配置合并至 `mcp_config.json` 并按实际路径调�
 - `get_status` 返回实时连接状态与本地数据可用情况；`get_current_encounter` 要求插件在同一 Windows 用户及配置下运行。
 - `list_encounters` 按时间倒序返回单次开怪记录。可将 `encounter_id` 传入 `get_encounter`、`get_death_recap` 或 `get_action_summary`；后两者可通过 `player` 参数传入 `self` 或返回的匿名代号进行筛选。较早的记录可能仅保留汇总数据。
 - `get_progression` 会按所选页面归类常见灭团点，首次死亡附近的读条可作为时间轴线索。
-- `query_log` 按 `start_time` 与 `end_time`（带时区偏移的 ISO 8601 格式，跨度最长 1 小时）以及可选的角色代号与技能名筛选战斗事件。下结论前请先检查 `scan_truncated` 与 `has_more`。
+- `get_fight_timeline` 按开战秒数列出读条、机制与倒地，`get_mitigation_coverage` 汇总减伤覆盖，`get_raid_buff_alignment` 对比团辅时间和覆盖人数。
+- `query_log` 查询战斗和机制事件。传入带时区的 ISO 8601 时间 `start_time` 和 `end_time`（最多一小时），可按技能、角色代号或 `player="self"` 筛选，用 `kinds` 指定逗号分隔的事件类型。检查 `scan_truncated` 和 `has_more` 判断结果是否完整。
 
 已保存的本地数据支持离线查询。服务端优先读取 XIVLauncherCN 配置，其次读取 XIVLauncher 配置。
 如需指定自定义本地路径，可使用启动参数 `--profile <TigerACT 配置目录绝对路径>` 与 `--log-directory <Network 日志目录绝对路径>`。
-默认使用稳定的匿名代号替代角色名，除非启动时附加 `--show-names`。客户端可能会将查询返回的数据发送给模型服务商。
+支持多个客户端同时连接实时数据。默认保留可识别的首领名，用稳定的匿名代号替代玩家名，除非启动时附加 `--show-names`。客户端可能会将查询返回的数据发送给模型服务商。
 MCP 工具不会执行游戏命令、上传报告、修改设置或返回原始日志行。
 
 #### SilverDasher 分发说明
@@ -135,14 +136,14 @@ The main window, meter, and overlay controls follow the active Dalamud theme. Jo
 
 ### Features
 
-- **Native Meter**: ImGui overlay with damage, damage taken, healing, skill breakdowns, random NPC aliases for screenshots, compact mode, and click-through lock.
+- **Native Meter** shows damage, damage taken, healing, skill and raid buff breakdowns, aDPS / nDPS, eHPS and active uptime %. The party death timeline shows mitigations active at each death. Right-click to switch pulls or metrics, split or copy. Custom export templates, screenshot aliases, compact mode and click-through are available.
 - **Logs & Replay**: Records ACT Network logs, tracks progression, and replays logs or single-log ZIP archives. Missing or damaged history indexes rebuild from valid fight snapshots. New records wait in `.pending` files while storage is unavailable.
-- **Cactbot & Web Overlays**: Built-in Cactbot (Raidboss timeline/alerts and extra modules) plus custom WebView2 overlays and OverlayPlugin templates. Web capture supports 15, 30 (default), or 60 FPS in Settings.
+- **Cactbot & Web Overlays** let you style native Raidboss, test the timeline and alerts end to end, or disable native display to use WebView2. Extra modules, custom pages and OverlayPlugin templates support web capture at 15, 30 (default) or 60 FPS.
 - **ACT Extensions**: On-demand out-of-process host supporting Triggernometry, PostNamazu, Simulant, SilverDasher, and manually imported third-party `IActPluginV1` `.dll`/`.zip` plugins. Failed managed updates restore the previous approved version when a backup exists. Sending replay lines to triggers restarts the host when replay ends.
-- **TTS & Audio**: Windows speech synthesis and configurable audio output routing.
-- **FF Logs**: CN/Global uploads are private by default. Confirm the fight, log file, and visibility before uploading from history. Live logging retries interrupted steps within the current report and keeps confirmed segments. Optional DPS percentile estimates in the meter and history use separate API credentials stored in the local plugin configuration.
+- **TTS & Audio** supports SAPI with optional OneCore voices, EdgeTTS proxy settings and cache cleanup, EdgeTTS.Dalamud voice overrides and an output routing test.
+- **FF Logs**: CN/Global uploads are private by default. Confirm the fight, log file, and visibility before uploading from history. Live logging retries interrupted steps within the current report and keeps confirmed segments. Percentile estimates use separate API credentials and discover zones, encounters and partitions dynamically, including Ultimates and Extremes. Choose rDPS or DPS. Windows DPAPI protects the saved API ClientSecret and upload password.
 
-#### Read-only MCP
+#### Read-only MCP 2.0
 
 Open **Basic Settings → AI Integration (MCP)** to copy the Codex command or Antigravity configuration for this profile.
 Refresh the client configuration after moving the plugin or changing the log directory.
@@ -166,12 +167,13 @@ For Antigravity, merge this entry into `mcp_config.json` and adjust the path:
 - `get_status` reports live connectivity and local data availability. `get_current_encounter` requires the plugin running under the same Windows user and profile.
 - `list_encounters` returns individual pulls, newest first. Pass an `encounter_id` to `get_encounter`, `get_death_recap` or `get_action_summary`. Filter the last two by `player` using `self` or a returned alias. Older pulls may retain totals only.
 - `get_progression` groups common wipe points on the selected page. A cast near the first death is a timing clue.
-- `query_log` filters combat events by `start_time` and `end_time` (ISO 8601 with an offset, up to one hour), optional actor alias and skill name. Check `scan_truncated` and `has_more` before drawing conclusions.
+- `get_fight_timeline` lists casts, mechanics and deaths by pull time. `get_mitigation_coverage` summarizes mitigation by boss ability. `get_raid_buff_alignment` compares raid buff timing and targets.
+- `query_log` returns combat and mechanic events between `start_time` and `end_time` (ISO 8601 with offset, up to one hour). Filter by skill, player alias or `player="self"`, and comma-separated event `kinds`. Check `scan_truncated` and `has_more` for incomplete results.
 
 Saved data works offline. The server prefers the XIVLauncherCN profile, then XIVLauncher.
 Use startup arguments `--profile <absolute TigerACT profile directory>` and
 `--log-directory <absolute Network log directory>` for custom local paths.
-Names use stable aliases unless started with `--show-names`. The client can send returned data to its model provider.
+Multiple clients can connect live at once. Recognized boss names stay readable. Players use stable aliases unless started with `--show-names`. The client can send returned data to its model provider.
 Tools cannot execute game commands, upload reports, change settings or return raw log lines.
 
 #### SilverDasher distribution

@@ -18,10 +18,38 @@ internal sealed class LogQuery(string logDirectory)
 
         var limit = args.TryGetProperty("limit", out var count) ? count.GetInt32() : 50;
         if (limit is < 1 or > 200) throw new ArgumentException("Invalid event limit.");
-        var scan = new Scan(start, end, limit, anonymize,
-            args.TryGetProperty("player", out var player) ? player.GetString() : null,
-            args.TryGetProperty("action", out var action) ? action.GetString() : null, token);
-        return scan.Run(new DirectoryInfo(logDirectory));
+        var player = args.TryGetProperty("player", out var filter) ? filter.GetString() : null;
+        var self = string.Equals(player, "self", StringComparison.OrdinalIgnoreCase);
+        var kinds = args.TryGetProperty("kinds", out var value) ? ParseKinds(value) : null;
+        var action = args.TryGetProperty("action", out var skill) ? skill.GetString() : null;
+        var scan = new Scan(start, end, self ? ReviewLimit : limit, kinds, row =>
+            (action is null || row.Action.Contains(action, StringComparison.OrdinalIgnoreCase)) &&
+            (self || player is null || player.Equals(row.Source.Display(anonymize), StringComparison.OrdinalIgnoreCase) ||
+                player.Equals(row.Target.Display(anonymize), StringComparison.OrdinalIgnoreCase)), token);
+        scan.Run(new DirectoryInfo(logDirectory));
+        var rows = scan.Rows.Where(row => !self || scan.IsSelf(row)).Take(limit + 1).ToArray();
+        return new
+        {
+            files_scanned = scan.Files,
+            scan_truncated = scan.Incomplete || self && scan.Overflow,
+            has_more = rows.Length > limit || !self && scan.Overflow,
+            events = rows.Take(limit).Select(row => row.Project(anonymize, scan.StatusNames)).ToArray(),
+        };
+    }
+
+    private const int ReviewLimit = 65536;
+    internal static readonly string[] Kinds = ["cast", "ability", "cancel_cast", "periodic", "death",
+        "status_gain", "status_loss", "head_marker", "director", "targetable", "tether", "map_effect"];
+
+    internal static string[] ParseKinds(JsonElement value) =>
+        value.GetString()!.Split(',', StringSplitOptions.TrimEntries);
+
+    internal (Event[] Events, bool Truncated) Review(DateTimeOffset start, DateTimeOffset end,
+        string[] kinds, Func<Event, bool> accept, CancellationToken token)
+    {
+        var scan = new Scan(start, end, ReviewLimit, kinds, accept, token);
+        scan.Run(new DirectoryInfo(logDirectory));
+        return (scan.Rows.Reverse().ToArray(), scan.Incomplete || scan.Overflow);
     }
 
     private static DateTimeOffset Time(JsonElement value)
@@ -33,8 +61,8 @@ internal sealed class LogQuery(string logDirectory)
         return time;
     }
 
-    private sealed class Scan(DateTimeOffset start, DateTimeOffset end, int limit, bool anonymize,
-        string? player, string? action, CancellationToken token)
+    private sealed class Scan(DateTimeOffset start, DateTimeOffset end, int limit, string[]? kinds,
+        Func<Event, bool> accept, CancellationToken token)
     {
         private const int MaxFiles = 16;
         private const int MaxEntries = 2048;
@@ -43,7 +71,7 @@ internal sealed class LogQuery(string logDirectory)
         private static readonly TimeSpan ClockSlack = TimeSpan.FromSeconds(30);
         private readonly byte[] buffer = new byte[BlockSize + MaxLine];
         private readonly Stopwatch elapsed = Stopwatch.StartNew();
-        private readonly PriorityQueue<object, (DateTimeOffset Time, int Order)> events = new();
+        private readonly PriorityQueue<Event, (DateTimeOffset Time, int Order)> events = new();
         private int remaining = 64 * 1024 * 1024;
         private int lines;
         private int matches;
@@ -51,7 +79,29 @@ internal sealed class LogQuery(string logDirectory)
 
         private bool Exhausted => remaining <= 0 || lines >= 500_000 || elapsed.ElapsedMilliseconds >= 4000;
 
-        internal object Run(DirectoryInfo directory)
+        internal int Files { get; private set; }
+        internal bool Overflow => matches > limit;
+        internal bool Incomplete => incomplete || Exhausted;
+        internal IEnumerable<Event> Rows => events.UnorderedItems.OrderByDescending(i => i.Priority).Select(i => i.Element);
+        internal Dictionary<uint, string> StatusNames { get; } = [];
+        private readonly SortedList<DateTimeOffset, uint> primary = new();
+
+        internal bool IsSelf(Event row)
+        {
+            if (primary.Count == 0) return false;
+            var low = 0;
+            var high = primary.Count;
+            while (low + 1 < high)
+            {
+                var middle = (low + high) / 2;
+                if (primary.Keys[middle] <= row.Time) low = middle;
+                else high = middle;
+            }
+            var id = primary.Values[low];
+            return id != 0 && (row.Source.Id == id || row.Target.Id == id);
+        }
+
+        internal void Run(DirectoryInfo directory)
         {
             var scanned = 0;
             QuerySettings.CheckDirectory(directory);
@@ -84,13 +134,8 @@ internal sealed class LogQuery(string logDirectory)
                 }
             }
 
-            return new
-            {
-                files_scanned = scanned,
-                scan_truncated = incomplete || Exhausted,
-                has_more = matches > limit,
-                events = events.UnorderedItems.OrderByDescending(item => item.Priority).Select(item => item.Element).ToArray(),
-            };
+            Files = scanned;
+            incomplete |= Exhausted;
         }
 
         private bool InRange(FileInfo file)
@@ -171,80 +216,168 @@ internal sealed class LogQuery(string logDirectory)
         {
             lines++;
             if (line.StartsWith(Encoding.UTF8.Preamble)) line = line[Encoding.UTF8.Preamble.Length..];
-            if (line.Length < 4 || line[2] != '|' || (line[0] != '2' && line[0] != '3') ||
+            if (line.Length < 4 || line[0] is not ((byte)'0' or (byte)'2' or (byte)'3' or (byte)'4') ||
                 !Timestamp(line, out var at)) return true;
             if (start - at > ClockSlack) return false;
             if (at < start || at > end) return true;
-
-            var fields = Encoding.UTF8.GetString(line).TrimEnd('\r').Split('|', 25);
-            var row = Decode(fields);
-            if (row is null || (action is not null && !row.Action.Contains(action, StringComparison.OrdinalIgnoreCase)))
+            var code = Encoding.ASCII.GetString(line[..line.IndexOf((byte)'|')]);
+            var kind = code switch
+            {
+                "02" => "primary", "20" => "cast", "21" or "22" => "ability", "23" => "cancel_cast",
+                "24" => "periodic", "25" => "death", "26" => "status_gain", "30" => "status_loss",
+                "27" => "head_marker", "33" => "director", "34" => "targetable", "35" => "tether",
+                "40" or "257" => "map_effect", _ => null,
+            };
+            if (kind is null || kinds != null && !kinds.Contains(kind) && code is not ("02" or "26" or "30"))
                 return true;
-            var source = DisplayName(row.Source);
-            var target = DisplayName(row.Target);
-            if (player is not null && !string.Equals(player, source, StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(player, target, StringComparison.OrdinalIgnoreCase)) return true;
-
+            var fields = Encoding.UTF8.GetString(line).TrimEnd('\r').Split('|', 27);
+            if (code == "02")
+            {
+                if (fields.Length > 2 && Hex(fields[2]))
+                {
+                    if (primary.Count < 1024) primary[at] = Id(fields[2]);
+                    else incomplete = true;
+                }
+                return true;
+            }
+            var row = Decode(fields, kind);
+            if (row is null) return true;
+            if (code is "26" or "30" && StatusNames.Count < 4096)
+                StatusNames.TryAdd(Id(row.Status!), row.Action);
+            if (kinds != null && !kinds.Contains(kind) || !accept(row)) return true;
             matches++;
             var priority = (at, -lines);
             if (events.Count == limit && events.TryPeek(out _, out var oldest) && priority.CompareTo(oldest) <= 0)
                 return true;
             if (events.Count == limit) events.Dequeue();
-            events.Enqueue(new
-            {
-                timestamp = at,
-                kind = row.Kind,
-                source,
-                target,
-                action = row.Action,
-                damage = row.Damage,
-                healing = row.Healing,
-                self_healing = row.SelfHealing,
-            }, priority);
+            row.Time = at;
+            events.Enqueue(row, priority);
             return true;
         }
-
-        private string? DisplayName(string name)
-            => name.Length == 0 ? null : anonymize ? DataPrivacy.Alias(name) : name;
     }
 
-    private sealed record Event(string Kind, string Source, string Target, string Action,
-        long Damage = 0, long Healing = 0, long SelfHealing = 0);
-
-    private static bool Hex(string value) => uint.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out _);
-
-    private static Event? Decode(string[] f)
+    internal readonly record struct Actor(uint Id, string? Name)
     {
+        internal bool Player => Id >> 24 == 0x10;
+        internal bool Npc => Id >> 24 == 0x40;
+        internal string? Display(bool anonymous) => string.IsNullOrEmpty(Name) ? null :
+            anonymous && (!Npc || DataPrivacy.PrivateLabel(Name)) ? DataPrivacy.Alias(Name) : Name;
+    }
+
+    internal sealed record Event(string Kind, Actor Source, Actor Target, string Action = "",
+        long Damage = 0, long Healing = 0, long SelfHealing = 0, long Counter = 0,
+        bool Critical = false, bool Direct = false, long? Hp = null, long? MaxHp = null,
+        string? Status = null, double? Seconds = null, uint? Stacks = null,
+        string? Code = null, string? Instance = null, string? Location = null)
+    {
+        internal DateTimeOffset Time { get; set; }
+
+        internal Dictionary<string, object?> Project(bool anonymous, Dictionary<uint, string>? names = null)
+        {
+            var data = new Dictionary<string, object?>
+            {
+                ["timestamp"] = Time, ["kind"] = Kind, ["action"] = Action,
+                ["source"] = Source.Display(anonymous), ["target"] = Target.Display(anonymous),
+                ["source_is_player"] = Source.Player, ["target_is_player"] = Target.Player,
+                ["damage"] = Damage, ["healing"] = Healing, ["self_healing"] = SelfHealing,
+            };
+            if (Status != null) data["status_id"] = Status;
+            if (Hp != null) data["hp_after"] = Hp;
+            if (MaxHp != null) data["max_hp"] = MaxHp;
+            switch (Kind)
+            {
+                case "ability":
+                    data["critical"] = Critical;
+                    data["direct_hit"] = Direct;
+                    data["counter_damage"] = Counter;
+                    break;
+                case "periodic":
+                    data["status_name"] = names?.GetValueOrDefault(Id(Status!)) ?? Action;
+                    break;
+                case "cast": data["cast_seconds"] = Seconds; break;
+                case "status_gain": case "status_loss":
+                    data["duration_seconds"] = Seconds;
+                    data["stacks"] = Stacks;
+                    break;
+                case "head_marker": data["marker_id"] = Code; break;
+                case "director":
+                    data["instance_id"] = Instance;
+                    data["command"] = Code;
+                    break;
+                case "targetable": data["targetable"] = Id(Code!) != 0; break;
+                case "tether": data["tether_id"] = Code; break;
+                case "map_effect":
+                    data["flags"] = Code;
+                    data["location"] = Location;
+                    break;
+            }
+            return data;
+        }
+    }
+
+    internal static uint Id(string value) => uint.TryParse(value, NumberStyles.AllowHexSpecifier,
+        CultureInfo.InvariantCulture, out var id) ? id : 0;
+    private static bool Hex(string value) => value.Length is > 0 and <= 8 &&
+        uint.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out _);
+    private static double? Duration(string text) => double.TryParse(text, NumberStyles.AllowDecimalPoint,
+        CultureInfo.InvariantCulture, out var seconds) && double.IsFinite(seconds) ? seconds : null;
+    private static long? Hp(string text) => long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture,
+        out var hp) ? hp : null;
+
+    private static Event? Decode(string[] f, string kind)
+    {
+        Actor At(int i) => new(Id(f[i]), f[i].Length == 8 && f[i].Equals(f[i + 1], StringComparison.OrdinalIgnoreCase)
+            ? null : f[i + 1]);
         Event? row = f[0] switch
         {
-            "20" when f.Length >= 9 && Hex(f[2]) && Hex(f[4]) && Hex(f[6]) => new("cast", f[3], f[7], f[5]),
-            "21" or "22" when f.Length >= 10 && Hex(f[2]) && Hex(f[4]) && Hex(f[6]) => Ability(f),
-            "24" when f.Length >= 19 && Hex(f[2]) && Hex(f[17]) && f[4] is "DoT" or "HoT" &&
-                      uint.TryParse(f[5], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var status) &&
-                      uint.TryParse(f[6], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var amount)
-                => new("periodic", status == 0 ? "" : f[18], f[3], f[4],
-                    f[4] == "DoT" ? amount : 0, f[4] == "HoT" ? amount : 0),
-            "25" when f.Length >= 6 && Hex(f[2]) && Hex(f[4]) => new("death", f[5], f[3], ""),
+            "20" when f.Length >= 9 && Hex(f[2]) && Hex(f[4]) && Hex(f[6])
+                => new(kind, At(2), At(6), f[5], Seconds: Duration(f[8])),
+            "21" or "22" when f.Length >= 10 && Hex(f[2]) && Hex(f[4]) && Hex(f[6]) => Ability(f, At(2), At(6)),
+            "23" when f.Length >= 6 && Hex(f[2]) && Hex(f[4]) => new(kind, At(2), default, f[5]),
+            "24" when f.Length >= 18 && Hex(f[2]) && f[4] is "DoT" or "HoT" &&
+                      Hex(f[5]) && Hex(f[6]) && (Id(f[5]) == 0 || f.Length >= 19 && Hex(f[17]))
+                => new(kind, Id(f[5]) == 0 ? default : At(17), At(2), f[4],
+                    f[4] == "DoT" ? Id(f[6]) : 0, f[4] == "HoT" ? Id(f[6]) : 0,
+                    Hp: Hp(f[7]), MaxHp: Hp(f[8]), Status: f[5]),
+            "25" when f.Length >= 5 && Hex(f[2]) && (f[4] == "" || f.Length >= 6 && Hex(f[4]))
+                => new(kind, f[4] == "" ? default : At(4), At(2)),
             "26" or "30" when f.Length >= 9 && Hex(f[2]) && Hex(f[5]) && Hex(f[7])
-                => new(f[0] == "26" ? "status_gain" : "status_loss", f[6], f[8], f[3]),
+                => new(kind, At(5), At(7), f[3], Status: f[2], Seconds: Duration(f[4]),
+                    Stacks: f.Length > 9 && Hex(f[9]) ? Id(f[9]) : null),
+            "27" when f.Length >= 7 && Hex(f[2]) && Hex(f[6]) => new(kind, default, At(2), Code: f[6]),
+            "33" when f.Length >= 4 && Hex(f[2]) && Hex(f[3]) => new(kind, default, default, Code: f[3], Instance: f[2]),
+            "34" when f.Length >= 7 && Hex(f[2]) && Hex(f[6])
+                => new(kind, At(2), Hex(f[4]) ? At(4) : At(2), Code: f[6]),
+            "35" when f.Length >= 9 && Hex(f[2]) && Hex(f[4]) && Hex(f[8])
+                => new(kind, At(2), At(4), Code: f[8]),
+            "40" or "257" when f.Length >= 4 && Hex(f[3])
+                => new(kind, default, default, Code: f[3], Location: f.Length > 4 && Hex(f[4]) ? f[4] : null),
             _ => null,
         };
-        return row is not null && Label(row.Source) && Label(row.Target) && Label(row.Action) ? row : null;
+        return row is not null && Label(row.Source.Name) && Label(row.Target.Name) && Label(row.Action) ? row : null;
     }
 
-    private static bool Label(string text)
-        => text.Length <= 128 && !text.Any(char.IsControl) && !(text.Length == 8 && Hex(text));
+    private static bool Label(string? text) => text == null || text.Length <= 128 && !text.Any(char.IsControl);
 
-    private static Event Ability(string[] fields)
+    private static Event Ability(string[] fields, Actor source, Actor target)
     {
-        long damage = 0, healing = 0, selfHealing = 0;
+        long damage = 0, healing = 0, selfHealing = 0, counter = 0;
+        bool critical = false, direct = false;
         for (var i = 8; i + 1 < Math.Min(24, fields.Length); i += 2)
         {
             if (!FfxivActionEffectDecoder.TryDecode(fields[i], fields[i + 1], out var effect)) continue;
             if (effect.IsHealing && effect.AppliesToSource) selfHealing += effect.Amount;
             else if (effect.IsHealing) healing += effect.Amount;
-            else if (!effect.AppliesToSource) damage += effect.Amount;
+            else if (effect.IsOutgoingDamage)
+            {
+                damage += effect.Amount;
+                if (effect.IsCounter) counter += effect.Amount;
+            }
+            else continue;
+            critical |= effect.Critical;
+            direct |= effect.DirectHit;
         }
-        return new("ability", fields[3], fields[7], fields[5], damage, healing, selfHealing);
+        return new("ability", source, target, fields[5], damage, healing, selfHealing, counter, critical, direct,
+            fields.Length > 24 ? Hp(fields[24]) : null, fields.Length > 25 ? Hp(fields[25]) : null);
     }
 }

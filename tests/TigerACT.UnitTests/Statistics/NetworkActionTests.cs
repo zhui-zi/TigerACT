@@ -23,6 +23,73 @@ public sealed class NetworkActionTests
     private static ParsedLogLine Result(int second, string target = "4000000a", string packet = "aa01", int hp = 900)
         => new(Start.AddSeconds(second), $"37|time|{target}|Dummy|{packet}|{hp}");
 
+    [Theory]
+    [InlineData("499", "DDD", true)]
+    [InlineData("499", "DDE", true)]
+    [InlineData("499", "1234", false)]
+    [InlineData("353", "1234", true)]
+    [InlineData("353", "5678", false)]
+    [InlineData("0", "2222", true)]
+    public void GuaranteesRequireMatchingActionOrSheetMetadata(string status, string actionId, bool guaranteed)
+    {
+        var estimator = new RaidDpsEstimator(id => id == 0x1234, new HashSet<uint> { 0x2222 });
+        estimator.StartEncounter(Start, Party);
+        estimator.ObserveNetworkLine(Start, $"26|0|{status}|Buff|10|10000001|Player|10000001|Player|00");
+        estimator.Observe(Action(1, "6003|00640000", action: actionId));
+        estimator.ObserveEffectiveDamage(new EffectiveDamageEvent(Start.AddSeconds(1), "10000001", "Player", "",
+            "4000000A", "Dummy", "Shot", 100, true, true, false), Player);
+        var sample = estimator.ResolveHitBaseline("10000001");
+        Assert.Equal(guaranteed ? 0 : 1, sample.CriticalSamples);
+        Assert.Equal(guaranteed ? 0 : 1, sample.DirectHitSamples);
+    }
+
+    [Fact]
+    public void NetworkAndObservedDeathShareOneCombatantKey()
+    {
+        var player = Player with { LogActorId = "10000001" };
+        var tracker = new EncounterDetailTracker();
+        tracker.StartEncounter([player]);
+        tracker.ObserveRawLine(Start, "25|0|10000001|Player|4000000A|Dummy", [player]);
+        tracker.ObserveObservedDeath(Start.AddSeconds(1), player);
+        var death = Assert.Single(tracker.BuildSnapshot(EncounterMode.DutyAttempt).DeathEvents);
+        Assert.Equal(player.LogActorId, death.CombatantId);
+    }
+
+    [Fact]
+    public async Task ExportReplacesFileAndPreservesPrepullFinish()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var path = Path.Combine(root.FullName, "fixture.log");
+            var destination = Path.Combine(root.FullName, "pull.log");
+            var action = Action(1, "03|00690000");
+            action.Fields[1] = action.Timestamp.ToString("O");
+            string[] lines =
+            [
+                $"03|{Start:O}|10000001|Player|1F|64|00000000",
+                $"03|{Start:O}|10000002|Dance|26|64|00000000",
+                $"26|{Start:O}|839|Standard Finish|30|10000002|Dance|10000001|Player|00",
+                string.Join('|', action.Fields),
+            ];
+            await File.WriteAllLinesAsync(path, lines, token);
+            var encounter = Assert.Single(NetworkLogImporter.ImportLines(lines).Encounters);
+            Assert.Contains(lines[2], encounter.ContextHeaderLines);
+            var attacker = encounter.Snapshot.Combatants.Single(c => c.TotalDamage > 0);
+            Assert.Equal(100, attacker.Rdps, 6);
+            Assert.Equal(100, attacker.Adps, 6);
+            Assert.Equal(100, attacker.Ndps, 6);
+            Assert.Equal(5, attacker.RaidBuffReceivedDamage, 6);
+            Assert.Equal("10000002", Assert.Single(attacker.RaidBuffBreakdown!).Actor);
+            await File.WriteAllTextAsync(destination, "old", token);
+            await NetworkLogImporter.ExportEncounterLogAsync(path, encounter, destination, token);
+            var exported = await File.ReadAllLinesAsync(destination, token);
+            Assert.DoesNotContain("old", exported);
+            Assert.All(lines, line => Assert.Contains(line, exported));
+        }
+        finally { root.Delete(true); }
+    }
     [Fact]
     public void ScopeCannotChangeMissingHpInsideAnAction()
     {
@@ -345,7 +412,7 @@ public sealed class NetworkActionTests
     }
 
     [Fact]
-    public void OneHpFloorHasOneSharedBudgetButTimingStillUsesEachReportedHit()
+    public void OneHpFloorSharesTheSameBudgetForDamageAndTiming()
     {
         var ledger = new EffectiveDamageLedger();
         var clock = new EncounterDurationTracker();
@@ -358,16 +425,20 @@ public sealed class NetworkActionTests
         {
             var result = Result(second, hp: 1);
             Assert.Equal(second < 4, ledger.Observe(result));
-            Assert.True(clock.Observe(result, Party));
+            Assert.Equal(second < 4, clock.Observe(result, Party));
         }
 
         var events = new List<EffectiveDamageEvent>();
         ledger.CopyCommittedEvents(0, events);
         Assert.Equal([100L, 50L], events.Select(e => e.Amount));
-        Assert.Equal(2, clock.ResolveActorActiveTimeSeconds("10000001"));
+        Assert.Equal(1, clock.ResolveActorActiveTimeSeconds("10000001"));
     }
 
     [Theory]
+    [InlineData("4051", 0, 0)]
+    [InlineData("404F", 0, 0)]
+    [InlineData("6499", 0, 0)]
+    [InlineData("905F", 0, 0)]
     [InlineData("9076", 0, 0)]
     [InlineData("1D3F", 0, 2)]
     [InlineData("1234", 2, 2)]
@@ -423,5 +494,22 @@ public sealed class NetworkActionTests
         Assert.True(NetworkDamageFallbackParser.TryParse(prefix + empty + "03|00050000|03|12340000", out hit));
         Assert.Equal(5, hit.Damage);
         Assert.False(NetworkDamageFallbackParser.TryParse(prefix + "04|00050000|bad|invalid", out _));
+    }
+
+    [Fact]
+    public void RecapFreezesVictimAndAttackerDefensesAtImpact()
+    {
+        var tracker = new EncounterDetailTracker();
+        tracker.StartEncounter(Party);
+        tracker.ObserveRawLine(Start, "26|0|AB|Rampart|10|10000001|Player|10000001|Player", Party);
+        tracker.ObserveRawLine(Start, "26|0|AC|Reprisal|10|10000001|Player|4000000A|Boss", Party);
+        tracker.ObserveRawLine(Start, "26|0|AD|Addle|1|10000001|Player|4000000A|Boss", Party);
+        tracker.Observe(Action(2, "0003|00640000", "10000001", source: "4000000A|Boss"), Party);
+        tracker.ObserveRawLine(Start.AddSeconds(3), "30|0|AB|Rampart|0|10000001|Player|10000001|Player", Party);
+        tracker.Observe(Action(4, "0003|00640000", "10000001", source: "4000000A|Boss"), Party);
+        tracker.ObserveObservedDeath(Start.AddSeconds(5), Player);
+        var death = Assert.Single(tracker.BuildSnapshot(EncounterMode.DutyAttempt).DeathEvents);
+        Assert.Equal(["Rampart", "Reprisal"], death.RecapEvents![0].ActiveMitigations);
+        Assert.Equal(["Reprisal"], death.RecapEvents[1].ActiveMitigations);
     }
 }

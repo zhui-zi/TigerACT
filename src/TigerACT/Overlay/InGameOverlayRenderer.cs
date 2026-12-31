@@ -51,8 +51,10 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
     public int ActiveNativeWindowCount { get; private set; }
 
-    internal void DrawRaidboss(NativeCactbotSnapshot snapshot, HtmlOverlayWindowSettings settings, string name)
+    internal void DrawRaidboss(NativeCactbotSnapshot snapshot, HtmlOverlayWindowSettings settings, string name,
+        TigerACT.Plugin.CactbotAppearance appearance)
     {
+        nativeCactbotRenderer.Appearance = appearance;
         nativeCactbotRenderer.Draw(snapshot, settings, name);
         ActiveNativeWindowCount++;
     }
@@ -393,7 +395,8 @@ internal sealed class InGameOverlayRenderer : IDisposable
         var local = new Vector2(rawLocal.X * scaleX, rawLocal.Y * scaleY);
         var buttonsMask = BuildButtonsMask();
 
-        if (hovered || active)
+        var releasedOutside = lastMouseStates.TryGetValue(host, out var last) && (last.Buttons & ~buttonsMask) != 0;
+        if (hovered || active || releasedOutside)
         {
             if (!lastMouseStates.TryGetValue(host, out var prev) ||
                 MathF.Abs(prev.X - local.X) >= 0.5f ||
@@ -415,7 +418,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
             }
         }
 
-        if (windowFocused)
+        if (windowFocused && (hovered || active))
         {
             ImGui.SetNextFrameWantCaptureKeyboard(true);
             ForwardKeyboardAndImeInput(host, io);
@@ -536,12 +539,12 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
         var sameSize = slot != null && slot.Wrap.Width == frame.Width && slot.Wrap.Height == frame.Height;
         var spec = RawImageSpecification.Rgba32(frame.Width, frame.Height);
-        if (!sameSize || slot!.Dynamic)
+        if (!sameSize || slot!.Dynamic || frameIndex >= slot.RetryAt)
         {
             IDalamudTextureWrap? candidate = null;
             try
             {
-                var target = sameSize ? slot!.Wrap :
+                var target = sameSize && slot!.Dynamic ? slot!.Wrap :
                     candidate = textureProvider.CreateEmpty(spec, false, true, $"TigerACT.NativeOverlay.{host.OverlayTitle}");
                 if (OverlayTextureUpload.TryWrite((nint)target.Handle.Handle, frame))
                 {
@@ -566,7 +569,10 @@ internal sealed class InGameOverlayRenderer : IDisposable
         {
             var next = textureProvider.CreateFromRaw(spec, frame.RgbaPixels, $"TigerACT.NativeOverlay.{host.OverlayTitle}");
             RetireTexture(host);
-            textures[host] = new(next, frame.FrameId, false);
+            textures[host] = new(next, frame.FrameId, false)
+            {
+                RetryAt = sameSize && !slot!.Dynamic && slot.RetryAt > frameIndex ? slot.RetryAt : frameIndex + 60,
+            };
             return next;
         }
         catch { return slot?.Wrap; }
@@ -599,6 +605,8 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
     private void CleanupStaleTextures()
     {
+        foreach (var host in lastMouseStates.Keys)
+            if (!activeThisFrame.Contains(host)) lastMouseStates.Remove(host);
         if (textures.Count == 0 && lastShowHeaderState.Count == 0)
         {
             return;
@@ -649,6 +657,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
         }
 
         disposed = true;
+        lastMouseStates.Clear();
         foreach (var slot in textures.Values)
         {
             try
@@ -670,6 +679,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
     {
         public IDalamudTextureWrap Wrap { get; } = wrap;
         public bool Dynamic { get; } = dynamic;
+        public long RetryAt { get; init; }
         public long FrameId { get; set; } = frameId;
     }
 

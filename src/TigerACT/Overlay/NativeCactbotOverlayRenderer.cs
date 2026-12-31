@@ -37,6 +37,14 @@ internal sealed class NativeCactbotOverlayRenderer
     private static readonly Vector4 AlertTextColor = new(1.000f, 0.733f, 0.000f, 1.00f);   // #fb0
     private static readonly Vector4 InfoTextColor = new(0.133f, 0.733f, 0.133f, 1.00f);    // #2b2
 
+    private readonly List<NativeCactbotTimelineItem> visibleItems = [];
+    private readonly List<AnimatedTimelineSlot> activeSlots = [];
+    private readonly List<(NativeCactbotAlertLevel Level, string Text)> liveAlerts = [];
+    private readonly List<AnimatedAlertSlot> visibleSlots = [];
+    private readonly List<AlertLayout> layouts = [];
+    private readonly HashSet<string> seenKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> toRemove = [];
+    internal TigerACT.Plugin.CactbotAppearance Appearance { get; set; } = new();
     private readonly UiText text;
     private readonly Action saveConfiguration;
     private readonly Dictionary<string, AnimatedTimelineSlot> timelineAnimations =
@@ -337,8 +345,7 @@ internal sealed class NativeCactbotOverlayRenderer
                 ImGui.SameLine(0, spacing);
                 if (ImGui.Button($"{clickLabel}##cactbot_click_{overlayKey}", new Vector2(clickW, btnHeight)))
                 {
-                    if (settings.IsClickThrough) settings.SetClickThrough(false);
-                    else settings.SetEditing(false);
+                    settings.SetClickThrough(!settings.IsClickThrough);
                     saveConfiguration();
                 }
             }
@@ -406,8 +413,8 @@ internal sealed class NativeCactbotOverlayRenderer
                 timelineOrigin,
                 timelineArea,
                 snapshot.Timelines,
-                snapshot.IsTimelineReversed,
-                snapshot.MaxTimelineRows,
+                Appearance.Direction == 2 || Appearance.Direction == 0 && snapshot.IsTimelineReversed,
+                Appearance.MaxRows > 0 ? Appearance.MaxRows : snapshot.MaxTimelineRows,
                 nowTs,
                 scale,
                 bodyFontPx,
@@ -572,7 +579,7 @@ internal sealed class NativeCactbotOverlayRenderer
         double now,
         float dt)
     {
-        var desiredFontSize = Math.Clamp(15.0f * scale, 13.0f, 34f);
+        var desiredFontSize = Math.Clamp(15.0f * scale * Math.Clamp(Appearance.FontPercent, 70, 160) / 100f, 13.0f, 34f);
         using var fontScope = DactFonts.PushBestForPixels(desiredFontSize, bodyFontPx);
         var font = ImGui.GetFont();
         var nativeFontSize = MathF.Abs(ImGui.GetFontSize() - desiredFontSize) < 1f ? ImGui.GetFontSize() : desiredFontSize;
@@ -583,7 +590,7 @@ internal sealed class NativeCactbotOverlayRenderer
         var rowLimit = Math.Clamp(configuredMaxRows > 0 ? configuredMaxRows : 6, 1, MaximumVisibleTimelines);
         var maxRows = Math.Min(rowLimit, Math.Max(1, (int)MathF.Floor((area.Y + spacing) / stepY)));
 
-        var visibleItems = new List<NativeCactbotTimelineItem>(maxRows);
+        visibleItems.Clear();
         for (var i = 0; i < items.Count && visibleItems.Count < maxRows; i++)
         {
             if (!items[i].IsRemoving)
@@ -592,7 +599,7 @@ internal sealed class NativeCactbotOverlayRenderer
             }
         }
 
-        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        seenKeys.Clear();
         var totalHeight = visibleItems.Count > 0 ? (visibleItems.Count * barHeight) + ((visibleItems.Count - 1) * spacing) : 0f;
         var baseTopY = isReversed ? origin.Y + MathF.Max(0f, area.Y - totalHeight) : origin.Y;
 
@@ -606,7 +613,7 @@ internal sealed class NativeCactbotOverlayRenderer
                 seenKeys.Add(slotKey);
             }
 
-            var targetY = baseTopY + (i * stepY);
+            var targetY = baseTopY + ((Appearance.Direction == 2 ? visibleItems.Count - 1 - i : i) * stepY);
             if (!timelineAnimations.TryGetValue(slotKey, out var slot))
             {
                 var initialRem = CactbotNativeBridge.ComputeInterpolatedRemainingSeconds(item, nowTimestamp);
@@ -629,9 +636,9 @@ internal sealed class NativeCactbotOverlayRenderer
             slot.ExitingAt = null;
         }
 
-        List<string>? toRemove = null;
+        toRemove.Clear();
         var smoothRate = 1f - MathF.Exp(-dt * 16.0f);
-        var activeSlots = new List<AnimatedTimelineSlot>(timelineAnimations.Count);
+        activeSlots.Clear();
 
         foreach (var (key, slot) in timelineAnimations)
         {
@@ -650,7 +657,7 @@ internal sealed class NativeCactbotOverlayRenderer
                 var exitProgress = Math.Clamp((float)((now - exitedAt) / BarExitDuration), 0f, 1f);
                 if (exitProgress >= 1f)
                 {
-                    (toRemove ??= []).Add(key);
+                    toRemove.Add(key);
                     continue;
                 }
 
@@ -686,7 +693,7 @@ internal sealed class NativeCactbotOverlayRenderer
             activeSlots.Add(slot);
         }
 
-        if (toRemove is not null)
+        if (toRemove.Count > 0)
         {
             foreach (var key in toRemove)
             {
@@ -724,7 +731,7 @@ internal sealed class NativeCactbotOverlayRenderer
         }
     }
 
-    private static void DrawClassicTimerBar(
+    private void DrawClassicTimerBar(
         ImDrawListPtr draw,
         ImFontPtr font,
         NativeCactbotTimelineItem item,
@@ -749,7 +756,7 @@ internal sealed class NativeCactbotOverlayRenderer
         // 1. Translucent rounded classic track background.
         var bgColor = IsCustomNonDefaultTrackColor(item.BackgroundColor, out var customBg)
             ? new Vector4(customBg.X, customBg.Y, customBg.Z, Math.Clamp(customBg.W * 0.64f, 0.30f, 0.76f))
-            : TrackBackground;
+            : TrackBackground with { W = Math.Clamp(Appearance.BackgroundPercent, 0, 100) / 100f };
         draw.AddRectFilled(min, max, ColorU32(bgColor, alpha), radius);
 
         // 2. Translucent rounded progress fill (#88f -> #f88 or custom fg), clipped cleanly inside the rounded track.
@@ -841,7 +848,7 @@ internal sealed class NativeCactbotOverlayRenderer
         float bodyFontPx,
         double now)
     {
-        var liveAlerts = new List<(NativeCactbotAlertLevel Level, string Text)>(4);
+        liveAlerts.Clear();
 
         foreach (var item in snapshot.Alarms)
         {
@@ -858,7 +865,7 @@ internal sealed class NativeCactbotOverlayRenderer
             liveAlerts.Add((NativeCactbotAlertLevel.Info, item.Text));
         }
 
-        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        seenKeys.Clear();
         for (var i = 0; i < liveAlerts.Count; i++)
         {
             var (level, message) = liveAlerts[i];
@@ -887,8 +894,8 @@ internal sealed class NativeCactbotOverlayRenderer
             slot.ExitingAt = null;
         }
 
-        List<string>? toRemove = null;
-        var visibleSlots = new List<AnimatedAlertSlot>(alertAnimations.Count);
+        toRemove.Clear();
+        visibleSlots.Clear();
 
         foreach (var (key, slot) in alertAnimations)
         {
@@ -907,7 +914,7 @@ internal sealed class NativeCactbotOverlayRenderer
                 var exitT = Math.Clamp((float)((now - exitedAt) / AlertExitDuration), 0f, 1f);
                 if (exitT >= 1f)
                 {
-                    (toRemove ??= []).Add(key);
+                    toRemove.Add(key);
                     continue;
                 }
 
@@ -930,7 +937,7 @@ internal sealed class NativeCactbotOverlayRenderer
             visibleSlots.Add(slot);
         }
 
-        if (toRemove is not null)
+        if (toRemove.Count > 0)
         {
             foreach (var key in toRemove)
             {
@@ -953,7 +960,7 @@ internal sealed class NativeCactbotOverlayRenderer
         var blockGap = 6f * scale;
         var lineSpacing = 2.0f * scale;
 
-        var layouts = new List<AlertLayout>(visibleSlots.Count);
+        layouts.Clear();
         var totalHeight = 0f;
 
         for (var i = 0; i < visibleSlots.Count; i++)
@@ -967,8 +974,15 @@ internal sealed class NativeCactbotOverlayRenderer
                 _ => Math.Clamp(24.0f * scale, 17f, 54f),
             };
 
+            baseFontSize *= Math.Clamp(Appearance.FontPercent, 70, 160) / 100f;
             using var measureFontScope = DactFonts.PushBestForPixels(baseFontSize, bodyFontPx);
-            var (fittedFont, lines) = WrapAndFitText(slot.Text, baseFontSize, maxTextWidth, maxLines: 2);
+            var key = (slot.Text, baseFontSize, maxTextWidth, ImGui.GetFontSize());
+            if (slot.LayoutKey != key)
+            {
+                slot.LayoutKey = key;
+                slot.Wrapped = WrapAndFitText(slot.Text, baseFontSize, maxTextWidth, maxLines: 2);
+            }
+            var (fittedFont, lines) = slot.Wrapped;
             var lineHeight = MeasureText(fittedFont, "Ag中").Y * 0.96f;
             var blockHeight = (lines.Count * lineHeight) + (Math.Max(0, lines.Count - 1) * lineSpacing);
 
@@ -1003,6 +1017,13 @@ internal sealed class NativeCactbotOverlayRenderer
                     _ => InfoTextColor,
                 };
 
+                var strength = slot.Level switch
+                {
+                    NativeCactbotAlertLevel.Alarm => Appearance.AlarmPercent,
+                    NativeCactbotAlertLevel.Alert => Appearance.AlertPercent,
+                    _ => Appearance.InfoPercent,
+                };
+                textColor = Vector4.Lerp(Vector4.One, textColor, Math.Clamp(strength, 0, 100) / 100f);
                 var baseSize = MathF.Max(14f, layout.FontSize * verticalScale);
                 var drawFontSize = baseSize * slot.ZoomFactor;
 
@@ -1511,6 +1532,8 @@ internal sealed class NativeCactbotOverlayRenderer
         public required string OverlayKey { get; init; }
         public NativeCactbotAlertLevel Level { get; set; }
         public required string Text { get; set; }
+        public (string, float, float, float) LayoutKey;
+        public (float FontSize, List<string> Lines) Wrapped = (0, []);
         public float Alpha { get; set; } = 1f;
         public float ZoomFactor { get; set; } = 1f;
         public double EnteredAt { get; set; }

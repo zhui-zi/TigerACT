@@ -28,7 +28,15 @@ public sealed record Combatant(
     long TotalHealingTaken = 0,
     long TotalOverheal = 0,
     int HealHits = 0,
-    int CriticalHeals = 0)
+    int CriticalHeals = 0,
+    double Adps = 0,
+    double Ndps = 0,
+    double RaidBuffGivenDamage = 0,
+    double RaidBuffReceivedDamage = 0,
+    double ActiveTimeSeconds = 0,
+    double ActiveUptimePercent = 0,
+    double EHps = 0,
+    IReadOnlyList<TigerACT.ActRuntime.RaidBuffTransfer>? RaidBuffBreakdown = null)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     [Newtonsoft.Json.JsonIgnore]

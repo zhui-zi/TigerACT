@@ -2,8 +2,9 @@
 param(
     [string]$Version,
     [string]$DalamudPath = $env:DALAMUD_HOME,
-    [string]$DalamudRepoPath = (Join-Path (Split-Path -Parent $PSScriptRoot) '..\DalamudPlugins'),
+    [string]$DalamudRepoPath,
     [switch]$SyncDalamudRepo,
+    [switch]$RunTests,
     [switch]$SkipBuild,
     [switch]$SkipVerify
 )
@@ -16,6 +17,12 @@ $csprojPath = Join-Path $repoRoot 'src\TigerACT\TigerACT.csproj'
 $iconSource = Join-Path $repoRoot 'assets\icon.png'
 $distDir = Join-Path $repoRoot 'dist'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+. (Join-Path $PSScriptRoot 'parser-references.ps1')
+
+function ConvertTo-PluginMasterJson([object[]]$Entries) {
+    return (ConvertTo-Json -InputObject $Entries -Depth 10).Replace("`r`n", "`n") + "`n"
+}
 
 function Read-ProjectVersion([string]$Path) {
     [xml]$doc = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
@@ -58,14 +65,22 @@ if (-not $DalamudPath) {
     }
 }
 
-if (-not $SkipBuild) {
+if ($RunTests) {
+    $pwsh = Join-Path $repoRoot 'artifacts\pwsh\pwsh.exe'
+    if (-not (Test-Path -LiteralPath $pwsh)) { $pwsh = 'pwsh.exe' }
+    & $pwsh -NoProfile -File (Join-Path $repoRoot 'build.ps1') -TestGroup quick -DalamudPath $DalamudPath
+    if ($LASTEXITCODE -ne 0) { throw "Quick tests failed with exit code $LASTEXITCODE" }
+}
+
+if (-not $SkipBuild -and -not $RunTests) {
     if (-not $DalamudPath -or -not (Test-Path -LiteralPath (Join-Path $DalamudPath 'Dalamud.dll'))) {
         throw 'Set DALAMUD_HOME or pass -DalamudPath with the Dalamud API 15 directory.'
     }
     $resolvedDalamud = (Resolve-Path -LiteralPath $DalamudPath).Path.TrimEnd('\')
     Push-Location -LiteralPath $repoRoot
     try {
-        & dotnet build 'src\TigerACT\TigerACT.csproj' -c Release --nologo "-p:DalamudLibPath=$resolvedDalamud\" '-clp:ErrorsOnly;Summary'
+        Restore-ParserReferences
+        & dotnet build 'src\TigerACT\TigerACT.csproj' -c Release --nologo "-p:DalamudLibPath=$resolvedDalamud/" '-clp:ErrorsOnly;Summary'
         if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE" }
     }
     finally {
@@ -81,13 +96,19 @@ if (-not (Test-Path -LiteralPath $packagedZip)) {
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($packagedZip)
 try {
-    $manifestEntry = $zip.Entries | Where-Object { $_.FullName -eq 'TigerACT.json' }
-    $dllEntry = $zip.Entries | Where-Object { $_.FullName -eq 'TigerACT.dll' }
-    $licenseEntry = $zip.Entries | Where-Object { $_.FullName -eq 'LICENSE' }
-    $noticeEntry = $zip.GetEntry('NOTICE.md')
-    if ($null -eq $manifestEntry -or $null -eq $dllEntry -or $null -eq $licenseEntry -or $null -eq $noticeEntry) {
-        throw 'latest.zip is missing TigerACT.json, TigerACT.dll, LICENSE, or NOTICE.md.'
+    $files = @{}
+    foreach ($file in $zip.Entries) {
+        $name = $file.FullName.Replace('\', '/')
+        if ($name -match '(^|/)(FFXIV_ACT_Plugin[^/]*\.dll|Unscrambler\.dll)$|\.zip$') {
+            throw "Forbidden package file $name"
+        }
+        $files.Add($name, $file)
     }
+    foreach ($name in 'TigerACT.json','TigerACT.dll','TigerACT.ActRuntime.dll','host/AdvancedCombatTracker.exe',
+            'mcp/TigerACT.Mcp.exe','LICENSE','NOTICE.md') {
+        if (!$files.ContainsKey($name)) { throw "Missing package file $name" }
+    }
+    $manifestEntry = $files['TigerACT.json']
     $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [Text.Encoding]::UTF8)
     try {
         $manifest = $reader.ReadToEnd() | ConvertFrom-Json
@@ -100,6 +121,9 @@ finally {
     $zip.Dispose()
 }
 
+if ($manifest.InternalName -cne 'TigerACT' -or $manifest.DalamudApiLevel -ne 15) {
+    throw 'Unexpected plugin manifest.'
+}
 if ([string]$manifest.AssemblyVersion -ne $currentVersion) {
     throw "Manifest AssemblyVersion ($($manifest.AssemblyVersion)) does not match TigerACT.csproj Version ($currentVersion)."
 }
@@ -110,6 +134,7 @@ Copy-Item -LiteralPath $packagedZip -Destination $versionedZip -Force
 Write-Host "Staged release archive: $versionedZip"
 
 if ($SyncDalamudRepo) {
+    if (!$DalamudRepoPath) { $DalamudRepoPath = Join-Path $repoRoot '..\DalamudPlugins' }
     $resolvedDalamudRepo = (Resolve-Path -LiteralPath $DalamudRepoPath).Path
     $pluginMasterPath = Join-Path $resolvedDalamudRepo 'pluginmaster.json'
     if (-not (Test-Path -LiteralPath $pluginMasterPath)) {
@@ -156,6 +181,9 @@ if ($SyncDalamudRepo) {
     $replaced = $false
     foreach ($item in $existing) {
         if ([string]$item.InternalName -eq 'TigerACT') {
+            if ($item.PSObject.Properties['DownloadCount']) {
+                $entry.DownloadCount = $item.DownloadCount
+            }
             [void]$entries.Add($entry)
             $replaced = $true
         }
@@ -167,7 +195,7 @@ if ($SyncDalamudRepo) {
         [void]$entries.Add($entry)
     }
 
-    $json = ($entries | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
+    $json = ConvertTo-PluginMasterJson $entries
     [IO.File]::WriteAllText($pluginMasterPath, $json, $utf8NoBom)
     Write-Host "Updated $pluginMasterPath and plugins/TigerACT/ for TigerACT $currentVersion"
 

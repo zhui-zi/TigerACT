@@ -9,7 +9,7 @@ namespace TigerACT.Host.FflogsUpload;
 // The --fflogs-upload mode of the Host executable (see FflogsUploadProtocol for why it exists).
 internal static class FflogsUploadServer
 {
-    private static async Task WatchParentAsync(int parentProcessId, bool parentStdin, CancellationTokenSource stop)
+    internal static async Task WatchParentAsync(int parentProcessId, bool parentStdin, CancellationTokenSource stop)
     {
         try
         {
@@ -34,7 +34,8 @@ internal static class FflogsUploadServer
         }
         finally
         {
-            await stop.CancelAsync().ConfigureAwait(false);
+            try { await stop.CancelAsync().ConfigureAwait(false); }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -67,30 +68,41 @@ internal static class FflogsUploadServer
 
         using var stop = new CancellationTokenSource();
         var stopping = stop.Token;
-        var parent = WatchParentAsync(parentProcessId, args.Contains(FflogsUploadProtocol.ParentStdinArgument), stop);
+        var parent = WatchParentAsync(parentProcessId, false, stop);
+        if (args.Contains(FflogsUploadProtocol.ParentStdinArgument))
+            parent = Task.WhenAny(parent, WatchParentAsync(parentProcessId, true, stop));
         using var session = new FflogsUploadSession(Path.GetFullPath(cacheRoot), loopbackSite);
         UploadLog.Info($"FFLogs upload helper ready for process {parentProcessId}.");
-        while (!stop.IsCancellationRequested)
+        var requests = new List<Task>();
+        try
         {
-            var pipe = new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.InOut,
-                NamedPipeServerStream.MaxAllowedServerInstances,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-            try
+            while (!stopping.IsCancellationRequested)
             {
-                await pipe.WaitForConnectionAsync(stopping).ConfigureAwait(false);
+                var pipe = HostPipe.Create(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances);
+                try
+                {
+                    await pipe.WaitForConnectionAsync(stopping).ConfigureAwait(false);
+                    if (!HostPipe.IsParent(pipe, parentProcessId))
+                    {
+                        pipe.Dispose();
+                        continue;
+                    }
+                    requests.RemoveAll(task => task.IsCompletedSuccessfully);
+                    requests.Add(Task.Run(() => ServeAsync(pipe, session, stopping)));
+                }
+                catch
+                {
+                    pipe.Dispose();
+                    throw;
+                }
             }
-            catch (OperationCanceledException)
-            {
-                await pipe.DisposeAsync().ConfigureAwait(false);
-                break;
-            }
-
-            _ = Task.Run(() => ServeAsync(pipe, session, stopping), CancellationToken.None);
         }
-
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            await Task.WhenAll(requests).ConfigureAwait(false);
+        }
         await parent.ConfigureAwait(false);
         return 0;
     }
@@ -106,20 +118,16 @@ internal static class FflogsUploadServer
             using var call = CancellationTokenSource.CreateLinkedTokenSource(stopping);
             // The game side closes its end when the player cancels.
             var watch = CancelOnDisconnectAsync(pipe, call);
-            FflogsUploadResponse response;
             try
             {
-                response = await session.HandleAsync(request, call.Token).ConfigureAwait(false);
+                var response = await session.HandleAsync(request, call.Token).ConfigureAwait(false);
+                await FflogsUploadProtocol.WriteAsync(pipe, response, stopping).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            finally
             {
-                // Nobody reads an answer on a pipe the caller already closed.
-                return;
+                await call.CancelAsync().ConfigureAwait(false);
+                await watch.ConfigureAwait(false);
             }
-
-            await FflogsUploadProtocol.WriteAsync(pipe, response, stopping).ConfigureAwait(false);
-            await call.CancelAsync().ConfigureAwait(false);
-            await watch.ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or InvalidDataException)
         {
@@ -267,6 +275,7 @@ internal sealed class FflogsUploadSession : IDisposable
                 lock (sync)
                 {
                     prepared = fights;
+                    encounterFiles = [];
                     preparedFileName = source.Name;
                 }
 
@@ -278,17 +287,19 @@ internal sealed class FflogsUploadSession : IDisposable
                 var options = RequireOptions(request);
                 IReadOnlyList<ParserEngine.FightUpload> fights;
                 string fileName;
+                string[] files;
                 lock (sync)
                 {
                     fights = prepared;
+                    files = encounterFiles;
                     fileName = preparedFileName;
                 }
 
                 var indices = (request.FightIndices ?? []).Distinct().Order().ToArray();
                 if (indices.Any(index => index < 0 || index >= fights.Count) ||
-                    (encounterFiles.Length > 0 && indices.Length != 1))
+                    (files.Length > 0 && indices.Length != 1))
                     throw new FflogsUploadFailure(FflogsUploadProtocol.NoFights, "请选择有效的战斗场次。");
-                if (encounterFiles.Length > 0) fileName = encounterFiles[indices[0]];
+                if (files.Length > 0) fileName = files[indices[0]];
                 var selected = indices.Select(index => fights[index]).ToList();
                 if (selected.Count == 0)
                     throw new FflogsUploadFailure(FflogsUploadProtocol.NoFights, "No prepared fight was selected.");
@@ -373,9 +384,12 @@ internal sealed class FflogsUploadSession : IDisposable
         if (matches.Count > 0 && request.Operation == FflogsUploadProtocol.PrepareEncounter)
         {
             var ordered = matches.OrderBy(item => Math.Abs(item.Upload.FightEndTime - end)).ToArray();
-            prepared = ordered.Select(item => item.Upload).ToArray();
-            encounterFiles = ordered.Select(item => item.File).ToArray();
-            return Reply() with { Fights = Summarize(prepared, encounterFiles) };
+            lock (sync)
+            {
+                prepared = ordered.Select(item => item.Upload).ToArray();
+                encounterFiles = ordered.Select(item => item.File).ToArray();
+                return Reply() with { Fights = Summarize(prepared, encounterFiles) };
+            }
         }
 
         if (matches.Count == 1 && Math.Abs(matches[0].Upload.FirstEventTime - start) <= AutomaticMatchToleranceMs &&

@@ -80,7 +80,8 @@ public sealed record ActDeathRecapEventSnapshot(
     bool IsDirect = false,
     long? TargetHpAfter = null,
     long? TargetMaxHp = null,
-    string? SourceId = null);
+    string? SourceId = null,
+    IReadOnlyList<string>? ActiveMitigations = null);
 
 public sealed record ActDeathEventSnapshot(
     DateTimeOffset Timestamp,
@@ -90,6 +91,32 @@ public sealed record ActDeathEventSnapshot(
     string? LastDamageAction = null,
     long LastDamageAmount = 0,
     IReadOnlyList<ActDeathRecapEventSnapshot>? RecapEvents = null);
+
+public sealed record RaidBuffTransfer(uint StatusId, string Actor, bool Given, double Damage);
+
+internal readonly record struct RaidTransfers(IReadOnlyList<RaidBuffTransfer> Items)
+{
+    public double GivenDamage => Items.Sum(x => x.Given ? x.Damage : 0);
+    public double ReceivedSingleTargetDamage => Items.Sum(x => !x.Given && x.StatusId is 0x839 or 0x721 or 0xF2F or 0xF31 ? x.Damage : 0);
+    public double ReceivedRaidWideDamage => Items.Sum(x => !x.Given ? x.Damage : 0) - ReceivedSingleTargetDamage;
+
+    public ActCombatantSnapshot Apply(ActCombatantSnapshot row, double duration, double active, double healingDuration)
+    {
+        var single = ReceivedSingleTargetDamage;
+        var received = single + ReceivedRaidWideDamage;
+        return row with
+        {
+            Adps = Math.Max(0, row.TotalDamage - single) / duration,
+            Ndps = Math.Max(0, row.TotalDamage - received) / duration,
+            RaidBuffGivenDamage = GivenDamage,
+            RaidBuffReceivedDamage = received,
+            RaidBuffBreakdown = Items,
+            ActiveTimeSeconds = active,
+            ActiveUptimePercent = Math.Clamp(active * 100 / duration, 0, 100),
+            EHps = Math.Max(0, row.TotalHealing - row.TotalOverheal) / Math.Max(1, healingDuration),
+        };
+    }
+}
 
 public sealed record ActCombatantSnapshot(
     string Id,
@@ -114,4 +141,12 @@ public sealed record ActCombatantSnapshot(
     long TotalHealingTaken = 0,
     long TotalOverheal = 0,
     int HealHits = 0,
-    int CriticalHeals = 0);
+    int CriticalHeals = 0,
+    double Adps = 0,
+    double Ndps = 0,
+    double RaidBuffGivenDamage = 0,
+    double RaidBuffReceivedDamage = 0,
+    double ActiveTimeSeconds = 0,
+    double ActiveUptimePercent = 0,
+    double EHps = 0,
+    IReadOnlyList<TigerACT.ActRuntime.RaidBuffTransfer>? RaidBuffBreakdown = null);

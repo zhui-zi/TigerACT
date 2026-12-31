@@ -24,6 +24,92 @@ public sealed class RaidDpsIdentityTests
             $"26|0|{status}|Hit|30.0|{sourceId}|{source}|{targetId}|{target}|00");
 
     [Theory]
+    [InlineData("太阳神之衡", "24", 10300)]
+    [InlineData("战争神之枪", "24", 10600)]
+    [InlineData("太阳神之衡", "15", 10600)]
+    [InlineData("战争神之枪", "15", 10300)]
+    public void ChineseCardsUseTargetRoleIncludingBlueMage(string name, string job, int damage)
+    {
+        var estimator = new RaidDpsEstimator();
+        estimator.ObserveNetworkLine(Start, $"03|0|{First}|Alex|{job}|64|00000000");
+        estimator.StartEncounter(Start, [AlexA, Dance]);
+        estimator.ObserveNetworkLine(Start.AddSeconds(1), $"26|0|FFFF|{name}|15|{Dancer}|Dance|{First}|Alex|00");
+        estimator.ObserveEffectiveDamage(Hit(2, First, "Alex", damage), AlexA);
+        Assert.Equal(10000, estimator.ResolveRate(AlexA, damage, 1), 6);
+        Assert.Equal(damage - 10000, estimator.ResolveTransfers(AlexA).ReceivedSingleTargetDamage, 6);
+    }
+    [Fact]
+    public void ClientHookAndDummyDoNotTransferPeriodicDamageWithoutDirectConfirmation()
+    {
+        var estimator = new RaidDpsEstimator();
+        estimator.StartEncounter(Start, [AlexA, Dance]);
+        Apply(estimator, Dancer, "Dance", First, "Alex", "312");
+        estimator.ObserveEffectiveDamage(Hit(4, First, "Alex", 10000, periodic: true), AlexA);
+        Assert.Equal(0, estimator.ResolveLiveRate(Dance, 0, 10, false));
+        Assert.Equal(2000, estimator.ResolveLiveRate(AlexA, 20000, 10, false));
+        Assert.True(estimator.ResolveLiveRate(Dance, 0, 10, true) > 0);
+    }
+    [Theory]
+    [InlineData("312", 0.04958677686)]
+    [InlineData("08D", 0.04494382022)]
+    [InlineData("8A8", 0.01032702238)]
+    [InlineData("8AA", 0.00700934579)]
+    public void DotTransfersOnlyTheExpectedBonusToZeroDamageSupport(string status, double fraction)
+    {
+        var estimator = new RaidDpsEstimator();
+        estimator.StartEncounter(Start, [AlexA, Dance]);
+        Apply(estimator, Dancer, "Dance", First, "Alex", status);
+        estimator.ObserveEffectiveDamage(Hit(4, First, "Alex", 100000, periodic: true), AlexA);
+        Assert.Equal(fraction, estimator.ResolveRate(Dance, 0, 1) / 100000, 8);
+        Assert.Equal(1 - fraction, estimator.ResolveRate(AlexA, 100000, 1) / 100000, 8);
+    }
+
+    [Theory]
+    [InlineData("01", 10200)]
+    [InlineData("02", 10400)]
+    [InlineData("03", 10600)]
+    [InlineData("00", 10400)]
+    public void FinaleUsesCodaAndLatestCaster(string param, long damage)
+    {
+        var estimator = new RaidDpsEstimator();
+        estimator.StartEncounter(Start, [AlexA, AlexB, Dance]);
+        Apply(estimator, Second, "Other", First, "Alex", "B94");
+        estimator.ObserveNetworkLine(Start.AddSeconds(4), $"26|0|B94|Finale|20|{Dancer}|Dance|{First}|Alex|{param}");
+        estimator.ObserveEffectiveDamage(Hit(5, First, "Alex", damage), AlexA);
+        Assert.Equal(10000, estimator.ResolveRate(AlexA, damage, 1), 6);
+        Assert.Equal(0, estimator.ResolveRate(AlexB, 0, 1));
+        Assert.Equal(damage - 10000, estimator.ResolveRate(Dance, 0, 1), 6);
+    }
+
+    [Theory]
+    [InlineData("312")]
+    [InlineData("08D")]
+    [InlineData("721")]
+    [InlineData("4C5")]
+    public void OwnRateBuffDoesNotTrainBaseline(string status)
+    {
+        var estimator = new RaidDpsEstimator();
+        estimator.StartEncounter(Start, [AlexA]);
+        Apply(estimator, First, "Alex", status == "4C5" ? "40000001" : First, "Actor", status);
+        estimator.ObserveEffectiveDamage(Hit(4, First, "Alex", 1000), AlexA);
+        Assert.Equal(0, estimator.ResolveHitBaseline(First).CriticalSamples);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DotUsesDebuffOnlyWhileActiveAtTickTime(bool application)
+    {
+        var estimator = new RaidDpsEstimator();
+        estimator.StartEncounter(Start, [AlexA, Dance]);
+        if (application) Apply(estimator, First, "Alex", "40000001", "Dummy", "1234");
+        Apply(estimator, Dancer, "Dance", "40000001", "Dummy", "F09", 4);
+        estimator.ObserveNetworkLine(Start.AddSeconds(6), $"30|0|F09|Hit|0|{Dancer}|Dance|40000001|Dummy");
+        foreach (var time in new[] { 5, 7 })
+            estimator.ObserveEffectiveDamage(Hit(time, First, "Alex", 10500, periodic: true), AlexA);
+        Assert.Equal(500, estimator.ResolveRate(Dance, 0, 1), 6);
+    }
+    [Theory]
     [InlineData("Bao@B", "Dance@C")]
     [InlineData("Alex@B", "Dance@C")]
     [InlineData("Bao@B", "Alex@C")]
@@ -184,5 +270,30 @@ public sealed class RaidDpsIdentityTests
         var dancer = estimator.ResolveRate(Dancer, 1000, 10);
         Assert.True(first < 2000 && second > 1000 && dancer > 100);
         Assert.Equal(3200, first + second + dancer, 6);
+    }
+
+    [Fact]
+    public void TransfersSeparatePartnerAndPartyAndConserveDamage()
+    {
+        var estimator = new RaidDpsEstimator();
+        estimator.StartEncounter(Start, [AlexA, AlexB, Dance]);
+        Apply(estimator, Dancer, "Dance", First, "Alex");
+        estimator.ObserveEffectiveDamage(Hit(4, First, "Alex", 10500), AlexA);
+        Apply(estimator, Second, "Other", First, "Alex", "756", 40);
+        estimator.ObserveEffectiveDamage(Hit(41, First, "Alex", 10600), AlexA);
+
+        var totals = estimator.ResolveTransfers(AlexA);
+        Assert.Equal(500, totals.ReceivedSingleTargetDamage, 6);
+        Assert.Equal(600, totals.ReceivedRaidWideDamage, 6);
+        Assert.Equal(500, estimator.ResolveTransfers(Dance).GivenDamage, 6);
+        Assert.Equal(600, estimator.ResolveTransfers(AlexB).GivenDamage, 6);
+        Assert.Contains(totals.Items, b => !b.Given && b.Actor == Dancer && b.StatusId == 0x839);
+        var row = totals.Apply(new(First, "Alex", "SMN", true, 21100, 6000, 0, TotalOverheal: 1500), 50, 37, 60);
+        Assert.Equal(412, row.Adps, 6);
+        Assert.Equal(400, row.Ndps, 6);
+        Assert.Equal(74, row.ActiveUptimePercent);
+        Assert.Equal(75, row.EHps);
+        estimator.Reset();
+        Assert.Empty(estimator.ResolveTransfers(AlexA).Items);
     }
 }

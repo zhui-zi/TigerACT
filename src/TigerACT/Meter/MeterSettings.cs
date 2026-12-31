@@ -24,6 +24,9 @@ public enum DpsMetric
     EncDps,
     ExtDps,
     Rdps,
+    Adps,
+    Ndps,
+    PersonalDps = Dps,
 }
 
 public enum PlayerIdentityMode
@@ -57,7 +60,7 @@ public enum MeterColumns
 {
     None = 0, Share = 1, Total = 2, Hps = 4, Critical = 8,
     Direct = 16, CriticalDirect = 32, Highest = 64, Deaths = 128, Rdps = 256, EncDps = 512,
-    Effective = 1024, Overheal = 2048, Taken = 4096, Received = 8192,
+    Effective = 1024, Overheal = 2048, Taken = 4096, Received = 8192, EHps = 16384, Uptime = 32768,
 }
 
 public sealed class MeterSettings
@@ -76,6 +79,8 @@ public sealed class MeterSettings
         MeterColumns.Taken | MeterColumns.Received;
     internal const MeterColumns DefaultColumns = SupportColumns | MeterColumns.Share | MeterColumns.Critical |
         MeterColumns.Direct | MeterColumns.Highest | MeterColumns.Deaths;
+    public float? WindowLeft { get; set; }
+    public float? WindowTop { get; set; }
     public int Width { get; set; } = DefaultWidth;
     public int Height { get; set; }
     public bool ShowJob { get; set; } = true;

@@ -37,7 +37,7 @@ internal readonly struct MeterScore
     internal string Text => source is null ? "—" :
         $"{Math.Round(source.FflogsPercentile!.Value):0}{(source.FflogsDataStale ? "*" : "")}";
     internal string Description => source is null ? "" :
-        $"FF Logs · DPS 估算 {Text} · {source.FflogsEncounterName}\n" +
+        $"FF Logs · {source.FflogsMetric} 估算 {Text} · {source.FflogsEncounterName}\n" +
         $"参考数据 {source.FflogsDataUpdatedAt!.Value.LocalDateTime:yyyy-MM-dd HH:mm}" +
         (source.FflogsDataStale ? "（已过期）" : "");
 }

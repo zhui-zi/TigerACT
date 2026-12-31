@@ -17,6 +17,7 @@ internal sealed class EncounterDurationTracker
     private readonly Dictionary<string, ActorPresence> actors =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ActorOwnership owners = new();
+    private readonly Dictionary<string, long> remainingHp = new(StringComparer.OrdinalIgnoreCase);
     private readonly PendingActionQueue<PendingDamage> pendingActions = new();
     private readonly Queue<ParsedLogLine> preEncounterRawLines = new();
     private readonly Dictionary<string, TargetTimeline> targets =
@@ -48,6 +49,7 @@ internal sealed class EncounterDurationTracker
         {
             this.confirmActionDamage = confirmActionDamage;
             pendingActions.Clear();
+            remainingHp.Clear();
             targets.Clear();
             retiredTargetLifetimes.Clear();
             actorActivity.Clear();
@@ -72,6 +74,7 @@ internal sealed class EncounterDurationTracker
         {
             encounterActive = false;
             pendingActions.Clear();
+            remainingHp.Clear();
             preEncounterRawLines.Clear();
         }
     }
@@ -86,6 +89,7 @@ internal sealed class EncounterDurationTracker
             actors.Clear();
             owners.Clear();
             pendingActions.Clear();
+            remainingHp.Clear();
             preEncounterRawLines.Clear();
             targets.Clear();
             retiredTargetLifetimes.Clear();
@@ -311,9 +315,9 @@ internal sealed class EncounterDurationTracker
         if (pendingActions.Confirm(fields, out var resultHp) is not { } item)
             return false;
 
-        var effectiveDamage = resultHp <= 1
-            ? Math.Min(item.Amount, Math.Max(0, item.TargetCurrentHp ?? 0))
-            : item.Amount;
+        var hp = remainingHp.GetValueOrDefault(item.TargetId, item.TargetCurrentHp ?? 0);
+        var effectiveDamage = resultHp <= 1 ? Math.Min(item.Amount, Math.Max(0, hp)) : item.Amount;
+        remainingHp[item.TargetId] = resultHp <= 1 ? Math.Max(0, hp - effectiveDamage) : resultHp;
         if (effectiveDamage <= 0)
         {
             return false;

@@ -467,13 +467,16 @@ internal sealed class TriggernometryActorVfxBackend : IDisposable
             activeHandles.Clear();
         }
 
-        foreach (var handle in handles)
+        try
         {
-            destroyHook.Original(handle, 1);
+            foreach (var handle in handles)
+                destroyHook.Original(handle, 1);
         }
-
-        destroyHook.Disable();
-        destroyHook.Dispose();
+        finally
+        {
+            try { destroyHook.Disable(); }
+            finally { destroyHook.Dispose(); }
+        }
     }
 
     private void OnGameDestroy(nint handle, byte freeFlags)

@@ -199,8 +199,44 @@ public sealed class AudioRoutingTests : IDisposable
         Assert.Single(sounds);
     }
 
+    [Fact]
+    public async Task EdgeQueueWaitsAndInterruptCancelsBothPendingCalls()
+    {
+        settings.TtsBackend = TtsBackendMode.EdgeTtsDalamud;
+        settings.QueuePolicy = TtsQueuePolicy.Queue;
+        edge.Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(manager.Speak("first"));
+        Assert.True(manager.Speak("second"));
+        Assert.Equal(1, edge.Attempts);
+        var firstToken = edge.Token;
+        settings.QueuePolicy = TtsQueuePolicy.Interrupt;
+        var pending = edge.Pending;
+        edge.Pending = null;
+        Assert.True(manager.Speak("third"));
+        Assert.True(firstToken.IsCancellationRequested);
+        Assert.Equal(1, edge.StopCount);
+        pending.SetResult(new(true));
+        await pending.Task;
+        Assert.Equal(2, edge.Attempts);
+        Assert.False(edge.Token.IsCancellationRequested);
+        manager.Dispose();
+        Assert.True(edge.Token.IsCancellationRequested);
+        Assert.Equal(2, edge.StopCount);
+    }
+
+    [Fact]
+    public void StopBeforePlayDoesNotStartDevice()
+    {
+        var gate = new WasapiAudioPlayer.PlaybackGate();
+        Assert.True(gate.Stop(out var playing));
+        Assert.False(playing);
+        Assert.False(gate.Start(CancellationToken.None, () => Assert.Fail("Started after stop")));
+        Assert.False(new WasapiAudioPlayer.PlaybackGate().Start(new(true), () => Assert.Fail("Started after cancellation")));
+    }
     private sealed class EdgeBridge : IEdgeTtsBridge
     {
+        public TaskCompletionSource<EdgeTtsSpeakResult>? Pending { get; set; }
+        public CancellationToken Token { get; private set; }
         public EdgeTtsStatus Status { get; set; } = new(true, true, true, "1.1.0.0", SupportsStopIpc: true);
         public EdgeTtsSpeakResult Result { get; set; } = new(true);
         public int Attempts { get; private set; }
@@ -212,6 +248,8 @@ public sealed class AudioRoutingTests : IDisposable
         public Task<EdgeTtsSpeakResult> TrySpeakAsync(string text, AudioSettings settings, CancellationToken cancellationToken)
         {
             Attempts++;
+            Token = cancellationToken;
+            if (Pending != null) return Pending.Task;
             if (Result.Succeeded) Spoken.Add(text);
             return Task.FromResult(Result);
         }

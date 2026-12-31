@@ -9,7 +9,7 @@ internal sealed partial class HtmlOverlayForm
     {
         try
         {
-            ReleaseLoader();
+            loader.Release();
             initializationGate.Dispose();
             lifecycleCancellation.Dispose();
             ready.Dispose();

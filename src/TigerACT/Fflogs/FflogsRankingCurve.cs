@@ -7,10 +7,8 @@ internal sealed class FflogsRankingCurve(IReadOnlyList<FflogsCurvePoint> points)
     private const int RowsPerPage = 100;
     private const int PageLimit = 4096;
 
-    internal static readonly IReadOnlyList<double> Percentiles = Enumerable.Range(0, 101)
-        .Where(p => p <= 25 || p >= 95 || p % 5 == 0)
-        .Select(p => (double)p)
-        .ToArray();
+    internal static readonly IReadOnlyList<double> Percentiles =
+        [0, 5, 10, 15, 20, 25, 35, 50, 65, 75, 80, 85, 90, 95, 97, 98, 99, 100];
 
     // Sort once per cache entry. Preserve ranking order within tied samples.
     private readonly FflogsCurvePoint[] ordered = points.OrderBy(p => p.Amount).ToArray();
@@ -83,7 +81,7 @@ internal sealed class FflogsRankingCurve(IReadOnlyList<FflogsCurvePoint> points)
 
         return new(target.EncounterId, first.EncounterName, target.SpecName, DateTimeOffset.UtcNow, samples,
             target.Difficulty, target.Scope.CacheRegion, target.Scope.Partition,
-            CurrentFflogsEncounterTable.RankingMetric, FflogsEstimateService.CurrentCurveFormatVersion);
+            target.Scope.Metric, FflogsEstimateService.CurrentCurveFormatVersion);
     }
 
     private static async Task<int> CountRowsAsync(Func<int, ValueTask<FflogsRankingPage>> read)

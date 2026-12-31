@@ -191,7 +191,8 @@ public sealed class NativeEdgeTtsSynthesizer : IDisposable
         {
             if (Directory.Exists(cacheDirectory))
             {
-                foreach (var file in Directory.EnumerateFiles(cacheDirectory, "*.mp3"))
+                foreach (var file in Directory.EnumerateFiles(cacheDirectory, "*.mp3")
+                             .Concat(Directory.EnumerateFiles(cacheDirectory, "*.tmp")))
                 {
                     try
                     {
@@ -531,16 +532,36 @@ public sealed class NativeEdgeTtsSynthesizer : IDisposable
 
     private void TryWriteDiskCache(string diskPath, byte[] mp3)
     {
+        var tmp = $"{diskPath}.{Guid.NewGuid():N}.tmp";
         try
         {
             Directory.CreateDirectory(cacheDirectory);
-            var tmp = $"{diskPath}.{Guid.NewGuid():N}.tmp";
             File.WriteAllBytes(tmp, mp3);
             File.Move(tmp, diskPath, overwrite: true);
+            TrimDiskCache(cacheDirectory);
         }
         catch
         {
             // Disk cache failure must never prevent in-memory playback.
+        }
+        finally
+        {
+            try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    internal static void TrimDiskCache(string directory)
+    {
+        long bytes = 0;
+        var count = 0;
+        foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.mp3").OrderByDescending(f => f.LastWriteTimeUtc))
+        {
+            if (count >= 256 || bytes + file.Length > 64L * 1024 * 1024) file.Delete();
+            else
+            {
+                bytes += file.Length;
+                count++;
+            }
         }
     }
 

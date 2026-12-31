@@ -12,6 +12,11 @@
     <NoWarn>$(NoWarn);NU1510</NoWarn>
     <WebView2PackagePath>$(NuGetPackageRoot)microsoft.web.webview2\1.0.4078.44</WebView2PackagePath>
   </PropertyGroup>
+  <Target Name="ReadPluginVersion" BeforeTargets="GetAssemblyVersion">
+    <XmlPeek XmlInputPath="../TigerACT/TigerACT.csproj" Query="/Project/PropertyGroup/Version/text()">
+      <Output TaskParameter="Result" PropertyName="Version" />
+    </XmlPeek>
+  </Target>
 
   <ItemGroup>
     <InternalsVisibleTo Include="TigerACT.UnitTests" />

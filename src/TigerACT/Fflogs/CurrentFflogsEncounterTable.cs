@@ -11,7 +11,10 @@ internal sealed record FflogsRankingScope(
     string DisplayRegion,
     string CacheRegion,
     string? ServerRegion,
-    int? Partition);
+    int? Partition, string Metric = "dps")
+{
+    internal string Label => Metric == "rdps" ? "rDPS" : "DPS";
+}
 
 internal static class CurrentFflogsEncounterTable
 {
@@ -35,6 +38,36 @@ internal static class CurrentFflogsEncounterTable
         new(1327, 1, 104, "Lindwurm", 101),
         new(1327, 2, 105, "Lindwurm II", 101),
     ];
+
+    private static readonly Dictionary<uint, string[]> UltimateNames = new()
+    {
+        [733] = ["The Unending Coil of Bahamut", "Bahamut Prime", "Bahamut"],
+        [777] = ["The Weapon's Refrain", "Ultima Weapon", "The Ultima Weapon"],
+        [887] = ["The Epic of Alexander", "Alexander Prime", "Perfect Alexander"],
+        [968] = ["Dragonsong's Reprise", "Dragon-king Thordan"],
+        [1122] = ["The Omega Protocol", "Alpha Omega"],
+        [1238] = ["Futures Rewritten", "Pandora's Box"],
+        [1363] = ["Dancing Mad", "Kefka"],
+    };
+
+    internal static FflogsEncounterCatalogEntry? ResolveCatalog(IReadOnlyList<FflogsEncounterCatalogEntry> rows,
+        uint territory, string zone, string? enemy = null)
+    {
+        static bool Same(string name, string? candidate) => !string.IsNullOrWhiteSpace(candidate) &&
+            name.Replace(" (Ultimate)", "", StringComparison.OrdinalIgnoreCase).Trim()
+                .Equals(candidate.Trim(), StringComparison.OrdinalIgnoreCase);
+        UltimateNames.TryGetValue(territory, out var aliases);
+        FflogsEncounterCatalogEntry? found = null;
+        foreach (var row in rows)
+        {
+            if (row.Frozen || row.Difficulty <= 0) continue;
+            if (!Same(row.Name, zone) && !Same(row.Name, enemy) && !Same(row.ZoneName, zone) &&
+                (aliases == null || !aliases.Any(alias => Same(row.Name, alias)))) continue;
+            if (found != null && found.Id != row.Id) return null;
+            found = row;
+        }
+        return found;
+    }
 
     internal static bool IsSupportedEncounter(int encounterId)
         => Array.Exists(Tier, row => row.EncounterId == encounterId);

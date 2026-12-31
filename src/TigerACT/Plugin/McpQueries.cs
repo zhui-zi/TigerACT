@@ -8,13 +8,14 @@ public sealed partial class Plugin
 {
     private async Task ServeMcpAsync()
     {
+        var token = shutdown.Token;
         try
         {
             await McpLiveServer.RunAsync(paths.ConfigDirectory, McpStatus,
                 anonymize => McpLiveServer.Current(IsSessionActive() && actRuntime.IsParserRunning,
-                    stateStore.GetSnapshot().Current, anonymize), shutdown.Token).ConfigureAwait(false);
+                    stateStore.GetSnapshot().Current, anonymize), token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
             logger.Warning($"MCP live queries unavailable: {ex.Message}");

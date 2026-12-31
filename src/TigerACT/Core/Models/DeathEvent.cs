@@ -17,7 +17,8 @@ public sealed record DeathRecapEvent(
     bool IsDirect = false,
     long? TargetHpAfter = null,
     long? TargetMaxHp = null,
-    string? SourceId = null);
+    string? SourceId = null,
+    IReadOnlyList<string>? ActiveMitigations = null);
 
 public sealed record DeathEvent(
     DateTimeOffset Timestamp,

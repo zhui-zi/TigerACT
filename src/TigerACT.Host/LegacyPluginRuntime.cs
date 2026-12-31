@@ -11,8 +11,7 @@ namespace TigerACT.Host;
 
 internal sealed class LegacyPluginRuntime : IDisposable
 {
-    // The plugin side kills the Host three seconds after Shutdown
-    // (CompatibilityHostProcess.GracefulExitWindow); leave the rest of teardown a second.
+    // Reserve time for queue draining and UI teardown within the supervisor exit window.
     private static readonly TimeSpan ConfigurationSaveTimeout = TimeSpan.FromSeconds(2);
     private static int windowsFormsExceptionHandlingConfigured;
     private readonly string pluginRoot;
@@ -24,7 +23,7 @@ internal sealed class LegacyPluginRuntime : IDisposable
     private LegacyPluginHandle[] pluginSnapshot = [];
     private readonly ConcurrentDictionary<string, HostPluginStage> stages =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly ManualResetEventSlim ready = new();
+    private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private System.Threading.Timer? diagnosticTimer;
     private int diagnosticPollActive;
     private Thread? actUiThread;
@@ -174,7 +173,7 @@ internal sealed class LegacyPluginRuntime : IDisposable
         };
         actUiThread.SetApartmentState(ApartmentState.STA);
         actUiThread.Start();
-        if (!ready.Wait(TimeSpan.FromSeconds(10)))
+        if (!ready.Task.Wait(TimeSpan.FromSeconds(10)))
         {
             throw new TimeoutException("External ACT UI host did not initialize within ten seconds.");
         }
@@ -446,8 +445,6 @@ internal sealed class LegacyPluginRuntime : IDisposable
             Console.Error.WriteLine(
                 "ACT UI thread did not stop within one second; supervisor process termination remains available.");
         }
-
-        ready.Dispose();
     }
 
     private void RunActUi()
@@ -473,13 +470,13 @@ internal sealed class LegacyPluginRuntime : IDisposable
             ActGlobals.oFormActMain = actMain;
             actMain.Show();
             actMain.Hide();
-            ready.Set();
+            ready.TrySetResult();
             Application.Run(new ApplicationContext());
         }
         catch (Exception ex)
         {
             startupFailure = ex;
-            ready.Set();
+            ready.TrySetResult();
         }
     }
 
@@ -949,7 +946,7 @@ internal sealed class LegacyPluginHandle : IDisposable
         string assemblyPath,
         string entryTypeName)
     {
-        using var ready = new ManualResetEventSlim();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Exception? failure = null;
         object? instance = null;
         MethodInfo? deInit = null;
@@ -1083,7 +1080,7 @@ internal sealed class LegacyPluginHandle : IDisposable
                     }
                 };
                 finalStatus = status.Text;
-                ready.Set();
+                ready.TrySetResult();
                 Application.Run(new ApplicationContext());
             }
             catch (Exception ex)
@@ -1093,7 +1090,7 @@ internal sealed class LegacyPluginHandle : IDisposable
                 {
                     ActGlobals.oFormActMain.ActPlugins.Remove(pluginData);
                 }
-                ready.Set();
+                ready.TrySetResult();
             }
             finally
             {
@@ -1107,7 +1104,7 @@ internal sealed class LegacyPluginHandle : IDisposable
         };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        if (!ready.Wait(TimeSpan.FromSeconds(30)))
+        if (!ready.Task.Wait(TimeSpan.FromSeconds(30)))
         {
             loadContext.Resolving -= Resolve;
             throw new TimeoutException($"Legacy plugin '{id}' initialization exceeded 30 seconds.");

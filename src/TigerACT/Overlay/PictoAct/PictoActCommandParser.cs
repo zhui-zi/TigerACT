@@ -429,7 +429,7 @@ internal static partial class PictoActCommandParser
                         !string.Equals(targetText, "clear", StringComparison.OrdinalIgnoreCase)
             ? ParseCoordinateArg(targetText, "Target", entityResolver)
             : null;
-        if (targetSpecified && angles.HasValue)
+        if (targetSpecified && (angles.HasValue || values.ContainsKey("Angle")))
         {
             throw new InvalidDataException(
                 "PictoACT Target and Angle/Angle3D cannot both be set.");

@@ -193,7 +193,7 @@ internal sealed class BoundedHostMessageQueue(Action<string>? expired = null) : 
     // Triggernometry tags every log line with the zone and combat state current when the
     // Host processes it, so these transitions travel in the log lane at their exact place.
     private static bool IsOrderedState(string type)
-        => type is HostMessageTypes.ZoneChanged or HostMessageTypes.CombatStarted or HostMessageTypes.CombatEnded;
+        => type is HostMessageTypes.ZoneChanged or HostMessageTypes.FieldInstance or HostMessageTypes.CombatStarted or HostMessageTypes.CombatEnded;
 
     private static bool IsCombatState(string type)
         => type is HostMessageTypes.CombatStarted or HostMessageTypes.CombatEnded;

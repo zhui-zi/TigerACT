@@ -86,6 +86,7 @@ public sealed class PluginConfiguration : IPluginConfiguration
     public Dictionary<string, Dictionary<ActCapability, bool>> ActPluginPermissions { get; set; } =
         new(StringComparer.OrdinalIgnoreCase);
 
+    public CactbotAppearance CactbotStyle { get; set; } = new();
     public bool EnableCactbot { get; set; }
     public bool CactbotVoiceOnly { get; set; }
     public bool CactbotSplitWindows { get; set; }
@@ -107,6 +108,7 @@ public sealed class PluginConfiguration : IPluginConfiguration
         if (Version < 3 && !EnableCactbot) CactbotVoiceOnly = false;
         if (Version < CurrentVersion) Version = CurrentVersion;
         Audio ??= new();
+        CactbotStyle ??= new();
         OverlayFusion ??= new();
         OverlayFusion.Normalize();
         Fflogs ??= new();
@@ -137,7 +139,7 @@ public sealed class PluginConfiguration : IPluginConfiguration
         ActPluginPermissions = new(ActPluginPermissions ?? [], StringComparer.OrdinalIgnoreCase);
         BundledPluginDisclosureKeys = new(BundledPluginDisclosureKeys ?? [], StringComparer.OrdinalIgnoreCase);
         ManualActPluginIds.RemoveWhere(id => string.IsNullOrWhiteSpace(id) ||
-            ExtensionPolicy.IsBundled(id));
+            ExtensionPolicy.IsBundled(id) || ActPluginPackageInstaller.IsSpecializedPluginId(id));
         DisabledActPluginIds.RemoveWhere(id => !ExtensionPolicy.IsBundled(id) && !ManualActPluginIds.Contains(id));
         foreach (var id in BundledPluginDisclosureKeys.Keys.Except(ExtensionPolicy.Order, StringComparer.OrdinalIgnoreCase).ToArray())
             BundledPluginDisclosureKeys.Remove(id);
@@ -170,23 +172,26 @@ public sealed class PluginConfiguration : IPluginConfiguration
 
     public bool IsActCapabilityAllowed(string pluginId, ActCapability capability)
     {
-        if (DisabledActPluginIds.Contains(pluginId))
-            return false;
-        var bundledId = ExtensionPolicy.Order.FirstOrDefault(key => key.Equals(pluginId, StringComparison.OrdinalIgnoreCase));
-        if (bundledId is not null)
+        lock (SyncRoot)
         {
-            if (!BundledPluginDisclosureKeys.ContainsKey(bundledId))
+            if (DisabledActPluginIds.Contains(pluginId))
+                return false;
+            var bundledId = ExtensionPolicy.Order.FirstOrDefault(key => key.Equals(pluginId, StringComparison.OrdinalIgnoreCase));
+            if (bundledId is not null)
+            {
+                if (!BundledPluginDisclosureKeys.ContainsKey(bundledId))
+                    return false;
+                if (capability is ActCapability.ReadCombatLogs or ActCapability.ReadLocalConfiguration)
+                    return true;
+                return ExtensionPolicy.Requested(bundledId).Contains(capability) && GetActPreference(bundledId, capability);
+            }
+
+            if (!ManualActPluginIds.Contains(pluginId))
                 return false;
             if (capability is ActCapability.ReadCombatLogs or ActCapability.ReadLocalConfiguration)
                 return true;
-            return ExtensionPolicy.Requested(bundledId).Contains(capability) && GetActPreference(bundledId, capability);
+            return GetActPreference(pluginId, capability);
         }
-
-        if (!ManualActPluginIds.Contains(pluginId))
-            return false;
-        if (capability is ActCapability.ReadCombatLogs or ActCapability.ReadLocalConfiguration)
-            return true;
-        return GetActPreference(pluginId, capability);
     }
 
     internal bool GetActPreference(string id, ActCapability capability)
@@ -200,28 +205,31 @@ public sealed class PluginConfiguration : IPluginConfiguration
 
     internal void SetActCapability(string id, ActCapability capability, bool enabled)
     {
-        var bundled = ExtensionPolicy.IsBundled(id);
-        if (bundled && !ExtensionPolicy.Requested(id).Contains(capability))
-            throw new ArgumentOutOfRangeException(nameof(capability));
-        if (!bundled && !ManualActPluginIds.Contains(id))
-            throw new ArgumentOutOfRangeException(nameof(id));
-        var defaultValue = bundled
-            ? ExtensionPolicy.Standard(id, capability)
-            : ExtensionPolicy.ManualStandard(capability);
-        var updated = new Dictionary<string, Dictionary<ActCapability, bool>>(ActPluginPermissions, StringComparer.OrdinalIgnoreCase);
-        var values = updated.TryGetValue(id, out var current) ? new Dictionary<ActCapability, bool>(current) : [];
-        if (enabled == defaultValue) values.Remove(capability);
-        else values[capability] = enabled;
-        if (values.Count == 0) updated.Remove(id);
-        else updated[id] = values;
-        ActPluginPermissions = updated;
+        lock (SyncRoot)
+        {
+            var bundled = ExtensionPolicy.IsBundled(id);
+            if (bundled && !ExtensionPolicy.Requested(id).Contains(capability))
+                throw new ArgumentOutOfRangeException(nameof(capability));
+            if (!bundled && !ManualActPluginIds.Contains(id))
+                throw new ArgumentOutOfRangeException(nameof(id));
+            var defaultValue = bundled
+                ? ExtensionPolicy.Standard(id, capability)
+                : ExtensionPolicy.ManualStandard(capability);
+            var updated = new Dictionary<string, Dictionary<ActCapability, bool>>(ActPluginPermissions, StringComparer.OrdinalIgnoreCase);
+            var values = updated.TryGetValue(id, out var current) ? new Dictionary<ActCapability, bool>(current) : [];
+            if (enabled == defaultValue) values.Remove(capability);
+            else values[capability] = enabled;
+            if (values.Count == 0) updated.Remove(id);
+            else updated[id] = values;
+            ActPluginPermissions = updated;
+        }
     }
 
-    private readonly object overlayGate = new();
+    internal object SyncRoot { get; } = new();
 
     public HtmlOverlayWindowSettings GetOverlayWindowSettings(string name)
     {
-        lock (overlayGate)
+        lock (SyncRoot)
         {
             if (OverlayWindows.TryGetValue(name, out var settings)) return settings;
             settings = new HtmlOverlayWindowSettings();
@@ -240,7 +248,7 @@ public sealed class PluginConfiguration : IPluginConfiguration
 
     public bool RemoveOverlayWindow(string name)
     {
-        lock (overlayGate)
+        lock (SyncRoot)
         {
             if (!OverlayWindows.ContainsKey(name)) return false;
             var updated = new Dictionary<string, HtmlOverlayWindowSettings>(OverlayWindows,
@@ -253,6 +261,17 @@ public sealed class PluginConfiguration : IPluginConfiguration
 
     public IReadOnlyDictionary<string, HtmlOverlayWindowSettings> GetOverlayWindowSettingsSnapshot()
     {
-        lock (overlayGate) return OverlayWindows;
+        lock (SyncRoot) return OverlayWindows;
     }
+}
+
+public sealed class CactbotAppearance
+{
+    public int BackgroundPercent { get; set; } = 64;
+    public int MaxRows { get; set; }
+    public int Direction { get; set; }
+    public int FontPercent { get; set; } = 100;
+    public int AlarmPercent { get; set; } = 100;
+    public int AlertPercent { get; set; } = 100;
+    public int InfoPercent { get; set; } = 100;
 }

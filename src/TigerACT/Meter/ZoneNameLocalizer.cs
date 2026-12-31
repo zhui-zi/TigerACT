@@ -8,9 +8,10 @@ internal sealed class ZoneNameLocalizer(
     IDataManager dataManager,
     IPluginLog log)
 {
-    private IReadOnlyDictionary<uint, string>? localizedTerritories;
-    private IReadOnlyDictionary<string, string>? localizedNames;
-    private IReadOnlyDictionary<uint, string>? actTerritories;
+    private sealed record Names(IReadOnlyDictionary<uint, string> Territories, IReadOnlyDictionary<string, string> English);
+    private readonly object gate = new();
+    private volatile Names? localized;
+    private volatile IReadOnlyDictionary<uint, string>? actTerritories;
 
     // The name ACT itself shows for this client: a duty's own name where the territory is a
     // duty, the place name everywhere else. The parser names zones the
@@ -19,17 +20,20 @@ internal sealed class ZoneNameLocalizer(
     // territory; the meter, history and the trigger zone already rely on that, so it stays.
     public string LocalizeAsAct(uint? territoryId, string zoneName)
     {
-        try
+        var snapshot = actTerritories;
+        if (snapshot == null)
         {
-            actTerritories ??= BuildActNames();
-            return ResolveActName(territoryId, zoneName, actTerritories);
+            lock (gate)
+            {
+                try { snapshot = actTerritories ??= BuildActNames(); }
+                catch (Exception ex)
+                {
+                    log.Warning($"Overlay zone-name localization was unavailable: {ex.Message}");
+                    snapshot = actTerritories = new Dictionary<uint, string>();
+                }
+            }
         }
-        catch (Exception ex)
-        {
-            log.Warning($"Overlay zone-name localization was unavailable: {ex.Message}");
-            actTerritories = new Dictionary<uint, string>();
-            return zoneName;
-        }
+        return ResolveActName(territoryId, zoneName, snapshot);
     }
 
     // Only the territory can be trusted here: the Chinese client carries no English names to
@@ -82,26 +86,20 @@ internal sealed class ZoneNameLocalizer(
 
     public string Localize(uint? territoryId, string zoneName)
     {
-        try
+        var snapshot = localized;
+        if (snapshot == null)
         {
-            if (localizedTerritories is null || localizedNames is null)
+            lock (gate)
             {
-                (localizedTerritories, localizedNames) = BuildLocalizedNames();
+                try { snapshot = localized ??= BuildLocalizedNames(); }
+                catch (Exception ex)
+                {
+                    log.Warning($"Meter zone-name localization was unavailable: {ex.Message}");
+                    snapshot = localized = new(new Dictionary<uint, string>(), new Dictionary<string, string>());
+                }
             }
-
-            return ResolveByTerritory(
-                territoryId,
-                zoneName,
-                localizedTerritories,
-                localizedNames);
         }
-        catch (Exception ex)
-        {
-            log.Warning($"Meter zone-name localization was unavailable: {ex.Message}");
-            localizedTerritories = new Dictionary<uint, string>();
-            localizedNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            return zoneName;
-        }
+        return ResolveByTerritory(territoryId, zoneName, snapshot.Territories, snapshot.English);
     }
 
     internal static string Resolve(
@@ -128,14 +126,11 @@ internal sealed class ZoneNameLocalizer(
         return Resolve(zoneName, localizedNames);
     }
 
-    private (
-        IReadOnlyDictionary<uint, string> Territories,
-        IReadOnlyDictionary<string, string> Names) BuildLocalizedNames()
+    private Names BuildLocalizedNames()
     {
         var territories = new Dictionary<uint, string>();
         var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var localizedSheet = dataManager.GetExcelSheet<TerritoryType>();
-        var englishSheet = dataManager.GetExcelSheet<TerritoryType>(ClientLanguage.English);
         foreach (var localizedTerritory in localizedSheet)
         {
             var localized = localizedTerritory.PlaceName.ValueNullable?.Name.ToString();
@@ -145,14 +140,17 @@ internal sealed class ZoneNameLocalizer(
             }
 
             territories.TryAdd(localizedTerritory.RowId, localized);
-            var englishTerritory = englishSheet.GetRow(localizedTerritory.RowId);
-            var english = englishTerritory.PlaceName.ValueNullable?.Name.ToString();
-            if (!string.IsNullOrWhiteSpace(english))
+        }
+        try
+        {
+            var englishSheet = dataManager.GetExcelSheet<TerritoryType>(ClientLanguage.English);
+            foreach (var (id, localizedName) in territories)
             {
-                names.TryAdd(english, localized);
+                var english = englishSheet.GetRowOrDefault(id)?.PlaceName.ValueNullable?.Name.ToString();
+                if (!string.IsNullOrWhiteSpace(english)) names.TryAdd(english, localizedName);
             }
         }
-
-        return (territories, names);
+        catch (Exception ex) { log.Warning($"English territory names unavailable: {ex.Message}"); }
+        return new(territories, names);
     }
 }

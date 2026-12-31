@@ -75,6 +75,7 @@ public sealed class CactbotPackageInstaller(
                 throw new InvalidDataException("Cactbot 安装包超过安全限制。");
             }
 
+            var budget = new TigerACT.Infrastructure.Resources.ArchiveBudget(MaximumExpandedBytes);
             foreach (var entry in archive.Entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -106,7 +107,7 @@ public sealed class CactbotPackageInstaller(
                 else
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                    entry.ExtractToFile(destination);
+                    budget.Extract(entry, destination, cancellationToken);
                 }
             }
 

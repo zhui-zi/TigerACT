@@ -400,4 +400,39 @@ public sealed class HistoryPersistenceTests : IDisposable
     {
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => null;
     }
+
+    [Fact]
+    public async Task DeletesOnlySelectedHistoryAndProgressAcrossReload()
+    {
+        var paths = new PluginPaths(root.FullName);
+        var removed = Fight(1);
+        var retained = Fight(2);
+        var state = new EncounterStateStore();
+        await using var service = CreateService(paths, state: state);
+        service.QueueFinishedEncounter(removed);
+        service.QueueFinishedEncounter(retained);
+        await service.DeleteEncounter(removed.Id);
+        Assert.Equal(retained.Id, Assert.Single(state.GetSnapshot().Recent).Id);
+        Assert.Empty(Directory.GetFiles(paths.EncounterLogDirectory, $"*-{removed.Id:N}.json"));
+        Assert.Equal(retained.Id, Assert.Single(await new EncounterRepository(json, paths).LoadRecentAsync(Token)).Id);
+
+        var file = Path.Combine(root.FullName, "progression.json");
+        var store = new ProgressionStore(json, file);
+        var pull = new ProgressionPull(733, "Duty", At, At.AddMinutes(1), false, ["Boss"], .2, null, null);
+        store.Add(pull);
+        store.Add(pull with { TerritoryId = 777 });
+        await store.RemoveTerritory(733);
+        var loaded = new ProgressionStore(json, file);
+        await loaded.LoadAsync(Token);
+        Assert.Equal(777u, Assert.Single(loaded.Pulls).TerritoryId);
+    }
+
+    [Fact]
+    public void FullHpCloneCannotAdvanceRefill()
+    {
+        Dictionary<(uint, uint), double> minima = [];
+        Assert.Equal(1, FflogsPhases.Next(1363, 1, 7131, 1, .1, minima));
+        Assert.Equal(1, FflogsPhases.Next(1363, 1, 7131, 2, 1, minima));
+        Assert.Equal(2, FflogsPhases.Next(1363, 1, 7131, 1, 1, minima));
+    }
 }

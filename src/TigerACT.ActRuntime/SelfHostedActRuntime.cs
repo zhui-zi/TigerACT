@@ -102,6 +102,10 @@ public sealed class SelfHostedActRuntime : IDisposable
     private readonly object radarReloadSync = new();
     private readonly Dictionary<string, DamageHitCounter> damageHitCounters =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<uint> weaponskillActionIds;
+    private readonly HashSet<uint> hammerActions = [];
+    public bool IsWeaponskillAction(uint id) => weaponskillActionIds.Contains(id);
+    public IReadOnlySet<uint> HammerActions => hammerActions;
     private readonly RaidDpsEstimator raidDpsEstimator;
     private readonly EffectiveDamageLedger effectiveDamageLedger;
     private readonly EncounterDetailTracker encounterDetailTracker;
@@ -270,7 +274,6 @@ public sealed class SelfHostedActRuntime : IDisposable
             ResolveStatusName,
             IsLimitBreakAction);
         encounterDurationTracker = new EncounterDurationTracker(IncludesParserEvent);
-        HashSet<uint> weaponskillActionIds;
         try
         {
             weaponskillActionIds = LoadWeaponskillActionIds(dataManager);
@@ -280,7 +283,14 @@ public sealed class SelfHostedActRuntime : IDisposable
             weaponskillActionIds = [];
             log.Warning(ex, "Weaponskill action metadata could not be loaded; contextual guarantees will fail closed.");
         }
-        raidDpsEstimator = new RaidDpsEstimator(weaponskillActionIds.Contains);
+        try
+        {
+            foreach (var action in dataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>(Dalamud.Game.ClientLanguage.English))
+                if (!action.IsPvP && action.Name.ToString() is "Hammer Stamp" or "Hammer Brush" or "Polishing Hammer")
+                    hammerActions.Add(action.RowId);
+        }
+        catch (Exception ex) { log.Warning(ex, "English hammer action metadata unavailable."); }
+        raidDpsEstimator = new RaidDpsEstimator(IsWeaponskillAction, hammerActions);
         NativePostNamazuBridge.Configure(
             framework,
             log,
@@ -2546,7 +2556,7 @@ public sealed class SelfHostedActRuntime : IDisposable
         var observed = ObservedPlayers();
         var changed = effectiveDamageLedger.Observe(line, observed);
         changed |= encounterDetailTracker.Observe(line, observed);
-        if (encounterDurationTracker.Observe(line, identities) || changed)
+        if (encounterDurationTracker.Observe(line, observed) || changed)
         {
             lock (encounterSync) transitionStateDirty = true;
         }
@@ -2692,6 +2702,7 @@ public sealed class SelfHostedActRuntime : IDisposable
             if (activeEncounter is null)
             {
                 lastKnownDead.Clear();
+                foreach (var player in gameStateProvider.Identities) lastKnownDead[player.DisplayName] = player.IsDead;
                 lastDeathTrackedIdentities = null;
                 observedDeaths.Clear();
             }
@@ -3089,7 +3100,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                 encounterDetailTracker.StartEncounter(identities);
                 encounterDurationTracker.StartEncounter(
                     actionTime,
-                    gameStateProvider.Identities,
+                    identities,
                     confirmActionDamage: Day0ParserPolicy.ShouldConfirmActionDamageDirectly(
                         encounterModeSnapshot().Mode,
                         CaptureStatus.IsClientHookActive));
@@ -3195,7 +3206,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                 if (item.LateOwner) transitionStateDirty = true;
                 if ((item.LateOwner || item.ConfirmsSharedDamageTime) && item.ConfirmedAt is { } time)
                     encounterDurationTracker.ObserveConfirmedDamage(time, item.SourceId, item.SourceName,
-                        item.OwnerId, item.TargetId, item.TargetName, gameStateProvider.Identities);
+                        item.OwnerId, item.TargetId, item.TargetName, identities);
                 if (item.IsLimitBreak)
                 {
                     encounterDetailTracker.ObserveEffectiveDamage(item, null);
@@ -3480,6 +3491,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                         if (!continuesChatEncounter)
                         {
                             lastKnownDead.Clear();
+                            foreach (var player in gameStateProvider.Identities) lastKnownDead[player.DisplayName] = player.IsDead;
                             lastDeathTrackedIdentities = null;
                             observedDeaths.Clear();
                         }
@@ -3538,7 +3550,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                     {
                         var name = item.Combatant?.Name ?? item.Identity?.DisplayName ?? ChineseCombatChatContext.LimitBreakActorName;
                         var displayName = item.Identity?.DisplayName ?? name;
-                        var detailTotals = detailSnapshot.TotalsByCombatant.GetValueOrDefault(displayName);
+                        var detailTotals = detailSnapshot.TotalsByCombatant.GetValueOrDefault(item.Identity?.CombatantId ?? displayName);
                         var effectiveDamage = 0L;
                         var isLimitBreakRow = item.Identity is null &&
                                               string.Equals(
@@ -3562,8 +3574,12 @@ public sealed class SelfHostedActRuntime : IDisposable
                                             string.Equals(name, "YOU", StringComparison.OrdinalIgnoreCase) ||
                                             string.Equals(name, playerName(), StringComparison.OrdinalIgnoreCase);
                         var totalOverheal = Math.Min(totalHealing, detailTotals.TotalOverheal);
-                        return new ActCombatantSnapshot(
-                            displayName,
+                        var transfers = item.Identity != null && effectiveDamageLedger.HasActionConfirmation
+                            ? raidDpsEstimator.ResolveTransfers(item.Identity, cachedIdentities) : new RaidTransfers([]);
+                        var active = item.Identity == null ? 0 :
+                            encounterDurationTracker.ResolveActorActiveTimeSeconds(item.Identity.EntityId.ToString("X8"));
+                        return transfers.Apply(new ActCombatantSnapshot(
+                            item.Identity?.CombatantId ?? displayName,
                             displayName,
                             item.Identity?.Job ?? string.Empty,
                             isLocalPlayer,
@@ -3580,11 +3596,11 @@ public sealed class SelfHostedActRuntime : IDisposable
                             hitCounts.DamageHits,
                             hitCounts.CriticalHits,
                             hitCounts.CriticalDirectHits,
-                            hasEffectiveDamage && item.Identity is not null
-                                ? raidDpsEstimator.ResolveRate(
+                            item.Identity is not null
+                                ? raidDpsEstimator.ResolveLiveRate(
                                     item.Identity,
                                     totalDamage,
-                                    effectiveEncounterSeconds)
+                                    effectiveEncounterSeconds, effectiveDamageLedger.HasActionConfirmation)
                                 : 0,
                             hitCounts.DirectHits,
                             hitCounts.HighestDamageAction ?? string.Empty,
@@ -3594,7 +3610,7 @@ public sealed class SelfHostedActRuntime : IDisposable
                             detailTotals.TotalHealingTaken,
                             totalOverheal,
                             detailTotals.HealHits,
-                            detailTotals.CriticalHeals);
+                            detailTotals.CriticalHeals), effectiveEncounterSeconds, active, (measurementEndTime - startTime).TotalSeconds);
                     }
                     var combatants = resolved.Select(item => ToSnapshot(item)).ToList();
                     var parsedPlayers = ResolveParsedPlayers(encounter, parsedPlayerIdentities.Values.ToArray())
@@ -3794,6 +3810,13 @@ public sealed class SelfHostedActRuntime : IDisposable
                     CriticalHits = fallbackCombatant.CriticalHits,
                     CriticalDirectHits = fallbackCombatant.CriticalDirectHits,
                     Rdps = fallbackCombatant.Rdps,
+                    Adps = fallbackCombatant.Adps,
+                    Ndps = fallbackCombatant.Ndps,
+                    RaidBuffGivenDamage = fallbackCombatant.RaidBuffGivenDamage,
+                    RaidBuffReceivedDamage = fallbackCombatant.RaidBuffReceivedDamage,
+                    RaidBuffBreakdown = fallbackCombatant.RaidBuffBreakdown,
+                    ActiveTimeSeconds = fallbackCombatant.ActiveTimeSeconds,
+                    ActiveUptimePercent = fallbackCombatant.ActiveUptimePercent,
                     DirectHits = fallbackCombatant.DirectHits,
                     HighestDamageAction = fallbackCombatant.HighestDamageAction,
                     HighestDamage = fallbackCombatant.HighestDamage,
@@ -4287,18 +4310,7 @@ public sealed class SelfHostedActRuntime : IDisposable
             {
                 if (!ParserScopePolicy.Includes(scope, identity, identities)) continue;
                 var name = identity.DisplayName;
-                if (!lastKnownDead.TryGetValue(name, out var wasDead))
-                {
-                    if (identity.IsDead)
-                    {
-                        observedDeaths[name] = Math.Max(
-                            1,
-                            observedDeaths.GetValueOrDefault(name));
-                        encounterDetailTracker.ObserveObservedDeath(eventClock.Now, identity);
-                        changed = true;
-                    }
-                }
-                else if (!wasDead && identity.IsDead)
+                if (lastKnownDead.TryGetValue(name, out var wasDead) && !wasDead && identity.IsDead)
                 {
                     observedDeaths[name] = observedDeaths.GetValueOrDefault(name) + 1;
                     encounterDetailTracker.ObserveObservedDeath(eventClock.Now, identity);

@@ -9,7 +9,7 @@ internal sealed class TestPlan
     private readonly List<Check> checks = [];
 
     private static readonly string[] UnitGroups =
-        ["profile", "stats", "replay", "policy", "runtime", "audio", "runtime-compat", "plugins"];
+        ["profile", "stats", "replay", "policy", "runtime", "audio", "upload", "mcp", "runtime-compat", "plugins"];
 
     private static readonly Dictionary<string, string[]> Suites = new(StringComparer.OrdinalIgnoreCase)
     {

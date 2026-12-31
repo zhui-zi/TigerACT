@@ -47,7 +47,7 @@ public sealed class AudioSettings
     public int SoundVolume { get; set; } = 100;
 
     // Built-in Edge Neural TTS (v2 protocol + independent WASAPI output device).
-    public string BuiltInEdgeVoice { get; set; } = NativeEdgeTtsSynthesizer.DefaultVoice;
+    public string BuiltInEdgeVoice { get; set; } = string.Empty;
 
     public int BuiltInEdgeSpeed { get; set; } = 100;
 
@@ -132,9 +132,9 @@ public sealed class AudioSettings
             changed = true;
         }
 
-        if (string.IsNullOrWhiteSpace(BuiltInEdgeVoice))
+        if (BuiltInEdgeVoice != string.Empty && string.IsNullOrWhiteSpace(BuiltInEdgeVoice))
         {
-            BuiltInEdgeVoice = NativeEdgeTtsSynthesizer.DefaultVoice;
+            BuiltInEdgeVoice = string.Empty;
             changed = true;
         }
 

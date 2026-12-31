@@ -91,6 +91,17 @@ internal static class FflogsPhases
         return false;
     }
 
+    internal static int Next(uint territory, int current, uint nameId, uint entityId, double hpFraction,
+        Dictionary<(uint Name, uint Entity), double> minima)
+    {
+        var key = (nameId, entityId);
+        var lowest = minima.GetValueOrDefault(key, 1d);
+        var next = Next(territory, current, nameId, hpFraction, ref lowest);
+        if (next != current) minima.Clear();
+        minima[key] = lowest;
+        return next;
+    }
+
     internal static int Next(uint territory, int current, uint nameId, double hpFraction, ref double lowestHp)
     {
         if (!Fights.TryGetValue(territory, out var steps) || current <= 0 || current > steps.Length)

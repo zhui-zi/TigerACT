@@ -5,6 +5,7 @@ namespace TigerACT.Mcp;
 
 internal static class DataPrivacy
 {
+    internal static bool PrivateLabel(string name) => name.IndexOfAny(['@', '(', '（']) >= 0;
     internal static string Alias(string name) => McpLiveProtocol.Alias(name);
 }
 

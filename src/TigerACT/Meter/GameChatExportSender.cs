@@ -24,7 +24,7 @@ public sealed class GameChatExportSender : IDisposable
         this.logger = logger;
     }
 
-    public Task<bool> SendCommandsAsync(IReadOnlyList<string> commands)
+    public Task<bool> SendCommandsAsync(IReadOnlyList<string> commands, GameChatChannel confirmedChannel = GameChatChannel.Echo)
     {
         ArgumentNullException.ThrowIfNull(commands);
         if (disposed || commands.Count == 0)
@@ -40,7 +40,7 @@ public sealed class GameChatExportSender : IDisposable
                 break;
             }
 
-            if (EncounterTextExporter.IsAllowedChatCommand(command))
+            if (EncounterTextExporter.IsAllowedChatCommand(command, confirmedChannel))
             {
                 validated.Add(command);
             }

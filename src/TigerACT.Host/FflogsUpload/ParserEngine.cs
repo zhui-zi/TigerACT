@@ -101,7 +101,17 @@ namespace TigerACT.Host.FflogsUpload
 
         private string CacheDir => _cacheDirectory;
 
-        private async Task EnsureParserAsync()
+        internal static bool AllowedScript(Uri origin, Uri script)
+        {
+            if (!script.IsAbsoluteUri || script.UserInfo.Length != 0) return false;
+            if (origin.IsLoopback)
+                return script.GetLeftPart(UriPartial.Authority) == origin.GetLeftPart(UriPartial.Authority);
+            return script.Scheme == Uri.UriSchemeHttps && script.IsDefaultPort &&
+                script.IdnHost is "www.fflogs.com" or "cn.fflogs.com" or "fflogs.com" or
+                    "assets.rpglogs.com" or "assets.fflogs.com" or "cdn.fflogs.com" or "cdn.rpglogs.com";
+        }
+
+        private async Task EnsureParserAsync(CancellationToken cancellationToken)
         {
             Directory.CreateDirectory(CacheDir);
             // Cache key includes host so the CN and Global parsers don't collide.
@@ -118,11 +128,10 @@ namespace TigerACT.Host.FflogsUpload
                     return;
                 }
                 UploadLog.Warn($"Cached parser invalid (size={cachedSize}), re-downloading...");
-                File.Delete(_parserBundlePath);
             }
 
             UploadLog.Info("Downloading FF Logs parser...");
-            var tempPath = _parserBundlePath + ".tmp";
+            var tempPath = _parserBundlePath + $".{Guid.NewGuid():N}.tmp";
             try
             {
                 var ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -130,17 +139,16 @@ namespace TigerACT.Host.FflogsUpload
                     $"&gameContentDetectionEnabled={ParserGameContentDetectionEnabled}" +
                     $"&metersEnabled={ParserMetersEnabled}&liveFightDataEnabled={ParserLiveFightDataEnabled}";
 
-                var html = await _http.GetStringAsync(parserPageUrl).ConfigureAwait(false);
+                var html = await _http.GetStringAsync(parserPageUrl, cancellationToken).ConfigureAwait(false);
 
                 var match = Regex.Match(html, "src=\"([^\"]+parser-ff[^\"]+)\"");
                 if (!match.Success)
                     throw new Exception("Could not find parser URL in response");
 
-                var parserUrl = match.Groups[1].Value;
-                if (parserUrl.StartsWith("/")) parserUrl = _baseUrl + parserUrl;
-                UploadLog.Debug($"Found parser URL: {parserUrl}");
-
-                var parserCode = await _http.GetStringAsync(parserUrl).ConfigureAwait(false);
+                var origin = new Uri(_baseUrl);
+                if (!Uri.TryCreate(origin, match.Groups[1].Value, out var parserUrl) || !AllowedScript(origin, parserUrl))
+                    throw new InvalidDataException("Unexpected parser script URL.");
+                var parserCode = await _http.GetStringAsync(parserUrl, cancellationToken).ConfigureAwait(false);
 
                 var scriptBlocks = Regex.Matches(html, "<script type=\"text/javascript\">([\\s\\S]*?)</script>");
                 var glueCode = "";
@@ -160,9 +168,8 @@ namespace TigerACT.Host.FflogsUpload
                 if (fullBundle.Contains("<script") || fullBundle.Contains("</script>"))
                     throw new Exception("Parser bundle contains raw HTML — the parser page structure may have changed.");
 
-                File.WriteAllText(tempPath, fullBundle);
-                if (File.Exists(_parserBundlePath)) File.Delete(_parserBundlePath);
-                File.Move(tempPath, _parserBundlePath);
+                await File.WriteAllTextAsync(tempPath, fullBundle, cancellationToken).ConfigureAwait(false);
+                File.Move(tempPath, _parserBundlePath, overwrite: true);
                 UploadLog.Info($"Parser downloaded and cached ({fullBundle.Length} bytes)");
             }
             catch (Exception ex)
@@ -273,9 +280,9 @@ namespace TigerACT.Host.FflogsUpload
             }
         ";
 
-        private async Task StartParserAsync()
+        private async Task StartParserAsync(CancellationToken cancellationToken)
         {
-            await EnsureParserAsync().ConfigureAwait(false);
+            await EnsureParserAsync(cancellationToken).ConfigureAwait(false);
             StopParser();
 
             UploadLog.Info("Starting V8 parser engine...");
@@ -359,7 +366,7 @@ namespace TigerACT.Host.FflogsUpload
         public async Task<List<FightUpload>> ProcessLogAsync(string logPath, string reportCode, string regionCode,
             CancellationToken cancellationToken = default)
         {
-            await StartParserAsync().ConfigureAwait(false);
+            await StartParserAsync(cancellationToken).ConfigureAwait(false);
             var uploads = new List<FightUpload>();
             try
             {
@@ -465,7 +472,7 @@ namespace TigerACT.Host.FflogsUpload
             Func<string, FightData, int, long, long, Task> onFightComplete,
             CancellationToken cancellationToken = default)
         {
-            await StartParserAsync().ConfigureAwait(false);
+            await StartParserAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 // The report is created when the first fight is ready to upload, the way live
@@ -783,10 +790,10 @@ namespace TigerACT.Host.FflogsUpload
         // Tail the newest log file, uploading fights as they complete.
         public async Task StartLiveLogAsync(
             string logDirectory, string regionCode, bool uploadPreviousFights,
-            Func<string, FightData, int, long, long, Task> onFightComplete,
+            Func<string, FightData, int, long, long, CancellationToken, Task> upload,
             CancellationToken cancellationToken = default)
         {
-            await StartParserAsync().ConfigureAwait(false);
+            await StartParserAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 var actualDirectory = logDirectory;
@@ -840,139 +847,147 @@ namespace TigerACT.Host.FflogsUpload
                 }
                 if (firstLineMs.HasValue) SendSetStartDate(firstLineMs.Value);
 
-                if (uploadPreviousFights)
-                {
-                    if (firstLineMs.HasValue) SendSetLiveLoggingStartTime(firstLineMs.Value);
-                    UploadLog.Info("[LiveLog] Reading existing lines in bounded batches");
-                    lastPosition = await ParseAvailableLogBatchesAsync(
-                        logPath,
-                        0,
-                        regionCode,
-                        false,
-                        Array.Empty<object>(),
-                        async batch =>
-                        {
-                            // The initial file can end between a victory and the player's exit.
-                            await ObserveLiveBatch(batch).ConfigureAwait(false);
-                            nextSegmentId = await DrainCompletedFightsAsync(
-                                nextSegmentId, onFightComplete, false, "LiveLog").ConfigureAwait(false);
-                            zoneChanged = false;
-                            if (!awaitZone) collectAt = null;
-                        },
-                        cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    var anchorMs = TryReadLatestTimestampFromFile(logPath) ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    SendSetLiveLoggingStartTime(anchorMs);
-                    var contextPosition = await FindLastFfxivHeaderResetPositionAsync(
-                        logPath, cancellationToken).ConfigureAwait(false);
-                    UploadLog.Info($"[LiveLog] Reading context from the last header reset at byte {contextPosition}");
-                    lastPosition = await ParseAvailableLogBatchesAsync(
-                        logPath,
-                        contextPosition,
-                        regionCode,
-                        false,
-                        Array.Empty<object>(),
-                        null,
-                        cancellationToken).ConfigureAwait(false);
-                }
+                var uploadToken = cancellationToken;
+                Task onFightComplete(string master, FightData fight, int id, long start, long end)
+                    => upload(master, fight, id, start, end, uploadToken);
 
-                while (!cancellationToken.IsCancellationRequested)
+                try
                 {
-                    try
+                    if (uploadPreviousFights)
                     {
-                        var positionBeforeRead = lastPosition;
+                        if (firstLineMs.HasValue) SendSetLiveLoggingStartTime(firstLineMs.Value);
+                        UploadLog.Info("[LiveLog] Reading existing lines in bounded batches");
                         lastPosition = await ParseAvailableLogBatchesAsync(
                             logPath,
-                            lastPosition,
+                            0,
                             regionCode,
                             false,
                             Array.Empty<object>(),
-                            ObserveLiveBatch,
-                            cancellationToken).ConfigureAwait(false);
-
-                        if (lastPosition == positionBeforeRead && !livePhaseReady)
-                        {
-                            livePhaseReady = true;
-                            UploadLog.Info("[LiveLog] Caught up with file — live phase started");
-                        }
-
-                        if ((DateTime.UtcNow - lastFileCheckTime).TotalSeconds > FileCheckIntervalSeconds)
-                        {
-                            lastFileCheckTime = DateTime.UtcNow;
-                            var currentFiles = Directory.GetFiles(actualDirectory, "Network_*.log");
-                            if (currentFiles.Length > 0)
+                            async batch =>
                             {
-                                var newestFile = currentFiles.OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
-                                if (newestFile != logPath)
+                                // The initial file can end between a victory and the player's exit.
+                                await ObserveLiveBatch(batch).ConfigureAwait(false);
+                                nextSegmentId = await DrainCompletedFightsAsync(
+                                    nextSegmentId, onFightComplete, false, "LiveLog").ConfigureAwait(false);
+                                zoneChanged = false;
+                                if (!awaitZone) collectAt = null;
+                            },
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var anchorMs = TryReadLatestTimestampFromFile(logPath) ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        SendSetLiveLoggingStartTime(anchorMs);
+                        var contextPosition = await FindLastFfxivHeaderResetPositionAsync(
+                            logPath, cancellationToken).ConfigureAwait(false);
+                        UploadLog.Info($"[LiveLog] Reading context from the last header reset at byte {contextPosition}");
+                        lastPosition = await ParseAvailableLogBatchesAsync(
+                            logPath,
+                            contextPosition,
+                            regionCode,
+                            false,
+                            Array.Empty<object>(),
+                            null,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+
+                    while (!cancellationToken.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            var positionBeforeRead = lastPosition;
+                            lastPosition = await ParseAvailableLogBatchesAsync(
+                                logPath,
+                                lastPosition,
+                                regionCode,
+                                false,
+                                Array.Empty<object>(),
+                                ObserveLiveBatch,
+                                cancellationToken).ConfigureAwait(false);
+
+                            if (lastPosition == positionBeforeRead && !livePhaseReady)
+                            {
+                                livePhaseReady = true;
+                                UploadLog.Info("[LiveLog] Caught up with file — live phase started");
+                            }
+
+                            if ((DateTime.UtcNow - lastFileCheckTime).TotalSeconds > FileCheckIntervalSeconds)
+                            {
+                                lastFileCheckTime = DateTime.UtcNow;
+                                var currentFiles = Directory.GetFiles(actualDirectory, "Network_*.log");
+                                if (currentFiles.Length > 0)
                                 {
-                                    lastPosition = await ParseAvailableLogBatchesAsync(
-                                        logPath,
-                                        lastPosition,
-                                        regionCode,
-                                        false,
-                                        Array.Empty<object>(),
-                                        ObserveLiveBatch,
-                                        cancellationToken).ConfigureAwait(false);
-                                    UploadLog.Info($"[LiveLog] Switching to newer log file: {Path.GetFileName(newestFile)}");
-                                    EnsureUploadableLogFile(newestFile, cancellationToken);
-                                    logPath = newestFile;
-                                    lastPosition = 0;
-                                    livePhaseReady = false;
+                                    var newestFile = currentFiles.OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
+                                    if (newestFile != logPath)
+                                    {
+                                        lastPosition = await ParseAvailableLogBatchesAsync(
+                                            logPath,
+                                            lastPosition,
+                                            regionCode,
+                                            false,
+                                            Array.Empty<object>(),
+                                            ObserveLiveBatch,
+                                            cancellationToken).ConfigureAwait(false);
+                                        UploadLog.Info($"[LiveLog] Switching to newer log file: {Path.GetFileName(newestFile)}");
+                                        EnsureUploadableLogFile(newestFile, cancellationToken);
+                                        logPath = newestFile;
+                                        lastPosition = 0;
+                                        livePhaseReady = false;
+                                    }
                                 }
                             }
-                        }
 
-                        var timerDue = collectAt <= DateTime.UtcNow;
-                        if (timerDue || zoneChanged)
-                        {
-                            nextSegmentId = await DrainCompletedFightsAsync(
-                                nextSegmentId, onFightComplete, false, "LiveLog").ConfigureAwait(false);
-                            if (timerDue) collectAt = null;
-                            zoneChanged = false;
-                        }
+                            var timerDue = collectAt <= DateTime.UtcNow;
+                            if (timerDue || zoneChanged)
+                            {
+                                nextSegmentId = await DrainCompletedFightsAsync(
+                                    nextSegmentId, onFightComplete, false, "LiveLog").ConfigureAwait(false);
+                                if (timerDue) collectAt = null;
+                                zoneChanged = false;
+                            }
 
-                        await Task.Delay(LiveLogPollIntervalMs, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { break; }
-                    catch (FflogsUploadFailure) { throw; }
-                    catch (FileNotFoundException)
-                    {
-                        var replacement = Directory.Exists(actualDirectory)
-                            ? Directory.GetFiles(actualDirectory, "Network_*.log")
-                                .OrderByDescending(f => File.GetLastWriteTimeUtc(f))
-                                .FirstOrDefault()
-                            : null;
-                        if (!string.IsNullOrEmpty(replacement))
-                        {
-                            EnsureUploadableLogFile(replacement, cancellationToken);
-                            logPath = replacement;
-                            lastPosition = 0;
-                            livePhaseReady = false;
-                            UploadLog.Info($"[LiveLog] Active log was archived; switched to {Path.GetFileName(logPath)}");
+                            await Task.Delay(LiveLogPollIntervalMs, cancellationToken).ConfigureAwait(false);
                         }
-                        await Task.Delay(FileCheckIntervalSeconds * 1000, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        UploadLog.Error("[LiveLog] Error in loop", ex);
-                        await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+                        catch (FflogsUploadFailure) { throw; }
+                        catch (FileNotFoundException)
+                        {
+                            var replacement = Directory.Exists(actualDirectory)
+                                ? Directory.GetFiles(actualDirectory, "Network_*.log")
+                                    .OrderByDescending(f => File.GetLastWriteTimeUtc(f))
+                                    .FirstOrDefault()
+                                : null;
+                            if (!string.IsNullOrEmpty(replacement))
+                            {
+                                EnsureUploadableLogFile(replacement, cancellationToken);
+                                logPath = replacement;
+                                lastPosition = 0;
+                                livePhaseReady = false;
+                                UploadLog.Info($"[LiveLog] Active log was archived; switched to {Path.GetFileName(logPath)}");
+                            }
+                            await Task.Delay(FileCheckIntervalSeconds * 1000, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            UploadLog.Error("[LiveLog] Error in loop", ex);
+                            await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+                        }
                     }
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
 
-                UploadLog.Info("[LiveLog] Stopped");
-
-                if (!cancellationToken.IsCancellationRequested && _engine != null)
+                if (_engine != null)
                 {
+                    using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    uploadToken = drain.Token;
                     try
                     {
-                        await DrainCompletedFightsAsync(
-                            nextSegmentId, onFightComplete, true, "LiveLog").ConfigureAwait(false);
+                        await DrainCompletedFightsAsync(nextSegmentId, onFightComplete, true, "LiveLog").ConfigureAwait(false);
                     }
-                    catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested) { }
-                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                    { UploadLog.Error("[LiveLog] Error in final check", ex); }
+                    catch (OperationCanceledException) when (drain.IsCancellationRequested)
+                    {
+                        UploadLog.Warn("[LiveLog] Final upload timed out.");
+                    }
                 }
             }
             finally

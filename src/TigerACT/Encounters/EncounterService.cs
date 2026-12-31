@@ -32,6 +32,9 @@ public sealed class EncounterService(
         _ = Enqueue(Operation.Save, encounter, CancellationToken.None);
     }
 
+    public Task DeleteEncounter(Guid id)
+        => Enqueue(Operation.Prune, null, CancellationToken.None, id);
+
     public void QueueRetentionCleanup()
         => _ = Enqueue(Operation.Prune, null, CancellationToken.None);
 
@@ -44,7 +47,7 @@ public sealed class EncounterService(
         }
     }
 
-    private Task Enqueue(Operation operation, Encounter? replacement, CancellationToken token)
+    private Task Enqueue(Operation operation, Encounter? replacement, CancellationToken token, Guid? deleted = null)
     {
         lock (gate)
         {
@@ -52,7 +55,7 @@ public sealed class EncounterService(
             {
                 if (replacement is { IsImported: true })
                     replacement = replacement with { ImportedAtUtc = DateTime.UtcNow };
-                return tail = ExecuteAsync(tail, operation, replacement, token);
+                return tail = ExecuteAsync(tail, operation, replacement, token, deleted);
             }
             if (operation == Operation.Save)
                 logger.Warning("Encounter save was submitted after shutdown began and was ignored.");
@@ -60,7 +63,7 @@ public sealed class EncounterService(
         }
     }
 
-    private async Task ExecuteAsync(Task previous, Operation operation, Encounter? replacement, CancellationToken token)
+    private async Task ExecuteAsync(Task previous, Operation operation, Encounter? replacement, CancellationToken token, Guid? deleted = null)
     {
         try
         {
@@ -75,7 +78,7 @@ public sealed class EncounterService(
             // The newest version of a duty replaces the previous pull list under the same ID.
             IEnumerable<Encounter> additions = replacement is null ? pending : pending.Prepend(replacement);
             // Imports take a slot when saved, but the history and its run boundaries use combat time.
-            var candidates = additions.Concat(source).DistinctBy(item => item.Id)
+            var candidates = additions.Concat(source).Where(item => item.Id != deleted).DistinctBy(item => item.Id)
                 .OrderByDescending(item => item.ImportedAtUtc == default ? item.StartTime.UtcDateTime : item.ImportedAtUtc);
             var retained = EncounterHistoryRules.Retain(candidates, limit);
             if (retained.Any(item => item.ImportedAtUtc != default))
@@ -96,7 +99,7 @@ public sealed class EncounterService(
             if (changed || reload) stateStore.UpdateRecent(history);
             if (rebuilt) logger.Warning($"Recovered {retained.Count} encounter records from snapshots.");
             token.ThrowIfCancellationRequested();
-            PruneSnapshots(source, limit);
+            PruneSnapshots(source, limit, deleted);
         }
         catch (Exception error)
         {
@@ -116,7 +119,7 @@ public sealed class EncounterService(
         }
     }
 
-    private void PruneSnapshots(IReadOnlyList<Encounter> previous, int limit)
+    private void PruneSnapshots(IReadOnlyList<Encounter> previous, int limit, Guid? deleted)
     {
         var directory = new DirectoryInfo(paths.EncounterLogDirectory);
         if (!directory.Exists) return;
@@ -138,7 +141,8 @@ public sealed class EncounterService(
         foreach (var file in snapshots)
         {
             if (!EncounterRepository.TryReadSnapshotId(file.Name, out var id)) continue;
-            if (!active.Contains(id) && !known.Contains(id))
+            if (id == deleted) RemoveSnapshot(file);
+            else if (!active.Contains(id) && !known.Contains(id))
                 untracked.Add(file);
             else if (!active.Contains(id))
                 RemoveSnapshot(file);

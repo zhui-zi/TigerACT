@@ -27,7 +27,8 @@ public sealed partial class ResourcePackManager : IDisposable
         this.cacheDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(cacheDirectory));
         this.logger = logger;
         ownsHttpClient = httpClient is null;
-        this.httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
+        this.httpClient = httpClient ?? TigerACT.Protocol.FallbackDnsHttp.CreateClient();
+        if (ownsHttpClient) this.httpClient.Timeout = TimeSpan.FromSeconds(45);
         Directory.CreateDirectory(this.cacheDirectory);
     }
 

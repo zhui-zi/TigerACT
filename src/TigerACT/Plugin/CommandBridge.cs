@@ -10,6 +10,9 @@ namespace TigerACT.Plugin;
 
 public sealed partial class Plugin
 {
+    internal static bool CanRunNativeCommand(bool sessionActive, CancellationToken token)
+        => sessionActive && !token.IsCancellationRequested;
+
     private void OnHostMemoryProtectionChanged(
         object? sender,
         HostMemoryProtectionEventArgs args)
@@ -236,7 +239,8 @@ public sealed partial class Plugin
             var remaining = invocation.Context.Deadline - DateTimeOffset.UtcNow;
             if (remaining <= TimeSpan.Zero) return;
             timeout.CancelAfter(remaining);
-            timeout.Token.ThrowIfCancellationRequested();
+            var commandToken = timeout.Token;
+            commandToken.ThrowIfCancellationRequested();
             string? resultDetail = null;
             switch (invocation.Request.Command)
             {
@@ -384,7 +388,7 @@ public sealed partial class Plugin
                             {
                                 // A timed-out callback can remain queued for a later frame;
                                 // reject it before it can touch an overlay being disposed.
-                                timeout.Token.ThrowIfCancellationRequested();
+                                if (!CanRunNativeCommand(IsSessionActive(), commandToken)) return;
                                 (pictoActOverlay ??= createPictoOverlay()).Apply(payload);
                             })
                             .WaitAsync(timeout.Token)
@@ -408,7 +412,7 @@ public sealed partial class Plugin
                             {
                                 // A request may time out while waiting for the next game frame.
                                 // Never execute its native pointer after the Host has abandoned it.
-                                timeout.Token.ThrowIfCancellationRequested();
+                                if (!CanRunNativeCommand(IsSessionActive(), commandToken)) return;
                                 if (invocation.Request.Command == "postnamazu.lockon")
                                 {
                                     (triggernometryNativeBridge ??= createNativeBridge()).CreateLockOn(payload);

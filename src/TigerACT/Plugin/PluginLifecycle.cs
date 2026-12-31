@@ -16,6 +16,7 @@ internal sealed class PluginLifecycle : IAsyncDisposable
     private readonly CancellationTokenSource shutdown = new();
     private readonly TimeSpan startupDelay;
     private readonly object syncRoot = new();
+    private Task cancellation = Task.CompletedTask;
     private Task startupTask = Task.CompletedTask;
     private Task? disposeTask;
     private bool started;
@@ -58,19 +59,11 @@ internal sealed class PluginLifecycle : IAsyncDisposable
 
     public void BeginShutdown()
     {
-        var shouldCancel = false;
         lock (syncRoot)
         {
-            if (!stopping)
-            {
-                stopping = true;
-                shouldCancel = true;
-            }
-        }
-
-        if (shouldCancel)
-        {
-            shutdown.Cancel();
+            if (stopping) return;
+            stopping = true;
+            cancellation = shutdown.CancelAsync();
         }
     }
 
@@ -108,6 +101,7 @@ internal sealed class PluginLifecycle : IAsyncDisposable
         {
             logger.Warning("Plugin startup was cancelled.");
         }
+        catch (ObjectDisposedException) when (shutdown.IsCancellationRequested) { }
         catch (Exception ex)
         {
             logger.Error(ex, "Plugin startup failed.");
@@ -118,7 +112,7 @@ internal sealed class PluginLifecycle : IAsyncDisposable
     {
         try
         {
-            await trackedStartup.ConfigureAwait(false);
+            await Task.WhenAll(trackedStartup, cancellation).ConfigureAwait(false);
             try
             {
                 await parserEngine.StopAsync(CancellationToken.None).ConfigureAwait(false);

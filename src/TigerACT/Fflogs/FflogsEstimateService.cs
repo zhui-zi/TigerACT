@@ -60,6 +60,8 @@ public sealed class FflogsEstimateService : IAsyncDisposable
     private readonly FflogsRankingClient client;
     private readonly CancellationTokenSource lifetime = new();
     private readonly Lock workLock = new();
+    private readonly TimeProvider clock;
+    private readonly Dictionary<WorkKey, DateTimeOffset> unavailableJobs = [];
     private readonly Dictionary<WorkKey, (Task Work, CancellationTokenSource Stop)> workers = [];
     private Task? cancellation;
     private Task? disposal;
@@ -95,6 +97,7 @@ public sealed class FflogsEstimateService : IAsyncDisposable
         configuration = getSettings;
         isChina = useChineseRankings ?? (static () => true);
         log = logger;
+        clock = timeProvider;
         guard = new(timeProvider);
         cache = new(cachePath, logger);
         client = new(httpClient, timeProvider, Settings, guard, Fail);
@@ -102,8 +105,19 @@ public sealed class FflogsEstimateService : IAsyncDisposable
     }
 
     private FflogsSettings Settings() => configuration().Snapshot();
-    private FflogsRankingScope Scope => CurrentFflogsEncounterTable.GetRankingScope(isChina());
-    private RankingContext? CurrentRanking => ActiveEncounter is { } fight ? new(fight, Scope) : null;
+    private FflogsRankingScope Scope => ScopeFor(ActiveEncounter);
+    private FflogsRankingScope ScopeFor(FflogsActiveEncounter? fight)
+    {
+        var scope = CurrentFflogsEncounterTable.GetRankingScope(isChina());
+        var row = fight == null ? null : cache.Catalog.FirstOrDefault(e => e.Id == fight.EncounterId);
+        return scope with
+        {
+            Partition = row?.Partition ?? (fight != null && !CurrentFflogsEncounterTable.IsSupportedEncounter(fight.EncounterId)
+                ? null : scope.Partition),
+            Metric = configuration().RankingMetric == "rdps" ? "rdps" : "dps",
+        };
+    }
+    private RankingContext? CurrentRanking => ActiveEncounter is { } fight ? new(fight, ScopeFor(fight)) : null;
     public FflogsReferenceSnapshot ReferenceSnapshot => cache.Describe(Scope);
     public FflogsActiveEncounter? ActiveEncounter => location.Current;
     internal bool IsAuthenticated => client.IsAuthenticated(configuration());
@@ -144,7 +158,7 @@ public sealed class FflogsEstimateService : IAsyncDisposable
         if (!settings.Enabled || seconds < 15 || string.IsNullOrWhiteSpace(player.Job)) return null;
 
         var job = Spec(player.Job);
-        var context = CurrentRanking;
+        var context = ResolveContext(fight);
         var estimate = FromCache(context, player, seconds, job, settings.CacheHours);
         if (estimate is not null) SetReady(estimate.EncounterName, job);
         if ((estimate is null || (estimate.IsStale && Configured(settings))) && TryAuthorize(settings, out var epoch))
@@ -152,9 +166,21 @@ public sealed class FflogsEstimateService : IAsyncDisposable
         return estimate;
     }
 
+    private RankingContext? ResolveContext(Encounter fight)
+    {
+        if (ActiveEncounter is null && fight.TerritoryId is > 0)
+        {
+            lock (locationLock)
+                if (location.Current is null && location.Territory == fight.TerritoryId)
+                    location = location with { Current = Match(location.Territory, 1, location.Zone, fight.EnemyName) };
+        }
+        return CurrentRanking;
+    }
+
     private FflogsEstimate? FromCache(RankingContext? context, Combatant player, double seconds, string job, int hours)
     {
         if (context is not { } ranking || job.Length == 0) return null;
+        if (ranking.Scope.Metric == "rdps") return player.Rdps > 0 ? cache.Find(ranking.ForJob(job), player.Rdps, hours) : null;
         var dps = player.Dps > 0 ? player.Dps : player.TotalDamage / seconds;
         return cache.Find(ranking.ForJob(job), dps, hours);
     }
@@ -167,7 +193,7 @@ public sealed class FflogsEstimateService : IAsyncDisposable
         var duration = ranking.EffectiveDuration.TotalSeconds;
         if (duration < 15) return encounter;
 
-        var context = CurrentRanking;
+        var context = ResolveContext(ranking);
         var canRefresh = ranking.IsActive && Configured(settings);
         Combatant[]? updated = null;
         HashSet<string>? pending = null;
@@ -178,7 +204,15 @@ public sealed class FflogsEstimateService : IAsyncDisposable
             if (source is null) continue;
 
             var job = Spec(source.Job);
-            var result = GetPersistedEstimate(source) ?? FromCache(context, source, duration, job, settings.CacheHours);
+            var result = GetPersistedEstimate(source);
+            if (ranking.IsActive && result != null && !string.Equals(result.Metric, settings.RankingMetric, StringComparison.OrdinalIgnoreCase))
+            {
+                updated ??= encounter.Combatants.ToArray();
+                updated[i] = row with { FflogsPercentile = null, FflogsMetric = null, FflogsEncounterName = null,
+                    FflogsDataUpdatedAt = null, FflogsDataStale = false };
+                result = null;
+            }
+            result ??= FromCache(context, source, duration, job, settings.CacheHours);
             if (canRefresh && job.Length > 0 && result?.IsStale != false)
             {
                 pending ??= new(StringComparer.OrdinalIgnoreCase);
@@ -207,14 +241,15 @@ public sealed class FflogsEstimateService : IAsyncDisposable
         => member?.FflogsPercentile is >= 0 and <= 100 &&
            member.FflogsDataUpdatedAt is { } at && at != default &&
            !string.IsNullOrWhiteSpace(member.FflogsEncounterName) &&
-           StringComparer.OrdinalIgnoreCase.Equals(CurrentFflogsEncounterTable.RankingMetric, member.FflogsMetric);
+           (string.Equals(member.FflogsMetric, "dps", StringComparison.OrdinalIgnoreCase) ||
+         member.FflogsMetric == "rDPS");
 
     internal static FflogsEstimate? GetPersistedEstimate(Combatant combatant)
     {
         if (!HasPersistedEstimate(combatant)) return null;
         var score = combatant.FflogsPercentile!.Value;
         return new(score, ColorForPercentile(score), combatant.FflogsEncounterName!, combatant.FflogsDataUpdatedAt!.Value,
-            CurrentFflogsEncounterTable.MetricLabel, combatant.FflogsDataStale);
+            combatant.FflogsMetric!, combatant.FflogsDataStale);
     }
 
     internal static Combatant? ResolveRankingCombatant(Encounter encounter, string combatantId, string combatantName)
@@ -248,6 +283,7 @@ public sealed class FflogsEstimateService : IAsyncDisposable
 
     public void RequestRefresh(Encounter? encounter)
     {
+        lock (workLock) unavailableJobs.Clear();
         guard.RequestManualRetry();
         if (!TryAuthorize(Settings(), out var epoch)) return;
         var jobs = encounter is null ? [] : ResolveFflogsSpecs(encounter.FflogsRankingEncounter ?? encounter);
@@ -271,12 +307,14 @@ public sealed class FflogsEstimateService : IAsyncDisposable
 
     public void NotifyTerritoryChanged(uint territoryId, string zoneName)
     {
-        var active = Match(territoryId, 1);
+        var active = Match(territoryId, 1, zoneName);
         lock (locationLock) location = new(territoryId, zoneName?.Trim() ?? "", active);
         var settings = Settings();
         if (active is null && Configured(settings))
         {
-            status = new(FflogsEstimateState.InactiveContent, $"Territory {territoryId} is not part of the current FFLogs ranking tier.");
+            status = Inactive();
+            if (territoryId > 0 && cache.NeedsCatalog && TryAuthorize(settings, out var discovery))
+                Schedule(discovery, null, false);
             return;
         }
         if (!TryAuthorize(settings, out var epoch) || active is null) return;
@@ -301,9 +339,13 @@ public sealed class FflogsEstimateService : IAsyncDisposable
                 $"Automatically switched to {next.EncounterName} (FFLogs encounter {next.EncounterId}).");
     }
 
-    private static FflogsActiveEncounter? Match(uint territory, int phase)
+    private FflogsActiveEncounter? Match(uint territory, int phase, string? zone = null, string? enemy = null)
     {
-        if (!CurrentFflogsEncounterTable.TryResolve(territory, phase, out var match)) return null;
+        if (!CurrentFflogsEncounterTable.TryResolve(territory, phase, out var match))
+        {
+            var row = CurrentFflogsEncounterTable.ResolveCatalog(cache.Catalog, territory, zone ?? "", enemy);
+            return row == null ? null : new(territory, phase, row.Id, row.Name, row.Difficulty);
+        }
         return new(match.TerritoryId, match.Phase, match.EncounterId, match.EncounterName, match.Difficulty);
     }
 
@@ -357,6 +399,7 @@ public sealed class FflogsEstimateService : IAsyncDisposable
         var key = new WorkKey(epoch, target);
         lock (workLock)
         {
+            if (!force && unavailableJobs.GetValueOrDefault(key) > clock.GetUtcNow()) return;
             if (cancellation is not null || workers.ContainsKey(key) || !guard.CanRequest(epoch)) return;
             status = new(FflogsEstimateState.Loading, target is null
                 ? "Refreshing FFLogs encounter catalog…"
@@ -378,6 +421,8 @@ public sealed class FflogsEstimateService : IAsyncDisposable
                 var catalog = await client.CatalogAsync(epoch, token).ConfigureAwait(false);
                 CheckCurrent(epoch);
                 cache.ReplaceCatalog(catalog, DateTimeOffset.UtcNow);
+                lock (locationLock)
+                    location = location with { Current = Match(location.Territory, location.Current?.Phase ?? 1, location.Zone) };
                 await cache.SaveAsync(token).ConfigureAwait(false);
             }
 
@@ -389,9 +434,11 @@ public sealed class FflogsEstimateService : IAsyncDisposable
             }
 
             if (!cache.ContainsEncounter(query.EncounterId) ||
-                !CurrentFflogsEncounterTable.IsSupportedRanking(query.EncounterId, query.Difficulty))
+                !cache.Supports(query.EncounterId, query.Difficulty))
                 throw new InvalidDataException("Unranked encounter.");
 
+            if (cache.Catalog.FirstOrDefault(e => e.Id == query.EncounterId)?.Partition is int latest)
+                query = query with { Scope = query.Scope with { Partition = latest } };
             var curve = await FflogsRankingCurve.SampleAsync(query,
                 page => client.PageAsync(query, page, epoch, token)).ConfigureAwait(false);
             CheckCurrent(epoch);
@@ -406,6 +453,16 @@ public sealed class FflogsEstimateService : IAsyncDisposable
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (FflogsRequestSuppressedException) { }
+        catch (Exception ex) when (key.Target != null && (ex is FflogsRankingClient.UnrankedJobException ||
+            ex is InvalidDataException && FflogsRankingClient.IsJobError(ex.Message)))
+        {
+            lock (workLock)
+            {
+                unavailableJobs[key] = clock.GetUtcNow().AddMinutes(15);
+                if (workers.Count == 1 && status.State == FflogsEstimateState.Loading)
+                    status = ActiveEncounter is { } fight ? Matched(fight, FflogsEstimateState.Idle) : Inactive();
+            }
+        }
         catch (Exception e)
         {
             var stage = key.Target is null ? "encounter catalog" : "ranking data";
@@ -523,7 +580,8 @@ public sealed record FflogsCurveCacheEntry(
     string Metric = "",
     int FormatVersion = 0);
 
-public sealed record FflogsEncounterCatalogEntry(int Id, string Name, string ZoneName, bool Frozen);
+public sealed record FflogsEncounterCatalogEntry(int Id, string Name, string ZoneName, bool Frozen,
+    int? Partition = null, int Difficulty = 0);
 
 public sealed record FflogsCacheDocument(
     DateTimeOffset CatalogFetchedAt,

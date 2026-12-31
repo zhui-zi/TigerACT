@@ -52,6 +52,7 @@ public sealed class ActHostSupervisor : IAsyncDisposable
     private volatile HostSupervisorState state = HostSupervisorState.Stopped;
     private bool combatState;
     private bool combatStateKnown;
+    private HostFieldInstance? lastField;
     private HostZoneEvent? lastZone;
 
     public ActHostSupervisor(
@@ -345,7 +346,10 @@ public sealed class ActHostSupervisor : IAsyncDisposable
     }
 
     internal void PublishFieldInstance(HostFieldInstance field)
-        => PublishOrderedState(HostMessageTypes.FieldInstance, field);
+    {
+        lastField = field;
+        PublishOrderedState(HostMessageTypes.FieldInstance, field);
+    }
 
     public bool PublishSilverDasherNetwork(string connection, long epoch, byte[] message)
         => silverDasherEventsEnabled() &&
@@ -1002,6 +1006,8 @@ public sealed class ActHostSupervisor : IAsyncDisposable
             PublishOrderedState(HostMessageTypes.ZoneChanged, lastZone);
             PublishSilverDasherZone(lastZone);
         }
+        if (lastField is { } field)
+            PublishOrderedState(HostMessageTypes.FieldInstance, field);
 
         if (combatStateKnown)
         {

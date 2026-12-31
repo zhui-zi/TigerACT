@@ -118,16 +118,23 @@ internal sealed class ProgressionTracker : IDisposable
         double bossHp = 0;
         foreach (var actor in objectTable)
         {
-            if (actor is not IBattleNpc { BattleNpcKind: BattleNpcSubKind.Combatant, IsTargetable: true } enemy ||
+            if (actor is not IBattleNpc { BattleNpcKind: BattleNpcSubKind.Combatant } enemy ||
                 (enemy.StatusFlags & StatusFlags.Hostile) == 0)
                 continue;
 
+            if (!enemy.IsTargetable)
+            {
+                if (enemy.IsCasting && enemy.CastActionId != 0 &&
+                    data.GetExcelSheet<Lumina.Excel.Sheets.Action>().GetRowOrDefault(enemy.CastActionId)?.Name.ToString() is { Length: > 0 } action)
+                    active.ObserveCast(now, action);
+                continue;
+            }
             var maxHp = enemy.MaxHp;
             var hp = enemy.CurrentHp;
             if (maxHp == 0 || hp == 0) continue;
 
             var fraction = (double)hp / maxHp;
-            active.ObserveEnemy(enemy.NameId, fraction);
+            active.ObserveEnemy(enemy.NameId, fraction, enemy.EntityId);
             if (maxHp <= largestMaxHp) continue;
             largest = enemy;
             largestMaxHp = maxHp;

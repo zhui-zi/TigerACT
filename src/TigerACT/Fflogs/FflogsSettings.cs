@@ -1,12 +1,63 @@
+using System.Security.Cryptography;
+using System.Text;
 namespace TigerACT.Fflogs;
 
 public sealed class FflogsSettings
 {
+    public string RankingMetric { get; set; } = "dps";
+
     public bool Enabled { get; set; }
 
     public string ClientId { get; set; } = string.Empty;
 
-    public string ClientSecret { get; set; } = string.Empty;
+    private string secret = string.Empty;
+    private string? unreadableBlob;
+    internal bool RequiresMigration { get; private set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string ClientSecret
+    {
+        get => secret;
+        set
+        {
+            unreadableBlob = null;
+            secret = value ?? string.Empty;
+            RequiresMigration = secret.Length != 0;
+        }
+    }
+
+    // Newtonsoft reads legacy plaintext but writes only the protected value.
+    public bool ShouldSerializeClientSecret() => false;
+
+    public string ProtectedClientSecret
+    {
+        get
+        {
+            if (unreadableBlob != null) return unreadableBlob;
+            var value = secret;
+            if (value.Length == 0) return string.Empty;
+            var bytes = Encoding.UTF8.GetBytes(value);
+            try { return Convert.ToBase64String(ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser)); }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }
+        set
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            try
+            {
+                var bytes = ProtectedData.Unprotect(Convert.FromBase64String(value), null, DataProtectionScope.CurrentUser);
+                try { secret = Encoding.UTF8.GetString(bytes); }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+                unreadableBlob = null;
+            }
+            catch (Exception ex) when (ex is FormatException or CryptographicException)
+            {
+                secret = string.Empty;
+                unreadableBlob = value;
+            }
+            RequiresMigration = false;
+        }
+    }
 
     // The FFLogs website account used for log upload. The password is not part of the
     // configuration: it is kept DPAPI-protected in its own file (FflogsUploadCredentialStore).
@@ -57,6 +108,7 @@ public sealed class FflogsSettings
         => new()
         {
             Enabled = Enabled,
+            RankingMetric = RankingMetric,
             ClientId = ClientId,
             ClientSecret = ClientSecret,
             UploadEmail = UploadEmail,

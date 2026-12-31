@@ -38,26 +38,41 @@ internal sealed class FflogsEstimateCache : IDisposable
             if (saved is null) return;
 
             var current = (saved.Encounters ?? [])
-                .Where(e => !e.Frozen && CurrentFflogsEncounterTable.IsSupportedEncounter(e.Id))
+                .Where(e => !e.Frozen && e.Id > 0)
                 .ToArray();
             if (current.Length != 0) ReplaceCatalog(current, saved.CatalogFetchedAt);
 
             foreach (var data in saved.Curves ?? [])
             {
                 if (data.FormatVersion != FflogsEstimateService.CurrentCurveFormatVersion ||
-                    !StringComparer.OrdinalIgnoreCase.Equals(CurrentFflogsEncounterTable.RankingMetric, data.Metric) ||
-                    !CurrentFflogsEncounterTable.IsSupportedRanking(data.EncounterId, data.Difficulty) ||
-                    !CurrentFflogsEncounterTable.TryGetRankingScope(data.Region, data.Partition, out var scope) ||
+                    data.Metric?.ToLowerInvariant() is not ("dps" or "rdps") ||
+                    !Supports(data.EncounterId, data.Difficulty) ||
+                    !TryScope(data, out var scope) ||
                     data.Points is null)
                     continue;
 
-                Store(new(scope, data.EncounterId, data.Difficulty, data.SpecName), data);
+                Store(new(scope with { Metric = data.Metric.ToLowerInvariant() }, data.EncounterId, data.Difficulty, data.SpecName), data);
             }
         }
         catch (Exception e)
         {
             log.Warning($"FFLogs estimate cache could not be loaded: {e.Message}");
         }
+    }
+
+    internal IReadOnlyList<FflogsEncounterCatalogEntry> Catalog { get { lock (sync) return catalog; } }
+
+    internal bool Supports(int id, int difficulty) =>
+        CurrentFflogsEncounterTable.IsSupportedRanking(id, difficulty) ||
+        difficulty > 0 && Catalog.Any(e => e.Id == id && e.Difficulty == difficulty);
+
+    private bool TryScope(FflogsCurveCacheEntry data, out FflogsRankingScope scope)
+    {
+        var row = Catalog.FirstOrDefault(e => e.Id == data.EncounterId);
+        if (row == null || row.Partition == null && CurrentFflogsEncounterTable.IsSupportedEncounter(data.EncounterId))
+            return CurrentFflogsEncounterTable.TryGetRankingScope(data.Region, data.Partition, out scope);
+        scope = CurrentFflogsEncounterTable.GetRankingScope(data.Region == "CN") with { Partition = row.Partition };
+        return data.Region == scope.CacheRegion && data.Partition == row.Partition;
     }
 
     internal bool NeedsCatalog
@@ -89,7 +104,7 @@ internal sealed class FflogsEstimateCache : IDisposable
                 if (newest is null || entry.Data.FetchedAt > newest) newest = entry.Data.FetchedAt;
             }
             var result = new FflogsReferenceSnapshot(scope.DisplayRegion, scope.Partition,
-                CurrentFflogsEncounterTable.MetricLabel, newest, count);
+                scope.Label, newest, count);
             description = (scope, result);
             return result;
         }
@@ -114,7 +129,7 @@ internal sealed class FflogsEstimateCache : IDisposable
         var data = entry.Data;
         var score = entry.Curve.Evaluate(dps);
         return new(score, FflogsRankingCurve.Color(score), data.EncounterName, data.FetchedAt,
-            CurrentFflogsEncounterTable.MetricLabel, Expired(data.FetchedAt, cacheHours));
+            target.Scope.Label, Expired(data.FetchedAt, cacheHours));
     }
 
     private static bool Expired(DateTimeOffset time, int hours)

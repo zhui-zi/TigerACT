@@ -15,7 +15,7 @@ internal sealed class ProgressionAttempt
     private DateTimeOffset next;
     private DateTimeOffset? paused;
     private int phase;
-    private double lowestHp = 1;
+    private readonly Dictionary<(uint, uint), double> minima = [];
     private double remainingHp = 1;
     private (DateTimeOffset At, string Name)? cast;
     private (double Seconds, string? Cast)? death;
@@ -48,12 +48,14 @@ internal sealed class ProgressionAttempt
         return Step.Sample;
     }
 
-    internal void ObserveEnemy(uint id, double hp)
+    internal void ObserveEnemy(uint id, double hp, uint entityId = 0)
     {
         present.Add(id);
         // Named phases can begin on a smaller target alongside the current boss.
-        if (phase > 0) phase = FflogsPhases.Next(Territory, phase, id, hp, ref lowestHp);
+        if (phase > 0) phase = FflogsPhases.Next(Territory, phase, id, entityId, hp, minima);
     }
+
+    internal void ObserveCast(DateTimeOffset now, string action) => cast = (now, action);
 
     internal void ObserveBoss(DateTimeOffset now, uint id, string name, double hp, string? action)
     {

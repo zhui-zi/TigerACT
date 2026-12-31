@@ -78,12 +78,12 @@ internal sealed class PictoActOverlayService : IDisposable
                     continue;
                 }
 
-                ExecuteCommand(command);
+                ExecuteCommand(command, entities);
             }
         }
     }
 
-    private void ExecuteCommand(PictoActOverlayCommand command)
+    private void ExecuteCommand(PictoActOverlayCommand command, IReadOnlyList<PictoActEntity>? entities = null)
     {
         if (command.Remove)
         {
@@ -111,7 +111,10 @@ internal sealed class PictoActOverlayService : IDisposable
         // PictoACT tags are selectors, not unique identifiers: several VFX with
         // one tag must coexist so a later Change/Remove can update the whole group.
         var storageKey = $"Shape:{Interlocked.Increment(ref shapeSequence)}";
-        shapes[storageKey] = new StoredPictoActShape(semanticTag, command.Shape!);
+        var shape = RefreshDynamicShape(command.Shape!,
+            value => ResolveEntityState(value, entities ??= CaptureEntities())?.Position,
+            value => ResolveEntityState(value, entities ??= CaptureEntities())?.Heading);
+        shapes[storageKey] = new StoredPictoActShape(semanticTag, shape);
     }
 
     private void CancelPendingMatching(string? tag, Regex? regex)
@@ -156,6 +159,7 @@ internal sealed class PictoActOverlayService : IDisposable
             // A Change can replace the failed entity binding with fixed coordinates;
             // that shape will no longer visit RefreshDynamicShapes to recover itself.
             stored.DynamicRefreshFailed &= stored.Shape.RequiresDynamicRefresh;
+            stored.NativeCreationFailed = false;
             stored.NativeShapes = null;
             stored.NativeDirty = stored.NativeHandles.Count > 0;
         }

@@ -21,51 +21,7 @@ function Get-TestProgram([string]$Name) {
     Join-Path $PSScriptRoot "tests\$Name\bin\Release\net10.0-windows\$Name.exe"
 }
 
-function Restore-ParserReferences {
-    $pins = (Get-Content -LiteralPath 'vendor\parser.lock.json' -Raw | ConvertFrom-Json).files
-    $folder = Join-Path $PSScriptRoot 'vendor\IINACT\external_dependencies'
-    [void][IO.Directory]::CreateDirectory((Join-Path $folder 'SDK'))
-    $client = [Net.Http.HttpClient]::new()
-    try {
-        $client.Timeout = [TimeSpan]::FromSeconds(45)
-        $client.MaxResponseContentBufferSize = 32MB
-        foreach ($pin in $pins) {
-            if ($pin.name -notlike '*.dll') { continue }
-            if ($pin.name -ne [IO.Path]::GetFileName($pin.name) -or ([uri]$pin.downloadUrl).Scheme -ne 'https') {
-                throw "Invalid parser reference $($pin.name)"
-            }
-            $target = Join-Path $folder $pin.name
-            if (!(Test-Path -LiteralPath $target) -or (Get-FileHash -LiteralPath $target).Hash -ne $pin.sha256) {
-                for ($attempt = 1; $attempt -le 3; $attempt++) {
-                    try {
-                        $data = $client.GetByteArrayAsync($pin.downloadUrl).GetAwaiter().GetResult()
-                        if ($data.Length -ne $pin.size -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)) -ne $pin.sha256) {
-                            throw "Invalid parser reference $($pin.name)"
-                        }
-                        break
-                    }
-                    catch {
-                        if ($attempt -eq 3) { throw }
-                        Start-Sleep -Milliseconds 500
-                    }
-                }
-                $temp = "$target.$([guid]::NewGuid().ToString('N')).part"
-                try {
-                    [IO.File]::WriteAllBytes($temp, $data)
-                    [IO.File]::Move($temp, $target, $true)
-                }
-                finally { [IO.File]::Delete($temp) }
-            }
-            if ($pin.name -like 'FFXIV_ACT_Plugin.*.dll') {
-                $sdk = Join-Path $folder "SDK\$($pin.name)"
-                if (!(Test-Path -LiteralPath $sdk) -or (Get-FileHash -LiteralPath $sdk).Hash -ne $pin.sha256) {
-                    Copy-Item -LiteralPath $target -Destination $sdk -Force
-                }
-            }
-        }
-    }
-    finally { $client.Dispose() }
-}
+. (Join-Path $PSScriptRoot 'scripts\parser-references.ps1')
 
 function Invoke-UnitCoverage([string]$ResultsDirectory) {
     $unitProject = 'tests\TigerACT.UnitTests\TigerACT.UnitTests.csproj'
@@ -76,7 +32,7 @@ function Invoke-UnitCoverage([string]$ResultsDirectory) {
     $reports = @(Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -Filter 'coverage.cobertura.xml')
     if ($reports.Count -ne 1) { throw 'Expected one Cobertura report.' }
     $reportData = ([xml](Get-Content -LiteralPath $reports[0].FullName -Raw)).coverage
-    foreach ($name in 'TigerACT','TigerACT.ActRuntime','TigerACT.Protocol','TigerACT.Host') {
+    foreach ($name in 'TigerACT','TigerACT.ActRuntime','TigerACT.Protocol','TigerACT.Host','TigerACT.Mcp') {
         if ($name -notin $reportData.packages.package.name) { throw "Missing coverage for $name" }
     }
     if ([int]$reportData.'lines-covered' -le 0) { throw 'No lines covered.' }
@@ -153,14 +109,22 @@ try {
         }
 
         $dist = [IO.Directory]::CreateDirectory($OutputDirectory)
-        if ($dist.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Expected a local dist directory.' }
+        if ($dist.FullName.StartsWith('\\') -or [IO.DriveInfo]::new($dist.Root.FullName).DriveType -eq 'Network') {
+            throw 'Expected a local dist directory.'
+        }
+        for ($parent = $dist; $parent; $parent = $parent.Parent) {
+            if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Expected a local dist directory.' }
+        }
         $archive = Join-Path $stage.FullName "TigerACT-$version.zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($package, $archive, 'Optimal', $false)
         $output = Join-Path $dist.FullName "TigerACT-$version"
         if (Test-Path -LiteralPath $output) {
             $target = Get-Item -LiteralPath $output -Force
-            if (-not $target.PSIsContainer -or $target.LinkType -or (Get-ChildItem -LiteralPath $output -Recurse -Force -Attributes ReparsePoint)) {
+            if (-not $target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-ChildItem -LiteralPath $output -Recurse -Force -Attributes ReparsePoint)) {
                 throw 'Expected a local package directory.'
+            }
+            foreach ($child in Get-ChildItem -LiteralPath $target.FullName -Force) {
+                Remove-Item -LiteralPath $child.FullName -Recurse -Force
             }
         }
         [IO.Compression.ZipFile]::ExtractToDirectory($archive, $output, $true)

@@ -34,12 +34,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
     private const string WebSocketProbeMessagePrefix =
         "dalamud-act-compat:websocket:";
     private static readonly Color TransparencyColor = Color.FromArgb(255, 1, 0, 1);
-    private static readonly SemaphoreSlim WebViewInitializationGate = new(1, 1);
-    private static readonly object LoaderSync = new();
     private static nint interactionOwner;
-    private static nint loaderHandle;
-    private static string? loadedLoaderPath;
-    private static int loaderUserCount;
     internal const string CactbotResponsiveAlertLayoutScript =
         """
         (() => {
@@ -569,7 +564,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
                 inCombat, LastInCombat, Environment.TickCount64));
     private readonly OverlayBrowserLifetime browserLifetime = new();
     private bool applyingSettings;
-    private bool loaderAcquired;
+    private readonly WebView2LoaderManager loader = new();
     private Exception? startupFailure;
     private BrowserState browserState;
     private string browserStateDetail = string.Empty;

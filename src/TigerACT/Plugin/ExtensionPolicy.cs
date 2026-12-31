@@ -100,10 +100,13 @@ internal static class ExtensionPolicy
         else if (beforeChange is not null) await beforeChange().ConfigureAwait(false);
 
         // Parallel downloads may finish after another extension has committed its change.
-        var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
-        if (enabled) disabled.Remove(id);
-        else disabled.Add(id);
-        config.DisabledActPluginIds = disabled;
+        lock (config.SyncRoot)
+        {
+            var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
+            if (enabled) disabled.Remove(id);
+            else disabled.Add(id);
+            config.DisabledActPluginIds = disabled;
+        }
         return backup;
     }
 
@@ -121,17 +124,18 @@ internal static class ExtensionPolicy
             userInitiated: true,
             validateStaging: static staged =>
             {
-                if (IsBundled(staged.Manifest.Id))
+                if (ActPluginPackageInstaller.IsSpecializedPluginId(staged.Manifest.Id) || IsBundled(staged.Manifest.Id))
                     throw new InvalidDataException("该插件属于内置托管扩展，请直接在上方「内置扩展」列表中启用，无需手动导入。");
             }).ConfigureAwait(false);
         var id = installed.Manifest.Id;
-        var manualIds = new HashSet<string>(config.ManualActPluginIds, StringComparer.OrdinalIgnoreCase) { id };
-        config.ManualActPluginIds = manualIds;
-        if (id.Equals("silverdasher", StringComparison.OrdinalIgnoreCase))
-            config.SetActCapability(id, ActCapability.NativeGameMemory, true);
-        var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
-        disabled.Remove(id);
-        config.DisabledActPluginIds = disabled;
+        lock (config.SyncRoot)
+        {
+            var manualIds = new HashSet<string>(config.ManualActPluginIds, StringComparer.OrdinalIgnoreCase) { id };
+            config.ManualActPluginIds = manualIds;
+            var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
+            disabled.Remove(id);
+            config.DisabledActPluginIds = disabled;
+        }
         return installed;
     }
 
@@ -141,18 +145,21 @@ internal static class ExtensionPolicy
         bool enabled,
         Func<Task>? beforeChange = null)
     {
-        if (IsBundled(id))
+        if (IsBundled(id) || ActPluginPackageInstaller.IsSpecializedPluginId(id))
             throw new ArgumentOutOfRangeException(nameof(id));
         if (beforeChange is not null) await beforeChange().ConfigureAwait(false);
-        if (enabled)
+        lock (config.SyncRoot)
         {
-            var manualIds = new HashSet<string>(config.ManualActPluginIds, StringComparer.OrdinalIgnoreCase) { id };
-            config.ManualActPluginIds = manualIds;
+            if (enabled)
+            {
+                var manualIds = new HashSet<string>(config.ManualActPluginIds, StringComparer.OrdinalIgnoreCase) { id };
+                config.ManualActPluginIds = manualIds;
+            }
+            var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
+            if (enabled) disabled.Remove(id);
+            else disabled.Add(id);
+            config.DisabledActPluginIds = disabled;
         }
-        var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
-        if (enabled) disabled.Remove(id);
-        else disabled.Add(id);
-        config.DisabledActPluginIds = disabled;
     }
 
     internal static async Task UninstallManualAsync(
@@ -166,18 +173,21 @@ internal static class ExtensionPolicy
             throw new ArgumentOutOfRangeException(nameof(id));
         if (beforeChange is not null) await beforeChange().ConfigureAwait(false);
         await installer.UninstallAsync(id, token).ConfigureAwait(false);
-        var manualIds = new HashSet<string>(config.ManualActPluginIds, StringComparer.OrdinalIgnoreCase);
-        manualIds.Remove(id);
-        config.ManualActPluginIds = manualIds;
-        var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
-        disabled.Remove(id);
-        config.DisabledActPluginIds = disabled;
-        if (config.ActPluginPermissions.ContainsKey(id))
+        lock (config.SyncRoot)
         {
-            var permissions = new Dictionary<string, Dictionary<ActCapability, bool>>(
-                config.ActPluginPermissions, StringComparer.OrdinalIgnoreCase);
-            permissions.Remove(id);
-            config.ActPluginPermissions = permissions;
+            var manualIds = new HashSet<string>(config.ManualActPluginIds, StringComparer.OrdinalIgnoreCase);
+            manualIds.Remove(id);
+            config.ManualActPluginIds = manualIds;
+            var disabled = new HashSet<string>(config.DisabledActPluginIds, StringComparer.OrdinalIgnoreCase);
+            disabled.Remove(id);
+            config.DisabledActPluginIds = disabled;
+            if (config.ActPluginPermissions.ContainsKey(id))
+            {
+                var permissions = new Dictionary<string, Dictionary<ActCapability, bool>>(
+                    config.ActPluginPermissions, StringComparer.OrdinalIgnoreCase);
+                permissions.Remove(id);
+                config.ActPluginPermissions = permissions;
+            }
         }
     }
 

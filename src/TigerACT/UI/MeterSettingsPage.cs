@@ -7,6 +7,13 @@ namespace TigerACT.Plugin;
 
 public sealed partial class Plugin
 {
+    private static readonly (DpsMetric, string)[] MeterMetrics =
+    [
+        (DpsMetric.EncDps, "EncDPS · 整场"), (DpsMetric.Rdps, "rDPS · 本地估算"),
+        (DpsMetric.Adps, "aDPS"), (DpsMetric.Ndps, "nDPS"), (DpsMetric.PersonalDps, "个人 DPS"),
+        (DpsMetric.ExtDps, "ExtDPS"),
+    ];
+
     private void DrawMeterSettings()
     {
         var m = configuration.Meter;
@@ -53,8 +60,7 @@ public sealed partial class Plugin
                         v => { m.SortMode = v; meterService.Invalidate(); });
                     ImGui.TableNextColumn();
                     ImGui.BeginDisabled(m.SortMode != MeterSortMode.Dps);
-                    Pick("伤害口径", m.DpsMetric, [(DpsMetric.EncDps, "EncDPS · 整场"), (DpsMetric.Dps, "DPS · 个人"),
-                        (DpsMetric.Rdps, "rDPS · 本地估算"), (DpsMetric.ExtDps, "ExtDPS")],
+                    Pick("伤害口径", m.DpsMetric, MeterMetrics,
                         v => { m.DpsMetric = v; meterService.Invalidate(); });
                     ImGui.EndDisabled();
                     ImGui.EndTable();
@@ -62,11 +68,25 @@ public sealed partial class Plugin
 
                 ImGui.Dummy(new Vector2(0, 2f * UiScale));
                 Check("用随机 NPC 名替换角色名", m.BlurNames, v => m.BlurNames = v);
-                Hint("仅替换输出悬浮窗中的玩家姓名。点击右上角的眼睛按钮可快速切换。");
+                Hint("替换悬浮窗、明细和战绩导出中的玩家姓名。点击悬浮窗的眼睛按钮可快速切换。");
             }
         }
 
         DrawFflogsEstimateSettings();
+
+        if (ImGui.CollapsingHeader("自定义战绩模板"))
+        {
+            var outer = m.ExportCustomTemplate;
+            var row = m.ExportCustomRowTemplate;
+            Note("摘要变量  {title}  {duration}  {teamMetric}  {teamRate}  {rows}");
+            if (ImGui.InputText("摘要模板", ref outer, 1024)) { m.ExportCustomTemplate = outer; SaveConfiguration(); }
+            Note("成员变量  {rank}  {job}  {name}  {rate}  {pct}  {hps}  {rdps}");
+            if (ImGui.InputText("成员模板", ref row, 512)) { m.ExportCustomRowTemplate = row; SaveConfiguration(); }
+            if (meterService.DisplayEncounter is { } sample)
+                Note(EncounterTextExporter.Format(sample, m, text, zoneNameLocalizer.Localize,
+                    EncounterExportPreset.Custom, outer, row, maxPlayers: 3));
+            else Note("选择一场战斗后可在这里预览。");
+        }
 
         using (var look = BeginCard("meter-look", "外观与排版"))
         {

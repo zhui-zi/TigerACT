@@ -16,6 +16,7 @@ public sealed class FflogsUploadService : IDisposable
     private readonly FflogsUploadCredentialStore credentialStore;
     private readonly FflogsUploadHelper helper;
     private readonly Func<CancellationToken, Action<int>, Task<FflogsUploadEngine>> resolveEngine;
+    private volatile bool selectedFilePrepared;
     private readonly Func<ParserCaptureStatus>? getCaptureStatus;
 
     // Cancelled on unload and deliberately never disposed: an operation that is just starting
@@ -175,7 +176,7 @@ public sealed class FflogsUploadService : IDisposable
         string? logDirectory, string? file, CancellationToken cancellationToken)
         => RunAsync(async token =>
         {
-            EnsureActiveCaptureAllowsUpload();
+            if (file is null) EnsureActiveCaptureAllowsUpload();
             var answer = await SendAsync(new FflogsUploadRequest
             {
                 Operation = FflogsUploadProtocol.Prepare,
@@ -189,7 +190,7 @@ public sealed class FflogsUploadService : IDisposable
     public Task<FflogsUploadResult> UploadPreparedAsync(IReadOnlyList<int> fightIndices, FflogsUploadOptions options, CancellationToken cancellationToken = default)
         => RunAsync(async token =>
         {
-            EnsureActiveCaptureAllowsUpload();
+            if (!selectedFilePrepared) EnsureActiveCaptureAllowsUpload();
             return Result(await SendAsync(new FflogsUploadRequest
             {
                 Operation = FflogsUploadProtocol.UploadPrepared,
@@ -458,6 +459,14 @@ public sealed class FflogsUploadService : IDisposable
             // A poll started before login or stop may arrive after that operation completes.
             if (!polling || revision == statusRevision) status = answer.Status;
             if (!polling) statusRevision++;
+            if (answer.ErrorCode == null)
+            {
+                if (request.Operation == FflogsUploadProtocol.Prepare)
+                    selectedFilePrepared = request.LogFilePath is not null;
+                else if (request.Operation is FflogsUploadProtocol.DiscardPrepared or FflogsUploadProtocol.UploadPrepared
+                         or FflogsUploadProtocol.PrepareEncounter or FflogsUploadProtocol.Login or FflogsUploadProtocol.Logout)
+                    selectedFilePrepared = false;
+            }
         }
         if (answer.ErrorCode is not null)
             throw new FflogsUploadException(answer.ErrorCode, answer.ErrorMessage ?? answer.ErrorCode);
@@ -466,9 +475,21 @@ public sealed class FflogsUploadService : IDisposable
 
     public void Dispose()
     {
-        lifetime.Cancel();
-        // Killing the helper also ends a live upload; FF Logs closes a report nobody feeds.
-        helper.Dispose();
+        try
+        {
+            if (helper.ProcessId != 0)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                SendAsync(new FflogsUploadRequest { Operation = FflogsUploadProtocol.LiveStop }, timeout.Token)
+                    .WaitAsync(timeout.Token).GetAwaiter().GetResult();
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or FflogsUploadException) { }
+        finally
+        {
+            lifetime.Cancel();
+            helper.Dispose();
+        }
     }
 }
 

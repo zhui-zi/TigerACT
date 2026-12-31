@@ -39,6 +39,17 @@ internal sealed record DutyProgress(
     int BestIndex,
     IReadOnlyList<WipePoint> WipePoints)
 {
+    internal string Trend { get; } = BuildTrend(Pulls, MaxPhase);
+
+    private static string BuildTrend(IReadOnlyList<ProgressionPull> rows, int maxPhase)
+    {
+        var count = Math.Min(5, Math.Max(1, rows.Count / 2));
+        var recent = AverageProgress(rows.TakeLast(count), maxPhase) / Math.Max(1, maxPhase);
+        if (rows.Count == 1) return $"平均进度 {recent:P1}";
+        var previous = AverageProgress(rows.Skip(rows.Count - count * 2).Take(count), maxPhase) / Math.Max(1, maxPhase);
+        return $"近 {count} 场平均进度 {recent:P1}，较前 {count} 场 {recent - previous:+0.0%;-0.0%;0%}";
+    }
+
     public ProgressionPull Best => Pulls[BestIndex];
     public DateTimeOffset LastPull => Pulls[^1].EndTime;
 
@@ -90,13 +101,15 @@ internal sealed record DutyProgress(
 
     internal static int HpBucket(double fraction) => (int)Math.Round(Math.Clamp(fraction, 0, 1) * 10) * 10;
 
-    internal double AverageProgress(IEnumerable<ProgressionPull> pulls)
+    internal double AverageProgress(IEnumerable<ProgressionPull> pulls) => AverageProgress(pulls, MaxPhase);
+
+    private static double AverageProgress(IEnumerable<ProgressionPull> pulls, int maxPhase)
     {
         var sum = 0d;
         var count = 0;
         foreach (var pull in pulls)
         {
-            sum += pull.Cleared ? MaxPhase : pull.Progress;
+            sum += pull.Cleared ? maxPhase : pull.Progress;
             count++;
         }
 
@@ -137,6 +150,34 @@ public sealed class ProgressionStore(
             additions++;
             Publish(Append(pulls, pull));
             tail = WriteAsync(tail, pull, additions);
+        }
+    }
+
+    public Task RemoveTerritory(uint territoryId)
+    {
+        lock (gate) return tail = RemoveAsync(tail, territoryId, additions);
+    }
+
+    private async Task RemoveAsync(Task previous, uint territoryId, long sequence)
+    {
+        await previous.ConfigureAwait(RunAfter);
+        try
+        {
+            if (queued is null) await ReadHistoryAsync(sequence, CancellationToken.None).ConfigureAwait(false);
+            var retained = queued!.Where(p => p.TerritoryId != territoryId).ToArray();
+            await jsonStore.WriteAsync(path, retained, CancellationToken.None).ConfigureAwait(false);
+            lock (gate)
+            {
+                queued = retained;
+                var extra = (int)Math.Min(additions - sequence, pulls.Length);
+                Publish(extra == 0 ? retained : retained.Concat(pulls.TakeLast(extra)).TakeLast(MaximumPulls).ToArray());
+            }
+        }
+        catch
+        {
+            storageUnavailable = true;
+            queued = null;
+            throw;
         }
     }
 

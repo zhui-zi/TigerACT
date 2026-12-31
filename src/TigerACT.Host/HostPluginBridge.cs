@@ -28,8 +28,7 @@ public static partial class HostPluginBridge
     private static Func<string, HostMessagePriority, object, string?, DateTimeOffset?, bool>? sender;
     private static IReadOnlyDictionary<string, HashSet<string>> permissions =
         new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, long> DiagnosticRepeats =
-        new(StringComparer.Ordinal);
+    private static readonly DiagnosticLimiter Diagnostics = new();
     private static readonly ConcurrentDictionary<string, PendingOverlayCall> PendingOverlayCalls =
         new(StringComparer.Ordinal);
     private static readonly FfxivDataRepository FfxivRepositoryInstance = new();
@@ -267,6 +266,7 @@ public static partial class HostPluginBridge
         {
             root["version"] = minVersion.ToString(CultureInfo.InvariantCulture);
         }
+        else return payload;
 
         return root.ToString(Newtonsoft.Json.Formatting.None);
     }
@@ -956,6 +956,8 @@ public static partial class HostPluginBridge
                     "The ACT Host is stopping and cannot start another PostNamazu queue.");
             }
 
+            if (PostNamazuQueueTasks.Count >= 32 || actions.Length > 1024)
+                throw new InvalidOperationException("PostNamazu queue limit reached.");
             task = Task.Run(
                 () => RunPostNamazuQueueAsync(module, actions, PostNamazuQueueShutdown.Token),
                 CancellationToken.None);
@@ -996,7 +998,7 @@ public static partial class HostPluginBridge
                 return;
             }
 
-            var expression = new Regex($"^{pattern}$", RegexOptions.CultureInvariant);
+            var expression = new Regex($"^{pattern}$", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
             PostNamazuQueueIds.RemoveAll(expression.IsMatch);
         }
     }
@@ -1498,12 +1500,22 @@ public static partial class HostPluginBridge
         }
     }
 
-    private static bool ShouldReportDiagnostic(string key, out long repeats)
+    internal sealed class DiagnosticLimiter
     {
-        repeats = DiagnosticRepeats.Count >= 2_048 && !DiagnosticRepeats.ContainsKey(key)
-            ? 1
-            : DiagnosticRepeats.AddOrUpdate(key, 1, static (_, count) => count + 1);
-        return repeats <= 3 || long.IsPow2(repeats);
+        private readonly Dictionary<string, long> counts = new(StringComparer.Ordinal);
+        private long overflow;
+
+        public bool ShouldReport(string key, out long repeats)
+        {
+            lock (counts)
+            {
+                if (counts.TryGetValue(key, out var previous) || counts.Count < 2048)
+                    repeats = counts[key] = previous + 1;
+                else
+                    repeats = ++overflow;
+            }
+            return repeats <= 3 || long.IsPow2(repeats);
+        }
     }
 
     public static bool ReportException(
@@ -1515,7 +1527,7 @@ public static partial class HostPluginBridge
         var key =
             $"{pluginId}|{phase}|{exception.GetType().FullName}|{exception.Message}|" +
             $"{target?.DeclaringType?.FullName}|{target?.Name}";
-        if (!ShouldReportDiagnostic(key, out var repeats))
+        if (!Diagnostics.ShouldReport(key, out var repeats))
         {
             return false;
         }
@@ -1556,7 +1568,7 @@ public static partial class HostPluginBridge
     {
         var key =
             $"{pluginId}|{phase}|{exceptionType}|{message}|{sourceType}|{sourceMethod}";
-        if (!ShouldReportDiagnostic(key, out var repeats))
+        if (!Diagnostics.ShouldReport(key, out var repeats))
         {
             return false;
         }

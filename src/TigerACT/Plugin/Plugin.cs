@@ -182,6 +182,7 @@ public sealed partial class Plugin : IDalamudPlugin
         conflictingParser = FindConflict();
         text = new UiText();
         logger = new PluginLogger(log);
+        if (configuration.Fflogs.RequiresMigration) SaveConfiguration();
         paths = new PluginPaths(pluginInterface.ConfigDirectory.FullName, configuration.ActPluginDirectory);
         paths.EnsureCreated();
 
@@ -310,7 +311,7 @@ public sealed partial class Plugin : IDalamudPlugin
             actRuntime.ResolveStatusName,
             actRuntime.RestoreLiveOverlayState,
             actRuntime.IsLimitBreakAction,
-            OnHostReplayEnded);
+            OnHostReplayEnded, actRuntime.IsWeaponskillAction, actRuntime.HammerActions);
         GameUiFusionPolicy.SyncDalamudUiHideFlags(pluginInterface.UiBuilder, configuration.OverlayFusion);
         lifecycle = new PluginLifecycle(parserEngine, encounterService, paths, configuration, logger,
             canStartParser: IsSessionActive);
@@ -397,7 +398,10 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void SaveConfiguration()
     {
-        try { services.PluginInterface.SavePluginConfig(configuration); }
+        try
+        {
+            lock (configuration.SyncRoot) services.PluginInterface.SavePluginConfig(configuration);
+        }
         catch (Exception ex) { ReportFailure(ex, "保存配置"); }
     }
 
@@ -452,8 +456,8 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         if (Interlocked.Exchange(ref pluginDisposing, 1) != 0) return;
         lock (backgroundOperationLock) backgroundOperationShutdownStarted = true;
-        lifecycle.BeginShutdown();
         shutdown.Cancel();
+        lifecycle.BeginShutdown();
         if (estimates.IsValueCreated) estimates.Value.BeginShutdown();
         try
         {
@@ -465,11 +469,11 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void DetachDalamudResources()
     {
+        ReleaseHostOverlays();
         services.CommandManager.RemoveHandler(CommandName);
         services.PluginInterface.UiBuilder.Draw -= Draw;
         windows.RemoveAllWindows();
         services.PluginInterface.UiBuilder.OpenMainUi -= OpenMainUi;
-        ReleaseHostOverlays();
         ReleaseOverlayRenderer();
         jobIcons.Clear();
         progressionTracker.Dispose();

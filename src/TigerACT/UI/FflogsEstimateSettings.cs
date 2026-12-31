@@ -22,6 +22,8 @@ public sealed partial class Plugin
             return;
         }
 
+        Check("按 rDPS 估算（关闭时使用 DPS）", settings.RankingMetric == "rdps",
+            enabled => { settings.RankingMetric = enabled ? "rdps" : "dps"; meterService.Invalidate(); });
         Note("使用 FF Logs API 客户端凭据，与日志上传账号独立。凭据保存在本机插件配置中。");
         estimateClientId ??= settings.ClientId ?? "";
         estimateClientSecret ??= settings.ClientSecret ?? "";
@@ -95,7 +97,8 @@ public sealed partial class Plugin
         }
 
         var reference = service.ReferenceSnapshot;
-        var region = reference.Partition is { } partition ? $"国服 · 分区 {partition}" : "国际服 · 最新分区";
+        var region = (reference.Region == "CN" ? "国服" : "国际服") +
+            (reference.Partition is { } partition ? $" · 分区 {partition}" : " · 最新分区");
         var encounter = service.ActiveEncounter is { } fight ? fight.EncounterName : "当前区域不支持估算";
         Note($"{region} · {reference.Metric} · {encounter}");
         Note(reference.LatestDataUpdatedAt is { } updated

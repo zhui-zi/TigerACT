@@ -2,6 +2,14 @@ namespace TigerACT.Parser;
 
 internal sealed class DutyWipeTracker
 {
+    private int directorWipe;
+
+    internal void ObserveDirector(DateTimeOffset time, string raw, string formatted, bool import)
+    {
+        if (!import && raw.StartsWith("33|", StringComparison.Ordinal) &&
+            raw.Split('|', 5) is [_, _, _, "40000005" or "40000010" or "40000006", ..])
+            Interlocked.Exchange(ref directorWipe, 1);
+    }
     private bool wipePending;
     private bool wasPartyWiped;
 
@@ -13,14 +21,13 @@ internal sealed class DutyWipeTracker
             return false;
         }
 
+        if (Interlocked.Exchange(ref directorWipe, 0) != 0) wipePending = true;
         if (partyWiped && !wasPartyWiped)
         {
             wipePending = true;
         }
         wasPartyWiped = partyWiped;
 
-        // InCombat also falls during ordinary downtime and phase boundaries. Requiring a
-        // latched all-party death prevents those transitions from splitting live totals.
         if (inCombat || !wipePending)
         {
             return false;
@@ -32,6 +39,7 @@ internal sealed class DutyWipeTracker
 
     public void Reset(bool partyWiped = false)
     {
+        Interlocked.Exchange(ref directorWipe, 0);
         wipePending = false;
         wasPartyWiped = partyWiped;
     }

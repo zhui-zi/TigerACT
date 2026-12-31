@@ -245,7 +245,7 @@ internal sealed class DutyEncounterAccumulator
                 visibleRoster.Count == 0 ||
                 visibleRoster.Contains(pair.Key) ||
                 pair.Value.IsLimitBreak)
-            .Select(pair => pair.Value.ToCombatant(durationSeconds))
+            .Select(pair => pair.Value.ToCombatant(durationSeconds, Math.Max(1, (now - sessionStart).TotalSeconds)))
             .ToArray();
         var displayName = string.IsNullOrWhiteSpace(zoneName)
             ? activeSegment?.EnemyName ?? "Duty"
@@ -272,7 +272,7 @@ internal sealed class DutyEncounterAccumulator
             TerritoryId = territoryId,
             IsTransitioning = (activeSegment ?? latestSegment)?.IsTransitioning == true,
             PartyCapacity = partyCapacity,
-            ParsedPlayers = parsed.Values.Select(value => value.ToCombatant(durationSeconds)).ToArray(),
+            ParsedPlayers = parsed.Values.Select(value => value.ToCombatant(durationSeconds, Math.Max(1, (now - sessionStart).TotalSeconds))).ToArray(),
             ParserContext = (activeSegment ?? latestSegment)?.ParserContext,
             SegmentRecords = BuildSegmentRecords(activeSegment),
             // ACT treats merged fragments as the sum of their active encounter durations.
@@ -517,6 +517,8 @@ internal sealed class DutyEncounterAccumulator
         private double personalDamageDurationSeconds;
         private double externalDamageDurationSeconds;
         private double raidContributionDamage;
+        private double activeSeconds;
+        private Dictionary<(uint Status, string Actor, bool Given), double> transfers = [];
 
         public bool IsLimitBreak
             => string.Equals(
@@ -581,6 +583,12 @@ internal sealed class DutyEncounterAccumulator
                 combatant.TotalDamage,
                 combatant.ExtDps,
                 encounterDurationSeconds);
+            activeSeconds += combatant.ActiveTimeSeconds;
+            foreach (var buff in combatant.RaidBuffBreakdown ?? [])
+            {
+                var key = (buff.StatusId, buff.Actor, buff.Given);
+                transfers[key] = transfers.GetValueOrDefault(key) + buff.Damage;
+            }
             raidContributionDamage += (combatant.Rdps > 0
                     ? combatant.Rdps
                     : combatant.EncDps > 0
@@ -619,10 +627,16 @@ internal sealed class DutyEncounterAccumulator
                 personalDamageDurationSeconds = personalDamageDurationSeconds,
                 externalDamageDurationSeconds = externalDamageDurationSeconds,
                 raidContributionDamage = raidContributionDamage,
+                activeSeconds = activeSeconds,
+                transfers = new(transfers),
             };
 
-        public Combatant ToCombatant(double durationSeconds)
+        public Combatant ToCombatant(double durationSeconds, double healingSeconds)
         {
+            var buffs = new RaidTransfers(transfers.Select(x => new RaidBuffTransfer(
+                x.Key.Status, x.Key.Actor, x.Key.Given, x.Value)).ToArray());
+            var single = buffs.ReceivedSingleTargetDamage;
+            var received = single + buffs.ReceivedRaidWideDamage;
             var encounterRate = totalDamage / durationSeconds;
             var personalRate = totalDamage / Math.Max(
                 1,
@@ -662,7 +676,11 @@ internal sealed class DutyEncounterAccumulator
                 totalHealingTaken,
                 Math.Min(totalHealing, totalOverheal),
                 healHits,
-                criticalHeals);
+                criticalHeals,
+                Math.Max(0, totalDamage - single) / durationSeconds,
+                Math.Max(0, totalDamage - received) / durationSeconds,
+                buffs.GivenDamage, received, activeSeconds, Math.Min(100, activeSeconds * 100 / durationSeconds),
+                Math.Max(0, totalHealing - totalOverheal) / healingSeconds, buffs.Items);
         }
 
         private static double ResolveDamageDuration(

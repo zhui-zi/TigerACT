@@ -59,7 +59,8 @@ public static class NetworkLogImporter
         IProgress<double>? progress = null,
         CancellationToken cancellationToken = default,
         Func<uint, string, bool>? isLimitBreakAction = null,
-        IReadOnlySet<uint>? dutyDamageTerritories = null)
+        IReadOnlySet<uint>? dutyDamageTerritories = null,
+        Func<uint, bool>? isWeaponskillAction = null, IReadOnlySet<uint>? hammerActions = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         var fullPath = Path.GetFullPath(filePath);
@@ -73,7 +74,7 @@ public static class NetworkLogImporter
         return await Task.Run(() =>
         {
             using var reader = new NetworkLogReader(fullPath);
-            using var parser = new LogStreamParser(fullPath, resolveStatusName, isLimitBreakAction, dutyDamageTerritories);
+            using var parser = new LogStreamParser(fullPath, resolveStatusName, isLimitBreakAction, dutyDamageTerritories, isWeaponskillAction, hammerActions);
             var lineNumber = 0;
             var lastReportedPct = -1;
             string? line;
@@ -108,10 +109,11 @@ public static class NetworkLogImporter
         string virtualName = "imported.log",
         Func<uint, string?>? resolveStatusName = null,
         Func<uint, string, bool>? isLimitBreakAction = null,
-        IReadOnlySet<uint>? dutyDamageTerritories = null)
+        IReadOnlySet<uint>? dutyDamageTerritories = null,
+        Func<uint, bool>? isWeaponskillAction = null, IReadOnlySet<uint>? hammerActions = null)
     {
         ArgumentNullException.ThrowIfNull(lines);
-        using var parser = new LogStreamParser(virtualName, resolveStatusName, isLimitBreakAction, dutyDamageTerritories);
+        using var parser = new LogStreamParser(virtualName, resolveStatusName, isLimitBreakAction, dutyDamageTerritories, isWeaponskillAction, hammerActions);
         var lineNumber = 0;
         long bytes = 0;
         foreach (var line in lines)
@@ -182,7 +184,7 @@ public static class NetworkLogImporter
                     if (index <= encounter.EndLineNumber) throw new InvalidDataException("日志已变更，请重新导入。");
                 }
                 cancellationToken.ThrowIfCancellationRequested();
-                File.Move(staging, destinationFilePath);
+                File.Move(staging, destinationFilePath, overwrite: true);
             }
             finally { File.Delete(staging); }
         }, cancellationToken).ConfigureAwait(false);
@@ -242,6 +244,9 @@ public static class NetworkLogImporter
         private string? lastPartyListLine;
         private readonly LogActors roster = new();
         private readonly PeriodicEffectTracker prePullRegens = PeriodicEffectTracker.Healing();
+        private readonly Dictionary<(string Status, string Source, string Target), (DateTimeOffset End, string Line)> prepull = [];
+        private readonly Func<uint, bool>? isWeaponskillAction;
+        private readonly IReadOnlySet<uint>? hammerActions;
         private readonly Dictionary<string, string> actorAddLineById = new(StringComparer.OrdinalIgnoreCase);
 
         // Active fight builder
@@ -258,11 +263,14 @@ public static class NetworkLogImporter
         private readonly record struct OpeningLine(int Number, DateTimeOffset Time, string Raw, string[] Fields);
 
         public LogStreamParser(string sourceIdentity, Func<uint, string?>? resolveStatusName,
-            Func<uint, string, bool>? isLimitBreakAction, IReadOnlySet<uint>? dutyDamageTerritories)
+            Func<uint, string, bool>? isLimitBreakAction, IReadOnlySet<uint>? dutyDamageTerritories,
+            Func<uint, bool>? isWeaponskillAction, IReadOnlySet<uint>? hammerActions)
         {
             this.sourceIdentity = sourceIdentity;
             this.resolveStatusName = resolveStatusName;
             this.isLimitBreakAction = isLimitBreakAction;
+            this.isWeaponskillAction = isWeaponskillAction;
+            this.hammerActions = hammerActions;
             this.dutyDamageTerritories = dutyDamageTerritories;
         }
 
@@ -369,6 +377,7 @@ public static class NetworkLogImporter
                     }
                     FinalizeActive(timestamp, lineNumber - 1, ImportedLogOutcome.Unknown, closingBoundary: rawLine);
                     prePullRegens.Clear();
+                    prepull.Clear();
                     periodicDamage.Reset();
                     if (fields.Length >= 4)
                     {
@@ -415,6 +424,7 @@ public static class NetworkLogImporter
                         if (command is "40000003" or "40000005" or "40000010" or "40000006")
                         {
                             prePullRegens.Clear();
+                            prepull.Clear();
                             periodicDamage.Reset();
                             active?.ObserveFields(timestamp, fields, lineNumber);
                             var outcome = command == "40000003" ? ImportedLogOutcome.Cleared : ImportedLogOutcome.Wipe;
@@ -538,8 +548,10 @@ public static class NetworkLogImporter
                 ? (heal.Number, heal.Time) : (lineNumber, timestamp);
             var builder = new ActiveEncounterBuilder(sourceIdentity, nextEncounterIndex, currentTerritoryId,
                 currentZoneName, timestamp, first, CaptureContextHeaderLines(contextTime), roster,
-                resolveStatusName, isLimitBreakAction, useConfirmedDamage: IsDuty);
+                resolveStatusName, isLimitBreakAction, useConfirmedDamage: IsDuty,
+                isWeaponskillAction: isWeaponskillAction, hammerActions: hammerActions);
             prePullRegens.Clear();
+            prepull.Clear();
             while (preCombatHeals.TryDequeue(out var item))
             {
                 CaptureParticipants(item.Fields[0], item.Fields);
@@ -557,6 +569,14 @@ public static class NetworkLogImporter
                     timestamp - item.Time > EncounterDetailTracker.PreEncounterRawLineLifetime || preCombatHeals.Count > 1024))
             {
                 preCombatHeals.Dequeue();
+                var fields = item.Fields;
+                if (fields.Length >= 9 && fields[0] is "26" or "30")
+                {
+                    var key = (fields[2], fields[5], fields[7]);
+                    if (fields[0] == "30") prepull.Remove(key);
+                    else if (double.TryParse(fields[4], CultureInfo.InvariantCulture, out var seconds) && seconds > 0)
+                        prepull[key] = (item.Time.AddSeconds(Math.Min(600, seconds)), item.Raw);
+                }
                 prePullRegens.Observe(item.Time, item.Fields, item.Raw);
             }
         }
@@ -653,7 +673,9 @@ public static class NetworkLogImporter
                 headers.Add(lastPartyListLine);
             }
 
-            foreach (var header in prePullRegens.Headers(timestamp).Concat(periodicDamage.Effects.Headers(timestamp)))
+            foreach (var id in actorAddLineById.Keys.Where(IsPlayerActorId)) IncludeActor(id);
+            foreach (var header in prePullRegens.Headers(timestamp).Concat(periodicDamage.Effects.Headers(timestamp))
+                         .Concat(prepull.Values.Where(x => x.End > timestamp).Select(x => x.Line)).Distinct())
             {
                 CaptureParticipants("26", ParsedLogLine.Split(header));
                 headers.Add(header);
@@ -819,6 +841,7 @@ public static class NetworkLogImporter
         private readonly IReadOnlyList<string> contextHeaderLines;
         private readonly EncounterDetailTracker detailTracker;
         private readonly Func<uint, string, bool>? isLimitBreakAction;
+        private readonly EncounterDurationTracker durationTracker = new();
         private readonly RaidDpsEstimator raidDpsEstimator;
         private readonly Dictionary<string, PlayerAccumulator> players = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> enemyDamageReceived = new(StringComparer.OrdinalIgnoreCase);
@@ -852,7 +875,8 @@ public static class NetworkLogImporter
             Func<uint, string?>? resolveStatusName,
             Func<uint, string, bool>? isLimitBreakAction = null,
             IReadOnlyDictionary<int, List<PeriodicDamageShare>>? replayShares = null,
-            bool useConfirmedDamage = false)
+            bool useConfirmedDamage = false,
+            Func<uint, bool>? isWeaponskillAction = null, IReadOnlySet<uint>? hammerActions = null)
         {
             this.replayShares = replayShares;
             this.isLimitBreakAction = isLimitBreakAction;
@@ -872,8 +896,11 @@ public static class NetworkLogImporter
 
             detailTracker = new EncounterDetailTracker(resolveStatusName: resolveStatusName, isLimitBreakAction: isLimitBreakAction);
             detailTracker.StartEncounter(identities, roster.Owners);
-            raidDpsEstimator = new RaidDpsEstimator();
+            raidDpsEstimator = new RaidDpsEstimator(isWeaponskillAction, hammerActions);
+            foreach (var header in contextHeaderLines)
+                if (header.StartsWith("03|", StringComparison.Ordinal)) raidDpsEstimator.ObserveNetworkLine(startTime, header);
             raidDpsEstimator.StartEncounter(startTime);
+            durationTracker.StartEncounter(startTime, identities, confirmActionDamage: !useConfirmedDamage);
             if (useConfirmedDamage)
             {
                 dutyDamage = new EffectiveDamageLedger(IsHostileTarget, isLimitBreakAction, resolveStatusName);
@@ -928,6 +955,7 @@ public static class NetworkLogImporter
             {
                 if (roster.LearnPlayer(fields, 5) | roster.LearnPlayer(fields, 7)) RefreshContext();
             }
+            durationTracker.Observe(line, identities);
             if (dutyDamage is not null)
             {
                 var changed = dutyDamage.Observe(line, identities);
@@ -1193,6 +1221,13 @@ public static class NetworkLogImporter
             // HPS uses elapsed time. Damage rates stop at the clear even if healing continues.
             var damageEnd = ClearedAt is { } clear && clear < endTime ? clear : endTime;
             var duration = damageEnd - firstCombatTime;
+            // Import starts at the action, before its EffectResult confirmation.
+            var first = durationTracker.ConfirmedDamageWindow.First;
+            if (dutyDamage?.HasActionConfirmation == true && first >= firstCombatTime && damageEnd > first)
+            {
+                var measured = durationTracker.ResolveDamageMetricDurationSeconds(damageEnd, useObservedDamageEnd: false);
+                duration = first - firstCombatTime + TimeSpan.FromSeconds(measured);
+            }
             if (duration < TimeSpan.FromSeconds(1))
             {
                 duration = TimeSpan.FromSeconds(1);
@@ -1221,7 +1256,8 @@ public static class NetworkLogImporter
                         : dps;
                 statsByPlayer.TryGetValue(id, out var extraStats);
                 var name = player is null ? id : duplicateNames.Contains(player.Name) ? player.DisplayName : player.Name;
-                combatants.Add(new ActCombatantSnapshot(
+                var transfers = player == null ? new RaidTransfers([]) : raidDpsEstimator.ResolveTransfers(player);
+                combatants.Add(transfers.Apply(new ActCombatantSnapshot(
                     id, name, player?.Job ?? string.Empty, player?.IsLocalPlayer == true,
                     acc.TotalDamage,
                     extraStats.TotalHealing,
@@ -1241,7 +1277,8 @@ public static class NetworkLogImporter
                     TotalHealingTaken: extraStats.TotalHealingTaken,
                     TotalOverheal: extraStats.TotalOverheal,
                     HealHits: extraStats.HealHits,
-                    CriticalHeals: extraStats.CriticalHeals));
+                    CriticalHeals: extraStats.CriticalHeals), seconds,
+                    durationTracker.ResolveActorActiveTimeSeconds(id), (endTime - firstCombatTime).TotalSeconds));
             }
 
             var enemyName = enemyDamageReceived.Count > 0

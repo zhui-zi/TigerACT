@@ -67,7 +67,7 @@ public sealed partial class Plugin
             configuration.Meter.ExportCustomRowTemplate);
         if (commands.Count > 0)
         {
-            _ = chatExportSender.SendCommandsAsync(commands);
+            _ = chatExportSender.SendCommandsAsync(commands, channel);
         }
     }
     private void OnRawLogLineForHost(
@@ -144,7 +144,7 @@ public sealed partial class Plugin
             return;
         }
         _ = hostSupervisor?.PublishSilverDasherNetwork(connection, epoch, message);
-        if (hostSupervisor is { IsRunning: true } host && FieldInstanceReader.Read(message) is { } field)
+        if (hostSupervisor is { } host && FieldInstanceReader.Read(message) is { } field)
             host.PublishFieldInstance(field);
     }
 
@@ -198,6 +198,7 @@ public sealed partial class Plugin
             return Task.CompletedTask;
         });
 
+    private DateTimeOffset entityRetryAt;
     private void UpdateHostFrame(ref HostFrameTiming timing)
     {
         CheckActiveParsers();
@@ -240,6 +241,7 @@ public sealed partial class Plugin
         else if (localPlayerPoseSnapshot != null)
             Volatile.Write(ref localPlayerPoseSnapshot, null);
 
+        if (hostsActive && now < entityRetryAt) return;
         var session = host?.EntitySession;
         var fullSnapshotDue = now >= nextHostEntitySnapshotAt ||
             (hostsActive && (hostEntitySnapshotBaseline is null || session != hostEntitySession));
@@ -326,11 +328,12 @@ public sealed partial class Plugin
                 services.ClientState,
                 playerState,
                 now,
-                out var nextBaselineById, nearby) with { Epoch = epoch };
+                out var nextBaselineById, nearby, hostEntityPartyTypesBuffer) with { Epoch = epoch };
             PublishRoster(ref observedPlayerIdentitySnapshot, nearby?.ToArray() ?? []);
             timing.Enter("enqueue snapshot", Stopwatch.GetTimestamp());
             if (host?.PublishFfxivEntities(snapshot) != true)
             {
+                entityRetryAt = now.AddMilliseconds(250);
                 hostEntitySnapshotBaseline = null;
                 hostEntityBaselineById = null;
                 return;

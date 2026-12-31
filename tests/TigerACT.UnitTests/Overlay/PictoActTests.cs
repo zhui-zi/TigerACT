@@ -7,6 +7,10 @@ namespace TigerACT.UnitTests.Overlay;
 public sealed class PictoActTests
 {
     [Fact]
+    public void ChangeRejectsTargetAndFlatAngleTogether()
+        => Assert.Throws<InvalidDataException>(() =>
+            PictoActCommandParser.Parse("Action: Change\nTag: Pair\nTarget: 1,2,3\nAngle: 10"));
+    [Fact]
     public void NearPlaneClipsOnlyTheHiddenCornerBeforeViewportClipping()
     {
         var projected = PictoActProjection.ProjectTriangleAcrossNearPlane(

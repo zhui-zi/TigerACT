@@ -11,6 +11,11 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>$(NoWarn);NU1510;CS0436</NoWarn>
   </PropertyGroup>
+  <Target Name="ReadPluginVersion" BeforeTargets="GetAssemblyVersion">
+    <XmlPeek XmlInputPath="../TigerACT/TigerACT.csproj" Query="/Project/PropertyGroup/Version/text()">
+      <Output TaskParameter="Result" PropertyName="Version" />
+    </XmlPeek>
+  </Target>
   <ItemGroup>
     <InternalsVisibleTo Include="TigerACT.UnitTests" />
     <ProjectReference Include="..\TigerACT.Protocol\TigerACT.Protocol.csproj" />

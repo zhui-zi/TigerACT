@@ -9,9 +9,11 @@
     </XmlPeek>
   </Target>
   <ItemGroup>
+    <InternalsVisibleTo Include="TigerACT.UnitTests" />
     <InternalsVisibleTo Include="TigerACT.McpTests" />
     <PackageReference Include="ModelContextProtocol.Core" Version="2.5.0" />
     <Compile Include="../TigerACT.Protocol/McpLiveProtocol.cs" Link="McpLiveProtocol.cs" />
+    <Compile Include="../TigerACT.ActRuntime/DefenseCatalog.cs" Link="DefenseCatalog.cs" />
     <Compile Include="../TigerACT.ActRuntime/FfxivActionEffectDecoder.cs" Link="FfxivActionEffectDecoder.cs" />
   </ItemGroup>
 </Project>

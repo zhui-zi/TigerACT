@@ -12,8 +12,37 @@ public sealed partial class Plugin
     private int refreshingAudio;
     private AudioRuntimeTelemetry? audioTelemetry;
     private long nextAudioRefresh;
-    private static readonly (string, string)[] EdgeVoices = NativeEdgeTtsSynthesizer.BuiltInVoices
-        .Select(p => (p.ShortName, p.DisplayName)).ToArray();
+    private static readonly (string, string)[] EdgeVoices =
+        [("", "跟随界面语言"), .. NativeEdgeTtsSynthesizer.BuiltInVoices.Select(p => (p.ShortName, p.DisplayName))];
+
+    private string testPhrase = "分散，注意脚下";
+    private volatile string edgeCacheSummary = "正在统计缓存…";
+    private int readingCache;
+    private long nextCacheRead;
+
+    private void ReadEdgeCache(bool clear)
+    {
+        if (Interlocked.Exchange(ref readingCache, 1) != 0) return;
+        nextCacheRead = Environment.TickCount64 + 10000;
+        StartBackgroundOperation(() =>
+        {
+            if (clear) AudioOutput.ClearBuiltInEdgeCache();
+            var folder = new DirectoryInfo(Path.Combine(paths.ConfigDirectory, "AudioCache", "EdgeTTS"));
+            var count = 0;
+            long bytes = 0;
+            if (folder.Exists)
+                foreach (var file in folder.EnumerateFiles("*.mp3"))
+                {
+                    if (!file.Exists) continue;
+                    bytes += file.Length;
+                    count++;
+                }
+            edgeCacheSummary = $"语音缓存 {count} 个文件 · {bytes / 1048576d:F2} MB";
+            return Task.CompletedTask;
+        }, () => Interlocked.Exchange(ref readingCache, 0));
+    }
+
+    private void TestChime() => StartBackgroundOperation(() => AudioOutput.TestSoundAsync(shutdown.Token));
 
     private void RefreshAudio()
     {
@@ -90,8 +119,34 @@ public sealed partial class Plugin
                     ImGui.EndTable();
                 }
 
+                if (audio.TtsBackend == TtsBackendMode.NativeWindows)
+                    Check("包含 OneCore 语音", audio.IncludeOneCoreVoices, v =>
+                    {
+                        audio.IncludeOneCoreVoices = v;
+                        RefreshAudio();
+                    });
+                if (audio.TtsBackend is TtsBackendMode.NativeEdgeNeural or TtsBackendMode.Auto)
+                {
+                    var proxy = audio.BuiltInEdgeProxy;
+                    if (ImGui.InputText("代理地址", ref proxy, 512, ImGuiInputTextFlags.Password))
+                    {
+                        audio.BuiltInEdgeProxy = proxy;
+                        SaveConfiguration();
+                    }
+                    if (Environment.TickCount64 >= nextCacheRead) ReadEdgeCache(false);
+                    ImGui.TextUnformatted(edgeCacheSummary);
+                    ImGui.SameLine();
+                    if (SecondaryButton("清理缓存", readingCache == 0)) ReadEdgeCache(true);
+                }
                 if (audio.TtsBackend == TtsBackendMode.EdgeTtsDalamud)
                 {
+                    Check("覆盖插件语音参数", audio.EdgeTtsOverrideOptions, v => audio.EdgeTtsOverrideOptions = v);
+                    if (audio.EdgeTtsOverrideOptions)
+                    {
+                        Slider("语速", audio.EdgeTtsSpeed, 1, 200, v => audio.EdgeTtsSpeed = v, "%d%%");
+                        Slider("音调", audio.EdgeTtsPitch, 1, 200, v => audio.EdgeTtsPitch = v, "%d%%");
+                        Slider("音量", audio.EdgeTtsVolume, 0, 100, v => audio.EdgeTtsVolume = v, "%d%%");
+                    }
                     ImGui.Dummy(new Vector2(0, 2f * UiScale));
                     if (SecondaryButton("打开 EdgeTTS.Dalamud 配置") && !AudioOutput.TryOpenEdgeTtsSettings())
                         ShowMessage("EdgeTTS.Dalamud 未就绪。", true);
@@ -140,8 +195,10 @@ public sealed partial class Plugin
                 Check("静音播报", audio.MuteAllTts, v => { audio.MuteAllTts = v; if (v) AudioOutput.StopTts(); });
                 ImGui.SameLine(0, 12f * UiScale);
                 Check("静音音效", audio.MuteAllSounds, v => { audio.MuteAllSounds = v; if (v) AudioOutput.StopSounds(); });
-                ImGui.SameLine(0, 16f * UiScale);
-                if (PrimaryButton("试听播报", !audio.MuteAllTts) && !AudioOutput.Speak("分散，注意脚下", "ui-test"))
+                ImGui.InputText("试听文本", ref testPhrase, 256);
+                if (SecondaryButton("测试音效", !audio.MuteAllSounds)) TestChime();
+                ImGui.SameLine();
+                if (PrimaryButton("试听播报", !audio.MuteAllTts) && !AudioOutput.Speak(testPhrase, "ui-test"))
                     ShowMessage("语音播报不可用，请检查设置。", true);
                 ImGui.SameLine(0, 6f * UiScale);
                 if (SecondaryButton("停止播放")) AudioOutput.StopAll();

@@ -63,7 +63,7 @@ public sealed class FflogsEstimateTests : IDisposable
 
         await service.SaveCacheAsync(TestToken);
         using var json = JsonDocument.Parse(await File.ReadAllTextAsync(CachePath, TestToken));
-        Assert.Equal(2, json.RootElement.GetProperty("Curves").GetArrayLength());
+        Assert.Equal(3, json.RootElement.GetProperty("Curves").GetArrayLength());
         Assert.Single(root.GetFiles());
         await using var reopened = Open(new FflogsSettings { Enabled = true }, () => chinese,
             (_, _) => throw new InvalidOperationException("Offline cache only."));
@@ -91,6 +91,39 @@ public sealed class FflogsEstimateTests : IDisposable
         Assert.Equal(1, reads);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnrankedJobDoesNotBlockParty(bool unmapped)
+    {
+        async Task<HttpResponseMessage> Respond(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri!.AbsolutePath == "/oauth/token") return Json(new { access_token = "fixture" });
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var variables = body.RootElement.GetProperty("variables");
+            if (variables.TryGetProperty("zoneId", out _))
+            {
+                var zone = new { name = "Raid", encounters = new[] { new { id = 101, name = "Vamp Fatale" } } };
+                return Json(new { data = new { worldData = new { zone } } });
+            }
+            var available = variables.GetProperty("specName").GetString() == "Warrior";
+            if (!available && unmapped) return Json(new { errors = new[] { new { message = "Unmapped class" } } });
+            var rankings = Enumerable.Range(1, available ? 100 : 0).Reverse().Select(amount => new { amount });
+            var encounter = new { name = "Vamp Fatale", characterRankings = new { rankings, hasMorePages = false } };
+            return Json(new { data = new { worldData = new { encounter } } });
+        }
+
+        await using var service = Open(Enabled(), () => true, Respond);
+        service.NotifyTerritoryChanged(1321, "Raid");
+        await WaitUntilReady(service);
+        var fight = LiveFight();
+        service.RequestRefresh(fight with { Combatants = [new Combatant("2", "Other", "PLD", false, 100, 0, 0), ..fight.Combatants] });
+        await WaitUntilIdle(service);
+        Assert.Equal(1, service.ReferenceSnapshot.CurveCount);
+        Assert.NotNull(service.GetEstimate(fight));
+        Assert.NotEqual(FflogsEstimateState.RetryWaiting, service.Status.State);
+        Assert.InRange(FflogsRankingCurve.Percentiles.Count, 18, 22);
+    }
     [Theory]
     [InlineData(true, "CN", 9)]
     [InlineData(false, null, null)]
@@ -294,5 +327,57 @@ public sealed class FflogsEstimateTests : IDisposable
     public class SilentLog : DispatchProxy
     {
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => null;
+    }
+
+    [Fact]
+    public async Task DynamicUltimateUsesLatestPartitionAndIsolatesMetrics()
+    {
+        var settings = Enabled();
+        settings.RankingMetric = "rdps";
+        var requests = new List<(string?, int)>();
+        async Task<HttpResponseMessage> Respond(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri!.AbsolutePath == "/oauth/token") return Json(new { access_token = "fixture" });
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var variables = body.RootElement.GetProperty("variables");
+            if (variables.TryGetProperty("zoneId", out _))
+            {
+                Assert.Contains("zones", body.RootElement.GetProperty("query").GetString());
+                var zone = new
+                {
+                    name = "Ultimate", partitions = new[] { new { id = 12 }, new { id = 8 } },
+                    difficulties = new[] { new { id = 101 } },
+                    encounters = new[] { new { id = 7777, name = "The Omega Protocol (Ultimate)" } },
+                };
+                return Json(new { data = new { worldData = new { zones = new[] { zone } } } });
+            }
+            requests.Add((variables.GetProperty("metric").GetString(), variables.GetProperty("partition").GetInt32()));
+            var rankings = Enumerable.Range(1, 100).Reverse().Select(amount => new { amount });
+            var encounter = new { name = "The Omega Protocol", characterRankings = new { rankings, hasMorePages = false } };
+            return Json(new { data = new { worldData = new { encounter } } });
+        }
+
+        await using var service = Open(settings, () => false, Respond);
+        service.NotifyTerritoryChanged(1122, "绝欧米茄验证战");
+        await WaitUntilReady(service);
+        Assert.Equal(7777, service.ActiveEncounter!.EncounterId);
+        var fight = LiveFight() with { TerritoryId = 1122, Combatants = [LiveFight().Combatants[0] with { Rdps = 40 }] };
+        service.RequestRefresh(fight);
+        await WaitUntilReady(service);
+        Assert.Equal("rDPS", service.GetEstimate(fight)!.Metric);
+        Assert.All(requests, pair => Assert.Equal(("rdps", 12), pair));
+        settings.RankingMetric = "dps";
+        Assert.Equal(0, service.ReferenceSnapshot.CurveCount);
+        service.RequestRefresh(fight);
+        await WaitUntilReady(service);
+        Assert.Equal("DPS", service.GetEstimate(fight)!.Metric);
+        Assert.Contains(("dps", 12), requests);
+        await service.SaveCacheAsync(TestToken);
+        var offline = new FflogsSettings { Enabled = true, RankingMetric = "rdps" };
+        await using var reopened = Open(offline, () => false, (_, _) => throw new InvalidOperationException());
+        reopened.NotifyTerritoryChanged(1122, "绝欧米茄验证战");
+        Assert.Equal("rDPS", reopened.GetEstimate(fight)!.Metric);
+        offline.RankingMetric = "dps";
+        Assert.Equal("DPS", reopened.GetEstimate(fight)!.Metric);
     }
 }

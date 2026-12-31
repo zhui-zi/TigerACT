@@ -17,17 +17,33 @@ public sealed partial class Plugin
     private string[] RaidbossWindows => NativeRaidboss && configuration.CactbotSplitWindows
         ? SplitWindows : CombinedWindow;
 
+    private NativeCactbotSnapshot? raidbossTest;
+    private long raidbossTestUntil;
+    private bool TestingRaidboss => raidbossTest != null && Environment.TickCount64 < raidbossTestUntil &&
+        !services.Condition[Dalamud.Game.ClientState.Conditions.ConditionFlag.InCombat];
+
+    private void TestRaidboss()
+    {
+        const string message = "分散，注意脚下";
+        var stamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        raidbossTest = new(false, false, [], [new(NativeCactbotAlertLevel.Alert, message, stamp)], [],
+            [new("test", "测试机制", "", "remain", 6, 6, 0, false, false, "fill", "", "black", stamp)], stamp, 0);
+        raidbossTestUntil = Environment.TickCount64 + 6000;
+        TestChime();
+        AudioOutput.Speak(message, "cactbot-test");
+    }
+
     private void DrawRaidbossWindows(InGameOverlayRenderer renderer, bool suppressed)
     {
         // Both panels consume the same trigger stream so speech and sounds run once.
         var source = actRuntime.RaidbossHost;
-        var snapshot = source?.LatestCactbotSnapshot ?? NativeCactbotSnapshot.Empty;
+        var snapshot = TestingRaidboss ? raidbossTest! : source?.LatestCactbotSnapshot ?? NativeCactbotSnapshot.Empty;
         foreach (var name in RaidbossWindows)
         {
             var window = configuration.GetOverlayWindowSettings(name);
             if (!window.IsEditing && (suppressed || window.IsUserHidden ||
-                source is not { IsShown: true, IsSuppressedOrHidden: false })) continue;
-            renderer.DrawRaidboss(snapshot, window, name);
+                !TestingRaidboss && source is not { IsShown: true, IsSuppressedOrHidden: false })) continue;
+            renderer.DrawRaidboss(snapshot, window, name, configuration.CactbotStyle);
         }
     }
 
@@ -161,6 +177,30 @@ public sealed partial class Plugin
         {
             if (raidbossCard.Open)
             {
+                Check("原生渲染 Raidboss", configuration.OverlayFusion.NativeCactbotRaidboss, v =>
+                {
+                    EndRaidbossEditing();
+                    configuration.OverlayFusion.NativeCactbotRaidboss = v;
+                    actRuntime.ApplyOverlayWindowSettings(CactbotOverlayName);
+                });
+                Hint("关闭后通过 WebView2 显示，可使用自定义 user/raidboss.css。");
+                if (NativeRaidboss && !configuration.CactbotVoiceOnly)
+                {
+                    if (SecondaryButton("测试时间轴与播报", !services.Condition[Dalamud.Game.ClientState.Conditions.ConditionFlag.InCombat]))
+                        TestRaidboss();
+                    if (ImGui.CollapsingHeader("原生外观"))
+                    {
+                        var style = configuration.CactbotStyle;
+                        Slider("背景不透明度", style.BackgroundPercent, 0, 100, v => style.BackgroundPercent = v, "%d%%");
+                        Slider("最多行数", style.MaxRows, 0, 10, v => style.MaxRows = v);
+                        Hint("设为 0 时跟随时间轴设置。");
+                        Pick("排列方向", style.Direction, [(0, "跟随时间轴"), (1, "从上到下"), (2, "从下到上")], v => style.Direction = v);
+                        Slider("字体缩放", style.FontPercent, 70, 160, v => style.FontPercent = v, "%d%%");
+                        Slider("紧急色强度", style.AlarmPercent, 0, 100, v => style.AlarmPercent = v, "%d%%");
+                        Slider("警告色强度", style.AlertPercent, 0, 100, v => style.AlertPercent = v, "%d%%");
+                        Slider("提示色强度", style.InfoPercent, 0, 100, v => style.InfoPercent = v, "%d%%");
+                    }
+                }
                 var mode = configuration.CactbotVoiceOnly ? 2 : NativeRaidboss && configuration.CactbotSplitWindows ? 1 : 0;
                 void Mode(int value, string label)
                 {

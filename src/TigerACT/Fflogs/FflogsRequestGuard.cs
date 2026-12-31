@@ -163,7 +163,7 @@ internal sealed class FflogsRequestGuard(TimeProvider timeProvider)
     {
         lock (gate)
         {
-            if (failure?.State != FflogsEstimateState.RequestsPaused || retryAfter > timeProvider.GetUtcNow()) return;
+            if (failure is null || retryAfter > timeProvider.GetUtcNow()) return;
             Reset();
         }
     }

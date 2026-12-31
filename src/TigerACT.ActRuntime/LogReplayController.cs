@@ -61,6 +61,8 @@ public sealed class LogReplayController : IDisposable
     private readonly Action<ActEncounterSnapshot>? onLivePreviewUpdated;
     private readonly Action? onReplayCleared;
     private readonly Func<uint, string?>? resolveStatusName;
+    private readonly Func<uint, bool>? isWeaponskillAction;
+    private readonly IReadOnlySet<uint>? hammerActions;
     private readonly Func<uint, string, bool>? isLimitBreakAction;
     private readonly Action? onOverlayDispatchEnded;
     private readonly Action? onHostDispatchEnded;
@@ -75,7 +77,10 @@ public sealed class LogReplayController : IDisposable
     private LogReplayStatus status = LogReplayStatus.Empty;
     private bool paused;
     private double playbackSpeed = 1.0;
-    private string? activeSourcePath;
+    private Func<CancellationToken, IReadOnlyList<string>>? activeReader;
+    private string activeLabel = "";
+    private (double Fraction, bool Wipe)[] markers = [];
+    public IReadOnlyList<(double Fraction, bool Wipe)> Markers => Volatile.Read(ref markers);
     private ImportedLogEncounter? activeEncounter;
     private LogReplayOptions activeOptions = new();
     private bool disposed;
@@ -87,13 +92,16 @@ public sealed class LogReplayController : IDisposable
         Func<uint, string?>? resolveStatusName = null,
         Action? onOverlayDispatchEnded = null,
         Func<uint, string, bool>? isLimitBreakAction = null,
-        Action? onHostDispatchEnded = null)
+        Action? onHostDispatchEnded = null,
+        Func<uint, bool>? isWeaponskillAction = null, IReadOnlySet<uint>? hammerActions = null)
     {
         this.dispatchLine = dispatchLine ?? throw new ArgumentNullException(nameof(dispatchLine));
         this.onLivePreviewUpdated = onLivePreviewUpdated;
         this.onReplayCleared = onReplayCleared;
         this.resolveStatusName = resolveStatusName;
         this.isLimitBreakAction = isLimitBreakAction;
+        this.isWeaponskillAction = isWeaponskillAction;
+        this.hammerActions = hammerActions;
         this.onOverlayDispatchEnded = onOverlayDispatchEnded;
         this.onHostDispatchEnded = onHostDispatchEnded;
     }
@@ -159,7 +167,7 @@ public sealed class LogReplayController : IDisposable
         ArgumentNullException.ThrowIfNull(options);
         ObjectDisposedException.ThrowIf(disposed, this);
 
-        StartReplay(sourceLogPath, Path.GetFileName(sourceLogPath), encounter, options, startOffsetLines,
+        StartReplay(Path.GetFileName(sourceLogPath), encounter, options, startOffsetLines,
             token => ReadEncounterLines(sourceLogPath, encounter.StartLineNumber, encounter.EndLineNumber, token));
     }
 
@@ -175,7 +183,7 @@ public sealed class LogReplayController : IDisposable
         ArgumentNullException.ThrowIfNull(options);
         ObjectDisposedException.ThrowIf(disposed, this);
 
-        StartReplay(null, virtualName, encounter, options, startOffsetLines, token =>
+        StartReplay(virtualName, encounter, options, startOffsetLines, token =>
         {
             var lines = new List<string>(Math.Max(1, encounter.LineCount));
             for (var i = encounter.StartLineNumber; i <= encounter.EndLineNumber && i < allLines.Count; i++)
@@ -187,7 +195,7 @@ public sealed class LogReplayController : IDisposable
         });
     }
 
-    private void StartReplay(string? path, string label, ImportedLogEncounter encounter, LogReplayOptions options,
+    private void StartReplay(string label, ImportedLogEncounter encounter, LogReplayOptions options,
         int offset, Func<CancellationToken, IReadOnlyList<string>> readLines)
     {
         lock (syncRoot)
@@ -199,7 +207,9 @@ public sealed class LogReplayController : IDisposable
             if (options.DispatchToOverlays) overlayOwner = token;
             paused = false;
             playbackSpeed = NormalizeSpeed(options.Speed);
-            activeSourcePath = path;
+            activeReader = readLines;
+            activeLabel = label;
+            markers = [];
             activeEncounter = encounter;
             var run = activeOptions = options with { Speed = playbackSpeed };
             status = new(LogReplayState.Playing, label, encounter.Snapshot.EnemyName,
@@ -281,24 +291,18 @@ public sealed class LogReplayController : IDisposable
 
     public void SeekToFraction(double fraction)
     {
-        string? path;
-        ImportedLogEncounter? encounter;
-        LogReplayOptions options;
         lock (syncRoot)
         {
-            path = activeSourcePath;
-            encounter = activeEncounter;
-            options = activeOptions with { Speed = playbackSpeed };
+            if (activeReader is null || activeEncounter is null || disposed || !double.IsFinite(fraction)) return;
+            var offset = (int)Math.Round(Math.Clamp(fraction, 0, 1) * Math.Max(0, activeEncounter.LineCount - 1));
+            CancelCurrentUnsafe();
+            if (overlayOwner.HasValue)
+            {
+                overlayOwner = null;
+                EndOverlayDispatch(activeOptions);
+            }
+            StartReplay(activeLabel, activeEncounter, activeOptions with { Speed = playbackSpeed }, offset, activeReader);
         }
-
-        if (string.IsNullOrWhiteSpace(path) || encounter is null)
-        {
-            return;
-        }
-
-        var clamped = Math.Clamp(fraction, 0.0, 0.99);
-        var targetOffset = (int)Math.Round(clamped * Math.Max(0, encounter.LineCount - 1));
-        Start(path, encounter, options, targetOffset);
     }
 
     public void Stop(bool clearMeterPreview = true)
@@ -306,6 +310,9 @@ public sealed class LogReplayController : IDisposable
         lock (syncRoot)
         {
             CancelCurrentUnsafe();
+            activeReader = null;
+            activeEncounter = null;
+            markers = [];
             paused = false;
             if (status.State is LogReplayState.Playing or LogReplayState.Paused)
             {
@@ -329,6 +336,49 @@ public sealed class LogReplayController : IDisposable
         }
     }
 
+    private static IEnumerable<string> SeekHeaders(IReadOnlyList<string> headers, IReadOnlyList<string> lines,
+        int offset, CancellationToken token)
+    {
+        var actors = new Dictionary<string, string>();
+        var statuses = new Dictionary<(string Target, string Source, string Status), string[]>();
+        string? party = null;
+        ParsedLogLine.TryHeader(lines[Math.Min(offset, lines.Count - 1)], out _, out var now);
+        foreach (var line in headers.Concat(lines.Take(offset)))
+        {
+            token.ThrowIfCancellationRequested();
+            if (line.Length < 3) continue;
+            var type = line[..2];
+            if (type is "01" or "02") { yield return line; continue; }
+            if (type == "11") { party = line; continue; }
+            if (type is not ("03" or "04" or "25" or "26" or "30")) continue;
+            var f = line.Split('|');
+            if (f.Length < 3) continue;
+            if (type == "03") actors[f[2]] = line;
+            if (type is "04" or "25")
+            {
+                if (type == "04") actors.Remove(f[2]);
+                foreach (var key in statuses.Keys.Where(k => k.Target == f[2]).ToArray()) statuses.Remove(key);
+            }
+            if (f.Length < 9) continue;
+            if (type == "26") statuses[(f[7], f[5], f[2])] = f;
+            if (type == "30") statuses.Remove((f[7], f[5], f[2]));
+        }
+        foreach (var actor in actors.Values) yield return actor;
+        if (party != null) yield return party;
+        foreach (var f in statuses.Values)
+        {
+            if (DateTimeOffset.TryParse(f[1], out var start) && now > start &&
+                double.TryParse(f[4], System.Globalization.CultureInfo.InvariantCulture, out var duration) && duration > 0)
+            {
+                duration -= (now - start).TotalSeconds;
+                if (duration <= 0) continue;
+                f[4] = duration.ToString("F3", System.Globalization.CultureInfo.InvariantCulture);
+                f[1] = now.ToString("O");
+            }
+            yield return string.Join('|', f);
+        }
+    }
+
     private void ExecuteReplay(
         IReadOnlyList<string> fightLines,
         ImportedLogEncounter encounter,
@@ -346,23 +396,47 @@ public sealed class LogReplayController : IDisposable
             return;
         }
 
+        var players = encounter.Snapshot.Combatants.Select(c => c.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ticks = new List<(double, bool)>();
+        for (var i = 0; i < fightLines.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!fightLines[i].StartsWith("25|", StringComparison.Ordinal)) continue;
+            var fields = fightLines[i].Split('|', 4);
+            if (fields.Length >= 3 && (players.Count == 0 || players.Contains(fields[2])))
+                ticks.Add(((double)i / Math.Max(1, fightLines.Count - 1), false));
+        }
+        if (encounter.Outcome == ImportedLogOutcome.Wipe) ticks.Add((1, true));
+        lock (syncRoot)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            markers = ticks.ToArray();
+        }
+
         // Seed OverlayPlugin / Hosts with zone, primary player, combatants, and party list first.
         var seedNow = DateTimeOffset.Now;
         if (options.DispatchToOverlays || options.DispatchToExternalHosts)
         {
-            foreach (var header in encounter.ContextHeaderLines)
+            var headers = options.DispatchToOverlays && startOffsetLines > 0
+                ? SeekHeaders(encounter.ContextHeaderLines, fightLines, startOffsetLines, cancellationToken)
+                : encounter.ContextHeaderLines;
+            foreach (var header in headers)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var dispatched = options.RebaseTimestamps
                     ? NetworkLogImporter.RebaseLogLineTimestamp(header, seedNow)
                     : header;
-                dispatchLine(seedNow, dispatched, options.DispatchToOverlays, options.DispatchToExternalHosts);
+                lock (syncRoot)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    dispatchLine(seedNow, dispatched, options.DispatchToOverlays, options.DispatchToExternalHosts);
+                }
             }
         }
 
         // Build progressive preview session from context headers + fight lines up to startOffsetLines.
         ProgressivePreviewSession? preview = options.UpdateLiveMeter && onLivePreviewUpdated is not null
-            ? new ProgressivePreviewSession(encounter, resolveStatusName, isLimitBreakAction)
+            ? new ProgressivePreviewSession(encounter, resolveStatusName, isLimitBreakAction, isWeaponskillAction, hammerActions)
             : null;
         preview?.SeedHeaders(encounter.ContextHeaderLines);
 
@@ -400,7 +474,11 @@ public sealed class LogReplayController : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (options.DispatchToOverlays || options.DispatchToExternalHosts)
             {
-                dispatchLine(effectiveTime, dispatchedLine, options.DispatchToOverlays, options.DispatchToExternalHosts);
+                lock (syncRoot)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    dispatchLine(effectiveTime, dispatchedLine, options.DispatchToOverlays, options.DispatchToExternalHosts);
+                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -576,16 +654,20 @@ public sealed class LogReplayController : IDisposable
     {
         private readonly ImportedLogEncounter encounter;
         private readonly Func<uint, string?>? resolveStatusName;
+        private readonly Func<uint, bool>? isWeaponskillAction;
+        private readonly IReadOnlySet<uint>? hammerActions;
         private readonly Func<uint, string, bool>? isLimitBreakAction;
         private readonly NetworkLogImporter.LogActors roster = new();
         private NetworkLogImporter.ActiveEncounterBuilder? builder;
 
         public ProgressivePreviewSession(ImportedLogEncounter encounter, Func<uint, string?>? resolveStatusName,
-            Func<uint, string, bool>? isLimitBreakAction)
+            Func<uint, string, bool>? isLimitBreakAction, Func<uint, bool>? isWeaponskillAction, IReadOnlySet<uint>? hammerActions)
         {
             this.encounter = encounter;
             this.resolveStatusName = resolveStatusName;
             this.isLimitBreakAction = isLimitBreakAction;
+            this.isWeaponskillAction = isWeaponskillAction;
+            this.hammerActions = hammerActions;
         }
 
         public void SeedHeaders(IReadOnlyList<string> headers)
@@ -609,7 +691,7 @@ public sealed class LogReplayController : IDisposable
                 encounter.StartLineNumber,
                 encounter.ContextHeaderLines,
                 roster,
-                resolveStatusName, isLimitBreakAction, encounter.DamageShares, encounter.UseConfirmedDamage);
+                resolveStatusName, isLimitBreakAction, encounter.DamageShares, encounter.UseConfirmedDamage, isWeaponskillAction, hammerActions);
         }
 
         public void ObserveLine(string rawLine, int offset)

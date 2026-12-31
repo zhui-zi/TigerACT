@@ -52,6 +52,7 @@ internal static class HistoryTests
             {
                 Id = id, StartTime = time.AddMinutes(minutes), EndTime = time.AddMinutes(minutes + 2),
                 ZoneName = "Trial", EnemyName = "RealName5", CombatDuration = "00:01:13",
+                ParsedPlayers = new[] { new { Id = "10000005", Name = "RealName5@Away", Job = "WAR" } },
                 Combatants = new[] { actor }, SegmentRecords = segments ?? [],
                 ActionSummaries = details ? new[] { skill } : [], DeathEvents = details ? new[] { kill } : [],
                 ParserContext = "private-field",
@@ -117,6 +118,10 @@ internal static class HistoryTests
                     BossHpFraction = i == 2 ? 0d : 0.25, WipeCast = i == 2 ? null : "Strike",
                 })));
             var progression = Query("get_progression", new { territory_id = 777 });
+            var single = Query("get_progression", new { territory_id = 777, limit = 1 });
+            Check(single.GetProperty("all_wipe_points")[0].GetProperty("count").GetInt32() == 2 &&
+                single.GetProperty("page_wipe_points").GetArrayLength() == 0 &&
+                Math.Abs(single.GetProperty("average_progress").GetDouble() - 5.5 / 3) < 0.001, "Overall progress");
             var attempts = progression.GetProperty("pulls");
             Check(attempts[0].GetProperty("cleared").GetBoolean() && attempts[1].GetProperty("phase").GetInt32() == 2 &&
                 attempts[1].GetProperty("cast_near_first_death").GetString() == "Strike" &&

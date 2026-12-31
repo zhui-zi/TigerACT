@@ -67,7 +67,15 @@ public static class ActEncounterMapper
         TotalHealingTaken: Math.Max(0, combatant.TotalHealingTaken),
         TotalOverheal: Math.Max(0, combatant.TotalOverheal),
         HealHits: Math.Max(0, combatant.HealHits),
-        CriticalHeals: Math.Max(0, combatant.CriticalHeals));
+        CriticalHeals: Math.Max(0, combatant.CriticalHeals),
+        Adps: combatant.Adps,
+        Ndps: combatant.Ndps,
+        RaidBuffGivenDamage: combatant.RaidBuffGivenDamage,
+        RaidBuffReceivedDamage: combatant.RaidBuffReceivedDamage,
+        ActiveTimeSeconds: combatant.ActiveTimeSeconds,
+        ActiveUptimePercent: combatant.ActiveUptimePercent,
+        EHps: combatant.EHps,
+        RaidBuffBreakdown: combatant.RaidBuffBreakdown);
 
     private static ActionSummary MapActionSummary(ActActionSummarySnapshot summary) => new(
         summary.CombatantId,
@@ -102,7 +110,7 @@ public static class ActEncounterMapper
             item.IsDirect,
             item.TargetHpAfter,
             item.TargetMaxHp,
-            item.SourceId)).ToArray());
+            item.SourceId, item.ActiveMitigations)).ToArray());
 
     private static double NormalizeRate(double value)
         => double.IsFinite(value) ? value : 0;

@@ -46,16 +46,17 @@ public static class EncounterTextExporter
     };
 
     public static bool IsAllowedChatCommand(string command)
+        => IsAllowedChatCommand(command, GameChatChannel.Echo);
+
+    internal static bool IsAllowedChatCommand(string command, GameChatChannel confirmedChannel)
     {
         if (string.IsNullOrWhiteSpace(command) || command.IndexOfAny(['\r', '\n', '\0']) >= 0)
         {
             return false;
         }
 
-        // Echo only: it is visible to the player alone. Posting party members' numbers to
-        // party, alliance or FC chat is what Square Enix acts against, so DACT never sends it;
-        // players who want to share can copy the text and decide themselves.
-        return command.StartsWith("/e ", StringComparison.OrdinalIgnoreCase);
+        return confirmedChannel is GameChatChannel.Echo or GameChatChannel.Party or GameChatChannel.FreeCompany &&
+            command.StartsWith(ChannelPrefix(confirmedChannel) + " ", StringComparison.OrdinalIgnoreCase);
     }
 
     public static string Format(
@@ -73,6 +74,15 @@ public static class EncounterTextExporter
         ArgumentNullException.ThrowIfNull(text);
 
         var target = EncounterHistoryRules.DisplayRecord(encounter);
+        if (settings.BlurNames)
+        {
+            var aliases = new MeterNpcNames(target.Id);
+            target = target with
+            {
+                Combatants = target.Combatants.Select(c => MeterService.IsLimitBreak(c.Id, c.Name)
+                    ? c : c with { Name = aliases.Get(c.Id, c.Name) }).ToArray(),
+            };
+        }
         var sortMode = preset == EncounterExportPreset.HealerSummary
             ? MeterSortMode.Hps : MeterSortModeOptions.Normalize(settings.SortMode);
         var useHealing = sortMode == MeterSortMode.Hps;
@@ -402,6 +412,8 @@ public static class EncounterTextExporter
 
     private static string FormatDpsMetricLabel(DpsMetric metric) => metric switch
     {
+        DpsMetric.Adps => "aDPS",
+        DpsMetric.Ndps => "nDPS",
         DpsMetric.Rdps => "rDPS",
         DpsMetric.EncDps => "eDPS",
         DpsMetric.ExtDps => "ExtDPS",

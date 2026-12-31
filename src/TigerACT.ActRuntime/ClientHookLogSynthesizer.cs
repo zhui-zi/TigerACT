@@ -229,6 +229,8 @@ internal sealed class ClientHookStatusTracker
             }
 
             ref var existing = ref slots[slotIndex];
+            if (existing.StatusId != 0 && existing.StatusId != statusId)
+                EmitRemoveLocked(timestamp, targetId, ref existing, resolveActor, resolveStatusName, logFormat, output);
             var shouldEmit = existing.StatusId == 0 || existing.Param != param;
             if (!shouldEmit)
             {

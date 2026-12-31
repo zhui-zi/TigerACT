@@ -68,6 +68,7 @@ public sealed class IinactAdapter : IParserEngine
         dutyWipeTracker.Reset(frameworkGameState.DutyPartyWiped);
         // Subscribe only after the initial state exists so a concurrent ACT callback cannot
         // observe the default snapshot during construction.
+        actRuntime.RawLogLineReceived += dutyWipeTracker.ObserveDirector;
         actRuntime.EncounterChanged += OnEncounterChanged;
         actRuntime.StatisticsReset += OnStatisticsReset;
     }
@@ -311,6 +312,7 @@ public sealed class IinactAdapter : IParserEngine
             finally
             {
                 SetStatus(ParserState.Stopped, "Parser disposed.");
+                actRuntime.RawLogLineReceived -= dutyWipeTracker.ObserveDirector;
                 actRuntime.EncounterChanged -= OnEncounterChanged;
                 actRuntime.StatisticsReset -= OnStatisticsReset;
                 UnsubscribeFrameworkUpdates();
@@ -501,8 +503,6 @@ public sealed class IinactAdapter : IParserEngine
                     gameState.InCombat,
                     gameState.DutyPartyWiped))
             {
-                // Only an observed all-party death creates the next pull. Ordinary combat
-                // flag drops keep accumulating exactly like the original meter behavior.
                 FinalizeAccumulatedEncounter(dutySession.CurrentTime, completeFolder: false);
             }
             return;

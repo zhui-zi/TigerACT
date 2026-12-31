@@ -4,4 +4,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+  <Target Name="ReadPluginVersion" BeforeTargets="GetAssemblyVersion">
+    <XmlPeek XmlInputPath="../TigerACT/TigerACT.csproj" Query="/Project/PropertyGroup/Version/text()">
+      <Output TaskParameter="Result" PropertyName="Version" />
+    </XmlPeek>
+  </Target>
 </Project>

@@ -96,7 +96,8 @@ public sealed partial class Plugin
         var chinese = status.LoggedIn ? status.ChineseSite : configuration.UseChineseUploadSite;
         var capture = actRuntime.CaptureStatus;
         var allowed = capture.ActiveBackend == ParserCaptureBackend.Inactive || capture.IsRankingSafe;
-        var canSend = allowed && status.LoggedIn && !working && !live;
+        var canSelectFile = status.LoggedIn && !working && !live;
+        var canSend = allowed && canSelectFile;
         var selected = singleUpload;
 
         if (!status.LoggedIn)
@@ -247,7 +248,7 @@ public sealed partial class Plugin
         {
             if (logCard.Open)
             {
-                if (!allowed || prepared is null && latest?.HasNonOpcodeCapture == true)
+                if (prepared is null && (!allowed || latest?.HasNonOpcodeCapture == true) || !allowed && selected != null)
                     Callout("备用采集或未经验证的记录不能上传至 FF Logs。", UiTheme.Warning);
 
                 if (selected is { EndTime: { } end } && prepared is null)
@@ -272,7 +273,7 @@ public sealed partial class Plugin
                     ImGui.SameLine(0, 6f * UiScale);
                     if (ActionButton("挑选场次", canUseLatest)) PrepareUpload(Path.Combine(folder, latest!.Name));
                     ImGui.SameLine(0, 6f * UiScale);
-                    if (ActionButton("打开日志文件", canSend))
+                    if (ActionButton("打开日志文件", canSelectFile))
                         files.OpenFileDialog("选择 ACT 日志", "ACT{.log,.zip}", (bool ok, string file) =>
                         {
                             if (ok) PrepareUpload(file);
@@ -302,7 +303,7 @@ public sealed partial class Plugin
                     ImGui.EndDisabled();
                     if (selected is null) ImGui.SameLine(0, 10f * UiScale);
                     var confirm = selected is null ? $"上传所选 ({selectedFights.Count} 场)" : "确认上传这一场";
-                    if (PrimaryButton(confirm, canSend && selectedFights.Count > 0))
+                    if (PrimaryButton(confirm, (selected is null ? canSelectFile : canSend) && selectedFights.Count > 0))
                     {
                         var indices = selectedFights.Order().ToArray();
                         RunUpload(async token =>

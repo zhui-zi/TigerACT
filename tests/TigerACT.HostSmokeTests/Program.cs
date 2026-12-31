@@ -1,3 +1,4 @@
+Environment.SetEnvironmentVariable("TIGERACT_DRAW_DIAG", "1");
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 
 if (args.Length == 3 && args[0] == "--manual-plugins")

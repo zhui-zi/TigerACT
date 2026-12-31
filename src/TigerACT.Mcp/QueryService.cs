@@ -8,9 +8,10 @@ namespace TigerACT.Mcp;
 
 internal sealed class QueryService(QuerySettings settings)
 {
+    private const int MaximumBytes = 256 * 1024;
     private static readonly JsonSerializerOptions Output = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private readonly SemaphoreSlim readers = new(2);
-    private readonly HistoryQueries history = new(settings.Profile);
+    private readonly HistoryQueries history = new(settings.Profile, new LogQuery(settings.LogDirectory));
     private readonly LogQuery logs = new(settings.LogDirectory);
 
     public async ValueTask<CallToolResult> CallAsync(CallToolRequestParams? request, CancellationToken token)
@@ -34,12 +35,27 @@ internal sealed class QueryService(QuerySettings settings)
                 result = await history.QueryAsync(tool, args, settings.Anonymize, token).ConfigureAwait(false);
             }
             var body = JsonSerializer.SerializeToUtf8Bytes(result, Output);
-            if (body.Length > 256 * 1024) return Error("结果过大，请减小 limit 或缩小筛选范围。");
-            return new CallToolResult
+            const string tooLarge = "结果过大，请减小 limit 或缩小筛选范围。";
+            if (body.Length > MaximumBytes) return Error(tooLarge);
+            var response = new CallToolResult
             {
                 Content = [new TextContentBlock { Text = System.Text.Encoding.UTF8.GetString(body) }],
                 StructuredContent = JsonSerializer.Deserialize<JsonElement>(body),
                 IsError = false,
+            };
+            // Both representations travel in one tool result, including JSON string escapes.
+            if (JsonSerializer.SerializeToUtf8Bytes(response, ModelContextProtocol.McpJsonUtilities.DefaultOptions)
+                .Length <= MaximumBytes) return response;
+            if (tool is not ("get_current_encounter" or "get_status")) return Error(tooLarge);
+            var truncated = JsonSerializer.SerializeToElement(new
+            {
+                source = "live", live_connected = true, anonymized = settings.Anonymize,
+                truncated = true, error = "response_too_large",
+            });
+            return new CallToolResult
+            {
+                Content = [new TextContentBlock { Text = truncated.GetRawText() }],
+                StructuredContent = truncated, IsError = false,
             };
         }
         catch (ArgumentException)

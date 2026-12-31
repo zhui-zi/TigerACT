@@ -46,9 +46,14 @@ internal static class LogTests
             var rows = result.GetProperty("events");
             Check(rows.GetArrayLength() == 7 && rows[0].GetProperty("kind").GetString() == "death" &&
                 rows[6].GetProperty("kind").GetString() == "cast", "Combat allowlist, bounds and order.");
+            Check(rows[2].GetProperty("status_name").GetString() == "Regen" &&
+                rows[2].GetProperty("status_id").GetString() == "9E", "Periodic status label");
+            Check(Read(new { start_time = start, end_time = end, player = "self" })
+                .GetProperty("events").GetArrayLength() == 0, "Self needs primary player");
             Check(rows[2].GetProperty("healing").GetInt64() == 10_000 &&
                 rows[4].GetProperty("healing").GetInt64() == 50_000 &&
-                rows[5].GetProperty("damage").GetInt64() == 80_000 &&
+                rows[5].GetProperty("damage").GetInt64() == 80_100 &&
+                rows[5].GetProperty("counter_damage").GetInt64() == 100 &&
                 rows[5].GetProperty("self_healing").GetInt64() == 50, "Network effects must keep both directions separate.");
             foreach (var token in new[] { "Alice", "Bob", "private chat", "deadbeef", "10000001", "Network_", "Invalid" })
                 Check(!result.GetRawText().Contains(token, StringComparison.Ordinal), "Unexpected log metadata or name.");
@@ -64,6 +69,11 @@ internal static class LogTests
             Reject(() => Read(new { start_time = start, end_time = start.AddMinutes(61) }));
             Reject(() => Read(new { start_time = "2026-12-25T17:00:00", end_time = end }));
 
+            File.WriteAllText(current, $"25|{end:O}|10000001|DEADC0DE|40000001|CafeBabe|");
+            var hexName = Read(new { start_time = end, end_time = end });
+            Check(hexName.GetProperty("events")[0].GetProperty("source").GetString() == "CafeBabe" &&
+                hexName.GetProperty("events")[0].GetProperty("target").GetString() == DataPrivacy.Alias("DEADC0DE"),
+                "Hex-looking actor labels");
             using (var writer = new StreamWriter(current))
                 for (var i = 0; i < 20_000; i++)
                     writer.WriteLine($"21|{start.AddSeconds(i):O}|40000001|Boss|9001|火炎|10000001|Alice|03|00640000|");

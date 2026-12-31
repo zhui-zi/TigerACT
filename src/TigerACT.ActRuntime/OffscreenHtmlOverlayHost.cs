@@ -240,11 +240,6 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private const long DpiCacheDurationMilliseconds = 2000;
     private const int MaximumWebViewInitializationAttempts = 4;
 
-    private static readonly SemaphoreSlim WebViewInitializationGate = new(1, 1);
-    private static readonly object LoaderSync = new();
-    private static nint loaderHandle;
-    private static string? loadedLoaderPath;
-    private static int loaderUserCount;
     private static double cachedDpiScale = 1.0;
     private static long cachedDpiTick = long.MinValue;
 
@@ -283,7 +278,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private volatile bool disposing;
     private int disposeStarted;
     private int shutdownFinalized;
-    private int loaderClaimed;
+    private readonly WebView2LoaderManager loader = new();
 
     private int viewportWidth;
     private int viewportHeight;
@@ -877,7 +872,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
                 return;
             }
 
-            using var ready = new ManualResetEventSlim(false);
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             staThread = new Thread(() => RunStaLoop(ready))
             {
                 IsBackground = true,
@@ -885,11 +880,11 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
             };
             staThread.SetApartmentState(ApartmentState.STA);
             staThread.Start();
-            ready.Wait(TimeSpan.FromSeconds(5));
+            ready.Task.Wait(TimeSpan.FromSeconds(5));
         }
     }
 
-    private void RunStaLoop(ManualResetEventSlim ready)
+    private void RunStaLoop(TaskCompletionSource ready)
     {
         try
         {
@@ -912,7 +907,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
                     ApplyPendingViewportSizeNowOnSta();
                 }
             };
-            ready.Set();
+            ready.TrySetResult();
             if (!disposing)
             {
                 Application.Run();
@@ -923,7 +918,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
             statusValue = (int)OffscreenOverlayStatus.Error;
             statusDetail = ex.Message;
             log.Error(ex, $"Offscreen overlay STA thread failed for '{OverlayTitle}'.");
-            ready.Set();
+            ready.TrySetResult();
         }
         finally
         {
@@ -985,10 +980,10 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
 
             try
             {
-                EnsureWebView2LoaderLoaded();
+                if (File.Exists(loaderPath)) loader.Acquire(loaderPath);
                 Directory.CreateDirectory(userDataDirectory);
 
-                await WebViewInitializationGate.WaitAsync(shutdownCts.Token).ConfigureAwait(true);
+                await WebView2LoaderManager.WebViewInitializationGate.WaitAsync(shutdownCts.Token).ConfigureAwait(true);
                 try
                 {
                     if (disposing || hostWindow is null || hostWindow.IsDisposed)
@@ -1013,7 +1008,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
                 }
                 finally
                 {
-                    WebViewInitializationGate.Release();
+                    WebView2LoaderManager.WebViewInitializationGate.Release();
                 }
 
                 if (disposing || controller is null)
@@ -1592,7 +1587,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         {
         }
 
-        ReleaseWebView2Loader();
+        loader.Release();
     }
 
     private void FinalizeShutdown()
@@ -1600,44 +1595,6 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         if (Interlocked.Exchange(ref shutdownFinalized, 1) == 0)
         {
             shutdownCompletion.TrySetResult();
-        }
-    }
-
-    private void EnsureWebView2LoaderLoaded()
-    {
-        if (string.IsNullOrWhiteSpace(loaderPath) || !File.Exists(loaderPath))
-        {
-            return;
-        }
-
-        lock (LoaderSync)
-        {
-            if (loaderHandle == 0 || !string.Equals(loadedLoaderPath, loaderPath, StringComparison.OrdinalIgnoreCase))
-            {
-                if (NativeLibrary.TryLoad(loaderPath, out var handle))
-                {
-                    loaderHandle = handle;
-                    loadedLoaderPath = loaderPath;
-                }
-            }
-
-            if (loaderHandle != 0 && Interlocked.Exchange(ref loaderClaimed, 1) == 0)
-            {
-                loaderUserCount++;
-            }
-        }
-    }
-
-    private void ReleaseWebView2Loader()
-    {
-        if (Interlocked.Exchange(ref loaderClaimed, 0) == 0)
-        {
-            return;
-        }
-
-        lock (LoaderSync)
-        {
-            loaderUserCount = Math.Max(0, loaderUserCount - 1);
         }
     }
 

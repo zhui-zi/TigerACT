@@ -117,6 +117,17 @@ public sealed class EncounterExportTests
     }
 
     [Theory]
+    [InlineData(GameChatChannel.Party, "/p ")]
+    [InlineData(GameChatChannel.FreeCompany, "/fc ")]
+    public void SharedCommandsRequireExactConfirmation(GameChatChannel channel, string prefix)
+    {
+        Assert.True(EncounterTextExporter.IsAllowedChatCommand(prefix + "test", channel));
+        Assert.False(EncounterTextExporter.IsAllowedChatCommand(prefix + "test"));
+        Assert.False(EncounterTextExporter.IsAllowedChatCommand(prefix + "test\n/logout", channel));
+        Assert.False(EncounterTextExporter.IsAllowedChatCommand("/a test", channel));
+    }
+
+    [Theory]
     [InlineData("/shutdown now")]
     [InlineData("/e hello\n/logout")]
     [InlineData("/p 1. PLD 10k")]

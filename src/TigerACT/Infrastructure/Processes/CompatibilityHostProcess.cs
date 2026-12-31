@@ -5,7 +5,9 @@ namespace TigerACT.Infrastructure.Processes;
 
 public sealed class CompatibilityHostProcess : IAsyncDisposable
 {
-    private static readonly TimeSpan GracefulExitWindow = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan GracefulExitWindow = TimeSpan.FromSeconds(12);
+    private CancellationTokenSource? lifetime;
+    private IDisposable? job;
     private readonly PluginLogger logger;
     private Process? process;
 
@@ -31,10 +33,12 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
             throw new FileNotFoundException("Compatibility host executable was not found.", launchSpec.FileName);
         }
 
+        ReleaseProcess();
         var startInfo = new ProcessStartInfo(launchSpec.FileName)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
             RedirectStandardError = true,
             RedirectStandardOutput = true,
             WorkingDirectory = launchSpec.WorkingDirectory,
@@ -44,9 +48,14 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
             startInfo.ArgumentList.Add(argument);
         }
 
+        startInfo.ArgumentList.Add("--parent");
+        startInfo.ArgumentList.Add(Environment.ProcessId.ToString());
+        startInfo.ArgumentList.Add("--parent-stdin");
         process = Process.Start(startInfo) ?? throw new InvalidOperationException("Compatibility host process did not start.");
-        _ = DrainAsync(process.StandardOutput, false, cancellationToken);
-        _ = DrainAsync(process.StandardError, true, cancellationToken);
+        job = HostJob.Attach(process);
+        lifetime = new();
+        _ = DrainAsync(process.StandardOutput, false, lifetime.Token);
+        _ = DrainAsync(process.StandardError, true, lifetime.Token);
         logger.Information("Compatibility host process started.");
         return Task.CompletedTask;
     }
@@ -72,13 +81,13 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
                 catch (TimeoutException)
                 {
                     logger.Warning(
-                        "Compatibility Host did not exit after the three-second graceful shutdown window; terminating it.");
+                        "Compatibility Host did not exit after the twelve-second graceful shutdown window; terminating it.");
                 }
                 catch (OperationCanceledException)
                 {
                     if (!current.HasExited)
                     {
-                        current.Kill(entireProcessTree: true);
+                        Terminate(current);
                         await current.WaitForExitAsync(CancellationToken.None)
                             .WaitAsync(TimeSpan.FromSeconds(1))
                             .ConfigureAwait(false);
@@ -89,7 +98,7 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
 
                 if (!current.HasExited)
                 {
-                    current.Kill(entireProcessTree: true);
+                    Terminate(current);
                     await current.WaitForExitAsync(CancellationToken.None)
                         .WaitAsync(TimeSpan.FromSeconds(1))
                         .ConfigureAwait(false);
@@ -102,8 +111,7 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
             // process handle in that path too, without losing a still-live child.
             if (current.HasExited)
             {
-                current.Dispose();
-                process = null;
+                ReleaseProcess();
                 logger.Information("Compatibility host process stopped.");
             }
         }
@@ -111,10 +119,29 @@ public sealed class CompatibilityHostProcess : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-        await StopAsync(timeout.Token).ConfigureAwait(false);
+        await StopAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
+    private void ReleaseProcess()
+    {
+        lifetime?.Cancel();
+        lifetime?.Dispose();
+        lifetime = null;
+        process?.Dispose();
+        process = null;
+        job?.Dispose();
+        job = null;
+    }
+
+    private void Terminate(Process child)
+    {
+        try { child.Kill(entireProcessTree: true); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            logger.Warning($"Host termination failed: {ex.Message}");
+            job?.Dispose();
+        }
+    }
     private async Task DrainAsync(StreamReader reader, bool error, CancellationToken token)
     {
         try

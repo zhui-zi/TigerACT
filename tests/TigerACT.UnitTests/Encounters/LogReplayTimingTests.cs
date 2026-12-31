@@ -81,4 +81,30 @@ public sealed class LogReplayTimingTests
         Assert.Equal(1, count);
         Assert.Equal(LogReplayState.Stopped, replay.Status.State);
     }
+
+    [Fact]
+    public async Task MemorySeekRestoresContextAndExpiresRemovedStatuses()
+    {
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new List<string>();
+        using var replay = new LogReplayController((_, line, _, _) =>
+        {
+            seen.Add(line[..2]);
+            first.TrySetResult();
+        }, onOverlayDispatchEnded: () => seen.Add("reset"));
+        var end = Start.AddSeconds(5);
+        var snapshot = new ActEncounterSnapshot(Guid.NewGuid(), Start, end, "Zone", "Boss", []);
+        var pull = new ImportedLogEncounter(0, snapshot, ImportedLogOutcome.Wipe, 0, 3, 4,
+            [$"03|{Start:O}|A|Tank", $"11|{Start:O}|1|A"]);
+        replay.StartFromLines([
+            $"26|{Start:O}|AB|Rampart|10|A|Tank|A|Tank",
+            $"26|{Start:O}|AC|Addle|10|A|Tank|B|Boss",
+            $"30|{Start:O}|AC|Addle|0|A|Tank|B|Boss",
+            $"25|{end:O}|A|Tank|B|Boss"], pull, new(UpdateLiveMeter: false));
+        await first.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        replay.SeekToFraction(1);
+        await replay.WaitForCompletionAsync().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Assert.Equal(["reset", "03", "11", "26", "25", "reset"], seen.TakeLast(6));
+        Assert.Equal(2, replay.Markers.Count);
+    }
 }

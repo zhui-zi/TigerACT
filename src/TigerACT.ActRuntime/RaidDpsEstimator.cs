@@ -29,13 +29,16 @@ internal sealed class RaidDpsEstimator
     private const double BaselinePriorHits = 40;
     private readonly object syncRoot = new();
     private readonly Dictionary<RaidStatusKey, RaidStatusInterval> activeStatuses = [];
-    private readonly List<RaidStatusInterval> statusHistory = [];
+    private readonly IntervalIndex<RaidStatusInterval> statusHistory = new();
+    private readonly Dictionary<string, DateTimeOffset> innerRelease = new(StringComparer.OrdinalIgnoreCase);
+    private readonly IReadOnlySet<uint>? hammerActions;
     private readonly RaidActorIndex actors;
+    private readonly Dictionary<(RaidActor From, RaidActor To, uint Status), double> transfers = [];
     private readonly Dictionary<RaidActor, double> damageAdjustments = [];
     private readonly Dictionary<RaidActor, HitBaseline> hitBaselines = [];
     private readonly Dictionary<PeriodicSnapshotKey, PeriodicBuffSnapshotInterval>
         activePeriodicSnapshots = [];
-    private readonly List<PeriodicBuffSnapshotInterval> periodicSnapshotHistory = [];
+    private readonly IntervalIndex<PeriodicBuffSnapshotInterval> periodicSnapshotHistory = new();
     private readonly Dictionary<DamageActionKey, Queue<GuaranteedHitDimensions>>
         pendingGuaranteedActions = [];
     private readonly Dictionary<RaidActor, TechnicalFinishApplication>
@@ -54,11 +57,12 @@ internal sealed class RaidDpsEstimator
     private bool encounterActive;
 
     public RaidDpsEstimator(
-        Func<uint, bool>? isWeaponskillAction = null)
+        Func<uint, bool>? isWeaponskillAction = null, IReadOnlySet<uint>? hammerActions = null)
     {
         // The network action-effect line has no action category. Fail closed when a host
         // cannot provide game metadata rather than promoting arbitrary same-timestamp Crits.
         this.isWeaponskillAction = isWeaponskillAction ?? (static _ => false);
+        this.hammerActions = hammerActions;
         actors = new RaidActorIndex(BindIdentity);
     }
 
@@ -89,6 +93,10 @@ internal sealed class RaidDpsEstimator
             [0x9068] = GuaranteedHitDimensions.Critical, // Tendo Kaeshi Setsugekka
             [0x9076] = GuaranteedHitDimensions.Critical | GuaranteedHitDimensions.DirectHit, // Full Metal Field
             [0x64C0] = GuaranteedHitDimensions.Critical | GuaranteedHitDimensions.DirectHit, // Starfall Dance
+        [0x4051] = GuaranteedHitDimensions.Critical | GuaranteedHitDimensions.DirectHit, // Inner Chaos
+        [0x404F] = GuaranteedHitDimensions.Critical | GuaranteedHitDimensions.DirectHit, // Chaotic Cyclone
+        [0x6499] = GuaranteedHitDimensions.Critical | GuaranteedHitDimensions.DirectHit, // Primal Rend
+        [0x905F] = GuaranteedHitDimensions.Critical | GuaranteedHitDimensions.DirectHit, // Primal Ruination
         };
 
     private static readonly HashSet<uint> ReassembleWeaponskills =
@@ -123,6 +131,9 @@ internal sealed class RaidDpsEstimator
             [0xF2F] = RaidBuffDefinition.Damage(1.06), // The Balance
             [0xF31] = RaidBuffDefinition.Damage(1.06), // The Spear
             [0x8A9] = RaidBuffDefinition.Damage(1.01), // Mage's Ballad
+            [0x8A8] = RaidBuffDefinition.Critical(0.02), // The Wanderer's Minuet
+            [0x8AA] = RaidBuffDefinition.Direct(0.03), // Army's Paeon
+            [0xB94] = RaidBuffDefinition.Damage(1.04), // Radiant Finale
 
             // Critical/direct-hit buffs.
             [0x312] = RaidBuffDefinition.Critical(0.10), // Battle Litany
@@ -174,8 +185,10 @@ internal sealed class RaidDpsEstimator
             actors.StartEncounter(roster);
             PruneExpiredStatuses(startTime);
             statusHistory.Clear();
-            statusHistory.AddRange(activeStatuses.Values.Where(status => status.EndTime > startTime));
+            foreach (var status in activeStatuses.Values)
+                statusHistory.Add(status, startTime, status.EndTime);
             damageAdjustments.Clear();
+            transfers.Clear();
             hitBaselines.Clear();
             activePeriodicSnapshots.Clear();
             periodicSnapshotHistory.Clear();
@@ -203,12 +216,14 @@ internal sealed class RaidDpsEstimator
             activeStatuses.Clear();
             statusHistory.Clear();
             damageAdjustments.Clear();
+            transfers.Clear();
             hitBaselines.Clear();
             actors.Reset();
             activePeriodicSnapshots.Clear();
             periodicSnapshotHistory.Clear();
             pendingGuaranteedActions.Clear();
             technicalFinishApplicationsBySource.Clear();
+            innerRelease.Clear();
             reassembleByActorId.Clear();
             consumedReassembleByActorId.Clear();
             lifeSurgeByActorId.Clear();
@@ -279,6 +294,7 @@ internal sealed class RaidDpsEstimator
             PruneLifeSurge(timestamp);
             if (fields[0] == "30")
             {
+                if (statusId == 0x499) innerRelease.Remove(NormalizeActorId(targetId));
                 if (statusId == 0x353)
                 {
                     reassembleByActorId.Remove(NormalizeActorId(sourceId));
@@ -320,6 +336,9 @@ internal sealed class RaidDpsEstimator
                 return;
             }
             var endTime = timestamp.AddSeconds(Math.Min(durationSeconds, 600));
+            if (statusId == 0x499) innerRelease[NormalizeActorId(targetId)] = endTime;
+            if (statusId == 0xB94 && fields.Length > 9 && int.TryParse(fields[9], out var coda) && coda is >= 1 and <= 3)
+                definition = RaidBuffDefinition.Damage(1 + 0.02 * coda);
             if (statusId == 0x353)
             {
                 reassembleByActorId[NormalizeActorId(sourceId)] = endTime;
@@ -341,7 +360,7 @@ internal sealed class RaidDpsEstimator
                     // Unknown statuses are retained only until an effective periodic event
                     // proves the matching DoT or self-status ground effect needs the snapshot.
                     ClosePeriodicSnapshot(periodicKey, timestamp);
-                    var buffs = ResolveExternalBuffs(timestamp, actors.Owner(source), actors.Resolve(source), actors.Resolve(target));
+                    var buffs = ResolveExternalBuffs(timestamp, actors.Owner(source), actors.Resolve(source), default);
                     var percentageBuffs = PercentageBuffs(buffs);
                     var criticalDirectBuffs = CriticalDirectBuffs(buffs);
                     var snapshot = new PeriodicBuffSnapshotInterval(
@@ -351,18 +370,26 @@ internal sealed class RaidDpsEstimator
                         percentageBuffs,
                         criticalDirectBuffs);
                     activePeriodicSnapshots[periodicKey] = snapshot;
-                    periodicSnapshotHistory.Add(snapshot);
+                    periodicSnapshotHistory.Add(snapshot, timestamp, endTime);
                 }
                 return;
             }
 
+            foreach (var prior in activeStatuses.Keys.Where(k => k.StatusId == statusId &&
+                         k.Target == target && k.Source != source).ToArray())
+            {
+                activeStatuses[prior].ObserveRemoval(timestamp);
+                activeStatuses.Remove(prior);
+            }
             if (activeStatuses.TryGetValue(key, out var existing))
             {
                 if (existing.Definition == definition)
                 {
                     // Refresh is a new observed lifetime even when the carrier rounds to
                     // the same nominal duration. Reset both nominal and bounded fallback.
+                    var oldEnd = existing.EndTime;
                     existing.Refresh(endTime);
+                    if (encounterActive) statusHistory.Extend(existing, oldEnd, existing.EndTime);
                     return;
                 }
 
@@ -374,11 +401,11 @@ internal sealed class RaidDpsEstimator
                 timestamp,
                 endTime,
                 endTime + StatusRemoveGracePeriod,
-                definition);
+                definition, AttributionStatus(statusId, fields[3]));
             activeStatuses[key] = interval;
             if (encounterActive)
             {
-                statusHistory.Add(interval);
+                statusHistory.Add(interval, timestamp, interval.EndTime);
             }
         }
     }
@@ -407,6 +434,12 @@ internal sealed class RaidDpsEstimator
 
     private void BindIdentity(RaidActor name, RaidActor id)
     {
+        foreach (var (key, value) in transfers.Where(p => p.Key.From == name || p.Key.To == name).ToArray())
+        {
+            transfers.Remove(key);
+            var bound = (key.From == name ? id : key.From, key.To == name ? id : key.To, key.Status);
+            transfers[bound] = transfers.GetValueOrDefault(bound) + value;
+        }
         if (damageAdjustments.Remove(name, out var adjustment))
             damageAdjustments[id] = damageAdjustments.GetValueOrDefault(id) + adjustment;
         if (hitBaselines.Remove(name, out var samples))
@@ -478,7 +511,7 @@ internal sealed class RaidDpsEstimator
                         QueueContribution(
                             pendingContributions,
                             attacker,
-                            status.Source,
+                            status.Source, status.StatusId,
                             contribution,
                             AttributionKind.Percentage);
                     }
@@ -536,7 +569,7 @@ internal sealed class RaidDpsEstimator
                         QueueContribution(
                             pendingContributions,
                             attacker,
-                            status.Source,
+                            status.Source, status.StatusId,
                             criticalPortion * status.CriticalChance / buffedCriticalChance,
                             AttributionKind.Critical);
                     }
@@ -560,7 +593,7 @@ internal sealed class RaidDpsEstimator
                         QueueContribution(
                             pendingContributions,
                             attacker,
-                            status.Source,
+                            status.Source, status.StatusId,
                             directPortion * status.DirectHitChance / buffedDirectChance,
                             AttributionKind.DirectHit);
                     }
@@ -610,8 +643,12 @@ internal sealed class RaidDpsEstimator
                 RaidActor.FromPacket(fields[6], fields[7]),
                 NormalizePeriodicEffectName(fields[5]));
             var dimensions = GuaranteedActionsById.GetValueOrDefault(actionId);
+            if (hammerActions?.Contains(actionId) == true ||
+                (actionId is 3549 or 3550) && innerRelease.GetValueOrDefault(sourceId) > timestamp)
+                dimensions = GuaranteedHitDimensions.Critical | GuaranteedHitDimensions.DirectHit;
             if (dimensions == GuaranteedHitDimensions.None &&
-                ReassembleWeaponskills.Contains(actionId))
+                (reassembleByActorId.ContainsKey(sourceId) || consumedReassembleByActorId.ContainsKey(sourceId)) &&
+                (isWeaponskillAction(actionId) || ReassembleWeaponskills.Contains(actionId)))
             {
                 if (reassembleByActorId.Remove(sourceId))
                 {
@@ -803,6 +840,29 @@ internal sealed class RaidDpsEstimator
     private static RaidActor ActorFromLabel(string label)
         => label.Length == 8 ? RaidActor.FromPacket(label, label) : RaidActor.FromName(label);
 
+    internal RaidTransfers ResolveTransfers(ActPlayerIdentity player, IReadOnlyList<ActPlayerIdentity>? roster = null)
+    {
+        lock (syncRoot)
+        {
+            var actor = actors.Resolve(RaidActor.FromPlayer(player));
+            List<RaidBuffTransfer> items = [];
+            foreach (var (key, amount) in transfers)
+            {
+                if (key.From == key.To || (key.From != actor && key.To != actor)) continue;
+                var given = key.From == actor;
+                var other = given ? key.To : key.From;
+                var id = other.Name ?? other.Id.ToString("X8");
+                if (roster != null && other.Id != 0)
+                    for (var i = 0; i < roster.Count; i++)
+                        if (roster[i].EntityId == other.Id) { id = roster[i].CombatantId; break; }
+                items.Add(new(key.Status, id, given, amount));
+            }
+            return new(items);
+        }
+    }
+
+    internal double ResolveLiveRate(ActPlayerIdentity actor, long damage, double duration, bool confirmed)
+        => confirmed ? ResolveRate(actor, damage, duration) : duration > 0 ? damage / duration : 0;
     internal double ResolveRate(ActPlayerIdentity actor, long rawDamage, double duration)
         => ResolveRate(RaidActor.FromPlayer(actor), rawDamage, duration);
 
@@ -811,7 +871,7 @@ internal sealed class RaidDpsEstimator
 
     private double ResolveRate(RaidActor actor, long rawDamage, double duration)
     {
-        if (rawDamage <= 0 || !double.IsFinite(duration) || duration <= 0) return 0;
+        if (rawDamage < 0 || !double.IsFinite(duration) || duration <= 0) return 0;
         lock (syncRoot)
         {
             var adjustedDamage = rawDamage + damageAdjustments.GetValueOrDefault(actors.Resolve(actor));
@@ -853,7 +913,7 @@ internal sealed class RaidDpsEstimator
         if (IsAstrologianCard(statusId, statusName))
         {
             var targetJobId = actors.JobId(targetId);
-            var isBalance = statusId == 0xF2F ||
+            var isBalance = statusId == 0xF2F || statusName.Trim() == "太阳神之衡" ||
                             string.Equals(statusName.Trim(), "The Balance", StringComparison.OrdinalIgnoreCase);
             var isFullStrength = isBalance
                 ? IsMeleeOrTank(targetJobId)
@@ -868,8 +928,21 @@ internal sealed class RaidDpsEstimator
                StatusesByName.TryGetValue(statusName.Trim(), out definition);
     }
 
+    private static uint AttributionStatus(uint status, string name)
+    {
+        if (StatusesById.ContainsKey(status)) return status;
+        return name.Trim().ToUpperInvariant() switch
+        {
+            "THE BALANCE" or "太阳神之衡" => 0xF2F,
+            "THE SPEAR" or "战争神之枪" => 0xF31,
+            "DEVILMENT" or "进攻之探戈" => 0x721,
+            "STANDARD FINISH" or "标准舞步结束" => 0x839,
+            _ => status,
+        };
+    }
+
     private static bool IsAstrologianCard(uint statusId, string statusName)
-        => statusId is 0xF2F or 0xF31 ||
+        => statusId is 0xF2F or 0xF31 || statusName.Trim() is "太阳神之衡" or "战争神之枪" ||
            string.Equals(statusName.Trim(), "The Balance", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(statusName.Trim(), "The Spear", StringComparison.OrdinalIgnoreCase);
 
@@ -879,7 +952,7 @@ internal sealed class RaidDpsEstimator
         => jobId is 19 or 20 or 21 or 22 or 30 or 32 or 34 or 37 or 39 or 41;
 
     private static bool IsRangedOrHealer(uint jobId)
-        => jobId is 23 or 24 or 25 or 27 or 28 or 31 or 33 or 35 or 38 or 40 or 42;
+        => jobId is 23 or 24 or 25 or 27 or 28 or 31 or 33 or 35 or 36 or 38 or 40 or 42;
 
     private static bool IsTechnicalFinishStatus(uint statusId, string statusName)
         => statusId == 0x71E ||
@@ -892,41 +965,47 @@ internal sealed class RaidDpsEstimator
         if (item.IsPeriodic)
         {
             var key = new PeriodicSnapshotKey(source, target, NormalizePeriodicEffectName(item.AbilityName));
+            var debuffs = ResolveExternalBuffs(item.Timestamp, attacker, default, actors.Resolve(target), victimOnly: true);
             if (TryResolvePeriodicBuffSnapshot(key, item.Timestamp, out var snapshot))
-                return (snapshot.PercentageBuffs, snapshot.CriticalDirectBuffs);
+            {
+                return ([..snapshot.PercentageBuffs, ..PercentageBuffs(debuffs)],
+                    [..snapshot.CriticalDirectBuffs, ..CriticalDirectBuffs(debuffs)]);
+            }
+            // Without an application snapshot, keep target debuffs and hit-time rate attribution.
+            var current = ResolveExternalBuffs(item.Timestamp, attacker, actors.Resolve(source), actors.Resolve(target));
+            return (PercentageBuffs(debuffs), CriticalDirectBuffs(current));
         }
 
         var buffs = ResolveExternalBuffs(item.Timestamp, attacker, actors.Resolve(source), actors.Resolve(target));
-        // Unmatched periodic events may be normalized auto-attacks. Only rate buffs
-        // retain hit-time attribution without an observed application snapshot.
-        return (item.IsPeriodic ? [] : PercentageBuffs(buffs), CriticalDirectBuffs(buffs));
+        return (PercentageBuffs(buffs), CriticalDirectBuffs(buffs));
     }
 
-    private AppliedBuff[] ResolveExternalBuffs(DateTimeOffset timestamp, RaidActor attacker, RaidActor source, RaidActor victim)
+    private AppliedBuff[] ResolveExternalBuffs(DateTimeOffset timestamp, RaidActor attacker, RaidActor source,
+        RaidActor victim, bool victimOnly = false)
     {
-        if (attacker == default || statusHistory.Count == 0) return [];
-        return statusHistory
+        if (attacker == default) return [];
+        return statusHistory.At(timestamp)
             .Where(status => status.StartTime <= timestamp && timestamp < status.EndTime)
             .Where(status =>
             {
                 var target = actors.Resolve(status.Key.Target);
-                return target != default && (target == attacker || target == source || target == victim);
+                return target != default && (target == victim || !victimOnly && (target == attacker || target == source));
             })
-            .Select(status => new AppliedBuff(status.Key.StatusId, actors.Owner(status.Key.Source), status.Definition))
-            .Where(buff => buff.Source != default && buff.Source != attacker)
-            .DistinctBy(buff => (buff.StatusId, buff.Source))
+            .Select(status => new AppliedBuff(status.AttributionId, actors.Owner(status.Key.Source), status.Definition))
+            .Where(buff => buff.Source != default && (buff.Source != attacker || buff.Definition.DamageMultiplier == 1))
+            .DistinctBy(buff => buff.StatusId)
             .ToArray();
     }
 
     private static PercentageBuffSnapshot[] PercentageBuffs(AppliedBuff[] buffs)
         => buffs.Where(static buff => buff.Definition.DamageMultiplier > 1)
-            .Select(static buff => new PercentageBuffSnapshot(buff.Source, buff.Definition.DamageMultiplier))
+            .Select(static buff => new PercentageBuffSnapshot(buff.Source, buff.StatusId, buff.Definition.DamageMultiplier))
             .ToArray();
 
     private static CriticalDirectBuffSnapshot[] CriticalDirectBuffs(AppliedBuff[] buffs)
         => buffs.Where(static buff => buff.Definition.CriticalChance > 0 || buff.Definition.DirectHitChance > 0)
             .Select(static buff => new CriticalDirectBuffSnapshot(
-                buff.Source, buff.Definition.CriticalChance, buff.Definition.DirectHitChance))
+                buff.Source, buff.StatusId, buff.Definition.CriticalChance, buff.Definition.DirectHitChance))
             .ToArray();
 
     private bool TryResolvePeriodicBuffSnapshot(
@@ -934,7 +1013,7 @@ internal sealed class RaidDpsEstimator
         DateTimeOffset timestamp,
         out PeriodicBuffSnapshotInterval snapshot)
     {
-        var resolved = periodicSnapshotHistory.LastOrDefault(item =>
+        var resolved = periodicSnapshotHistory.At(timestamp).LastOrDefault(item =>
             item.Key.EffectName == key.EffectName &&
             actors.Resolve(item.Key.SourceKey) == key.SourceKey &&
             (actors.Resolve(item.Key.TargetKey) == key.TargetKey || item.Key.TargetKey == item.Key.SourceKey) &&
@@ -1021,7 +1100,7 @@ internal sealed class RaidDpsEstimator
                 QueueContribution(
                     pendingContributions,
                     attacker,
-                    status.Source,
+                    status.Source, status.StatusId,
                     portion * status.CriticalChance / criticalChanceIncrease,
                     AttributionKind.Critical);
             }
@@ -1034,7 +1113,7 @@ internal sealed class RaidDpsEstimator
                 QueueContribution(
                     pendingContributions,
                     attacker,
-                    status.Source,
+                    status.Source, status.StatusId,
                     portion * status.DirectHitChance / directChanceIncrease,
                     AttributionKind.DirectHit);
             }
@@ -1050,47 +1129,27 @@ internal sealed class RaidDpsEstimator
         IReadOnlyList<CriticalDirectBuffSnapshot> criticalBuffs,
         IReadOnlyList<CriticalDirectBuffSnapshot> directBuffs)
     {
-        var buffedCriticalChance = Math.Clamp(
-            unbuffedCriticalChance + criticalBuffs.Sum(static status => status.CriticalChance),
-            0.01,
-            1);
-        var buffedDirectChance = Math.Clamp(
-            unbuffedDirectChance + directBuffs.Sum(static status => status.DirectHitChance),
-            0.01,
-            1);
-        var criticalMultiplier = 1.35 + unbuffedCriticalChance;
-        const double directMultiplier = 1.25;
-        var combinedMultiplier = criticalMultiplier * directMultiplier;
-        var noCritical = 1 - buffedCriticalChance;
-        var noDirect = 1 - buffedDirectChance;
-        var totalMultiplier =
-            (noCritical * noDirect) +
-            (buffedCriticalChance * noDirect * criticalMultiplier) +
-            (noCritical * buffedDirectChance * directMultiplier) +
-            (buffedCriticalChance * buffedDirectChance * combinedMultiplier);
-        if (totalMultiplier <= 0)
-        {
-            return;
-        }
-
-        var criticalPortion =
-            ((buffedCriticalChance * noDirect * criticalMultiplier) +
-             ((Math.Log(criticalMultiplier) / Math.Log(combinedMultiplier)) *
-              buffedCriticalChance * buffedDirectChance * combinedMultiplier)) *
-            damage / totalMultiplier;
-        var directPortion =
-            ((buffedDirectChance * noCritical * directMultiplier) +
-             ((Math.Log(directMultiplier) / Math.Log(combinedMultiplier)) *
-              buffedCriticalChance * buffedDirectChance * combinedMultiplier)) *
-            damage / totalMultiplier;
+        var criticalIncrease = criticalBuffs.Sum(static status => status.CriticalChance);
+        var directIncrease = directBuffs.Sum(static status => status.DirectHitChance);
+        var criticalBonus = 1.35 + unbuffedCriticalChance - 1;
+        const double directBonus = 1.25 - 1;
+        // Compare expected damage with and without the raid bonuses. The product
+        // includes the joint crit/direct bonus exactly once, even at the rate cap.
+        var criticalRatio = (1 + Math.Min(1, unbuffedCriticalChance + criticalIncrease) * criticalBonus) /
+                            (1 + unbuffedCriticalChance * criticalBonus);
+        var directRatio = (1 + Math.Min(1, unbuffedDirectChance + directIncrease) * directBonus) /
+                          (1 + unbuffedDirectChance * directBonus);
+        var combinedRatio = criticalRatio * directRatio;
+        var criticalPortion = LogWeightedBonusPortion(damage, criticalRatio, combinedRatio);
+        var directPortion = LogWeightedBonusPortion(damage, directRatio, combinedRatio);
 
         foreach (var status in criticalBuffs)
         {
             QueueContribution(
                 pendingContributions,
                 attacker,
-                status.Source,
-                criticalPortion * status.CriticalChance / buffedCriticalChance,
+                status.Source, status.StatusId,
+                criticalPortion * status.CriticalChance / criticalIncrease,
                 AttributionKind.Critical);
         }
         foreach (var status in directBuffs)
@@ -1098,8 +1157,8 @@ internal sealed class RaidDpsEstimator
             QueueContribution(
                 pendingContributions,
                 attacker,
-                status.Source,
-                directPortion * status.DirectHitChance / buffedDirectChance,
+                status.Source, status.StatusId,
+                directPortion * status.DirectHitChance / directIncrease,
                 AttributionKind.DirectHit);
         }
     }
@@ -1107,7 +1166,7 @@ internal sealed class RaidDpsEstimator
     private static void QueueContribution(
         ICollection<PendingContribution> pendingContributions,
         RaidActor attacker,
-        RaidActor source,
+        RaidActor source, uint statusId,
         double amount,
         AttributionKind kind)
     {
@@ -1116,7 +1175,7 @@ internal sealed class RaidDpsEstimator
             return;
         }
 
-        pendingContributions.Add(new PendingContribution(attacker, source, amount, kind));
+        pendingContributions.Add(new PendingContribution(attacker, source, statusId, amount, kind));
     }
 
     private void ApplyOwnership(
@@ -1168,6 +1227,8 @@ internal sealed class RaidDpsEstimator
             var source = actors.Resolve(item.Source);
             if (!double.IsFinite(amount) || amount <= 0 || source == default || source == item.Attacker)
                 continue;
+            var key = (source, item.Attacker, item.StatusId);
+            transfers[key] = transfers.GetValueOrDefault(key) + amount;
             damageAdjustments[item.Attacker] = damageAdjustments.GetValueOrDefault(item.Attacker) - amount;
             damageAdjustments[source] = damageAdjustments.GetValueOrDefault(source) + amount;
         }
@@ -1278,6 +1339,25 @@ internal sealed class RaidDpsEstimator
                 ResolveDirectHitChance());
     }
 
+    // Offline imports may apply unconfirmed hits at the end of the fight.
+    private sealed class IntervalIndex<T> where T : class
+    {
+        private readonly Dictionary<long, List<T>> buckets = [];
+        private static long Bucket(DateTimeOffset time) => time.UtcTicks / (10 * TimeSpan.TicksPerSecond);
+        public void Clear() => buckets.Clear();
+        public IReadOnlyList<T> At(DateTimeOffset time) => buckets.GetValueOrDefault(Bucket(time)) ?? [];
+        public void Add(T value, DateTimeOffset start, DateTimeOffset end) => Insert(value, Bucket(start), Bucket(end));
+        public void Extend(T value, DateTimeOffset previous, DateTimeOffset end) => Insert(value, Bucket(previous) + 1, Bucket(end));
+
+        private void Insert(T value, long first, long last)
+        {
+            for (var i = first; i <= last; i++)
+            {
+                if (!buckets.TryGetValue(i, out var list)) buckets[i] = list = [];
+                list.Add(value);
+            }
+        }
+    }
     private readonly record struct RaidStatusKey(uint StatusId, RaidActor Source, RaidActor Target);
 
     private readonly record struct AppliedBuff(uint StatusId, RaidActor Source, RaidBuffDefinition Definition);
@@ -1302,17 +1382,17 @@ internal sealed class RaidDpsEstimator
         double DamageMultiplier);
 
     private readonly record struct PercentageBuffSnapshot(
-        RaidActor Source,
+        RaidActor Source, uint StatusId,
         double DamageMultiplier);
 
     private readonly record struct CriticalDirectBuffSnapshot(
-        RaidActor Source,
+        RaidActor Source, uint StatusId,
         double CriticalChance,
         double DirectHitChance);
 
     private readonly record struct PendingContribution(
         RaidActor Attacker,
-        RaidActor Source,
+        RaidActor Source, uint StatusId,
         double Amount,
         AttributionKind Kind);
 
@@ -1331,7 +1411,7 @@ internal sealed class RaidDpsEstimator
         DateTimeOffset StartTime,
         DateTimeOffset InitialNominalEndTime,
         DateTimeOffset InitialFallbackEndTime,
-        RaidBuffDefinition Definition)
+        RaidBuffDefinition Definition, uint AttributionId)
     {
         public DateTimeOffset NominalEndTime { get; private set; } = InitialNominalEndTime;
 

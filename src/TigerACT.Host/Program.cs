@@ -27,6 +27,15 @@ internal static class Program
         }
 
         using var shutdown = new CancellationTokenSource();
+        var parent = 0;
+        var index = Array.IndexOf(args, "--parent");
+        if (index >= 0)
+        {
+            if (!int.TryParse(args.ElementAtOrDefault(index + 1), out parent) || parent <= 0) return 2;
+            _ = FflogsUpload.FflogsUploadServer.WatchParentAsync(parent, false, shutdown);
+            if (args.Contains("--parent-stdin"))
+                _ = FflogsUpload.FflogsUploadServer.WatchParentAsync(parent, true, shutdown);
+        }
         Console.CancelKeyPress += (_, eventArgs) =>
         {
             eventArgs.Cancel = true;
@@ -35,7 +44,7 @@ internal static class Program
 
         try
         {
-            await RunPipeServerAsync(options, shutdown).ConfigureAwait(false);
+            await RunPipeServerAsync(options, parent, shutdown).ConfigureAwait(false);
             return 0;
         }
         catch (OperationCanceledException)
@@ -92,28 +101,21 @@ internal static class Program
 
     private static async Task RunPipeServerAsync(
         HostOptions options,
+        int parent,
         CancellationTokenSource shutdown)
     {
-        await using var bridgeInput = new NamedPipeServerStream(
-            $"{options.PipeName}-g2h",
-            PipeDirection.In,
-            1,
-            PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        await using var bridgeOutput = new NamedPipeServerStream(
-            $"{options.PipeName}-h2g",
-            PipeDirection.Out,
-            1,
-            PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await using var bridgeInput = HostPipe.Create($"{options.PipeName}-g2h", PipeDirection.In);
+        await using var bridgeOutput = HostPipe.Create($"{options.PipeName}-h2g", PipeDirection.Out);
         Console.WriteLine(
             $"ACT Host protocol {HostProtocol.CurrentVersion}; session {options.SessionId}; waiting.");
         try
         {
-            await Task.WhenAll(
-                    bridgeInput.WaitForConnectionAsync(shutdown.Token),
-                    bridgeOutput.WaitForConnectionAsync(shutdown.Token))
-                .ConfigureAwait(false);
+            using var connect = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token);
+            connect.CancelAfter(TimeSpan.FromSeconds(20));
+            await Task.WhenAll(bridgeInput.WaitForConnectionAsync(connect.Token),
+                bridgeOutput.WaitForConnectionAsync(connect.Token)).ConfigureAwait(false);
+            if (parent != 0 && (!HostPipe.IsParent(bridgeInput, parent) || !HostPipe.IsParent(bridgeOutput, parent)))
+                throw new UnauthorizedAccessException("Unexpected Host pipe client.");
         }
         catch (IOException ex)
         {
@@ -263,6 +265,7 @@ internal static class Program
                                     {
                                         lock (criticalStateSync)
                                         {
+                                            if (Volatile.Read(ref pluginRuntimeDisposed) != 0) return;
                                             Interlocked.Exchange(ref pluginRuntimeReady, 1);
                                             var discarded = startupEvents.Replay(
                                                 runtime,
@@ -514,17 +517,15 @@ internal static class Program
 
         async Task StopPluginRuntimeAsync(string busyMessage)
         {
+            bool firstShutdown;
+            lock (criticalStateSync)
+                firstShutdown = Interlocked.Exchange(ref pluginRuntimeDisposed, 1) == 0;
+
             var postNamazuQueuesStopped = await HostPluginBridge.StopPostNamazuQueuesAsync().ConfigureAwait(false);
-            if (postNamazuQueuesStopped &&
-                Volatile.Read(ref pluginRuntimeReady) == 1 &&
-                Interlocked.Exchange(ref pluginRuntimeDisposed, 1) == 0)
-            {
+            if (postNamazuQueuesStopped && firstShutdown)
                 pluginRuntime?.Dispose();
-            }
             else if (!postNamazuQueuesStopped)
-            {
                 Console.Error.WriteLine(busyMessage);
-            }
         }
     }
 
@@ -542,6 +543,8 @@ internal static class Program
             var stages = runtime.GetStages();
             var degraded = stages.Any(stage =>
                 string.Equals(stage.State, "failed", StringComparison.OrdinalIgnoreCase));
+            cancellationToken.ThrowIfCancellationRequested();
+            markReady();
             await EnqueueControlAsync(
                 outbound,
                 HostEnvelope.Create(
@@ -555,18 +558,6 @@ internal static class Program
                         DateTimeOffset.UtcNow,
                         stages)),
                 cancellationToken).ConfigureAwait(false);
-            try
-            {
-                markReady();
-            }
-            catch (Exception ex)
-            {
-                HostPluginBridge.ReportException(
-                    "act-host",
-                    "Startup critical-state replay",
-                    ex);
-                Console.Error.WriteLine($"ACT Host critical-state replay failed: {ex}");
-            }
         }
         catch (Exception ex)
         {

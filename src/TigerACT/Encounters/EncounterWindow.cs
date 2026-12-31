@@ -33,6 +33,8 @@ internal static class EncounterWindow
 
         return dpsMetric switch
         {
+            DpsMetric.Adps when combatant.Adps > 0 => combatant.Adps,
+            DpsMetric.Ndps when combatant.Ndps > 0 => combatant.Ndps,
             DpsMetric.Rdps when combatant.Rdps > 0 => combatant.Rdps,
             DpsMetric.Dps when combatant.Dps > 0 => combatant.Dps,
             DpsMetric.ExtDps when combatant.ExtDps > 0 => combatant.ExtDps,

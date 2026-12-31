@@ -30,7 +30,7 @@ internal sealed class WasapiAudioPlayer : IDisposable
         string? outputDeviceId,
         float gain,
         out bool fellBackToDefaultDevice,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool isSpeech = true)
     {
         fellBackToDefaultDevice = false;
         if (Volatile.Read(ref disposed) != 0 || buffer.Data.Length == 0 || gain <= 0.0001f)
@@ -48,7 +48,7 @@ internal sealed class WasapiAudioPlayer : IDisposable
         return PlayCoreAsync(
             device,
             outputDeviceId,
-            isSpeech: true,
+            isSpeech,
             () =>
             {
                 var waveFormat = new WaveFormat(buffer.SampleRate, buffer.BitsPerSample, buffer.Channels);
@@ -290,14 +290,8 @@ internal sealed class WasapiAudioPlayer : IDisposable
             activePlaybacks.TryAdd(handle, 0);
 
             using var registration = cancellationToken.Register(static state => ((ActivePlayback)state!).Stop(), handle);
-            if (Volatile.Read(ref disposed) != 0 || cancellationToken.IsCancellationRequested)
-            {
-                handle.Stop();
-                await Task.WhenAny(stopped.Task, Task.Delay(500)).ConfigureAwait(false);
-                return;
-            }
-
-            output.Play();
+            if (Volatile.Read(ref disposed) != 0) handle.Stop();
+            handle.Start(cancellationToken);
             await stopped.Task.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -345,13 +339,46 @@ internal sealed class WasapiAudioPlayer : IDisposable
         }
     }
 
+    internal sealed class PlaybackGate
+    {
+        private readonly object sync = new();
+        private bool stopping;
+        private bool started;
+
+        internal bool Start(CancellationToken token, Action play)
+        {
+            lock (sync)
+            {
+                if (stopping || token.IsCancellationRequested) return false;
+                play();
+                started = true;
+                return true;
+            }
+        }
+
+        internal bool Stop(out bool wasPlaying)
+        {
+            lock (sync)
+            {
+                wasPlaying = started;
+                if (stopping) return false;
+                stopping = true;
+                return true;
+            }
+        }
+    }
     private sealed class ActivePlayback(
         WasapiOut output,
         TaskCompletionSource<bool> stopped,
         bool isSpeech,
         long sequence)
     {
-        private int stopping;
+        private readonly PlaybackGate gate = new();
+
+        public void Start(CancellationToken token)
+        {
+            if (!gate.Start(token, output.Play)) stopped.TrySetResult(true);
+        }
 
         public bool IsSpeech { get; } = isSpeech;
         public long Sequence { get; } = sequence;
@@ -359,8 +386,10 @@ internal sealed class WasapiAudioPlayer : IDisposable
 
         public void Stop()
         {
-            if (Interlocked.Exchange(ref stopping, 1) != 0)
+            if (!gate.Stop(out var started)) return;
+            if (!started)
             {
+                stopped.TrySetResult(true);
                 return;
             }
 

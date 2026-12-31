@@ -7,6 +7,8 @@ public static partial class LegacyAssemblyRewriter
 {
     private static void ObserveTriggernometryDrawingPipeline(ModuleDefinition module)
     {
+        if (!HostPluginBridge.DrawingDiagnosticsEnabled) return;
+
         // This observer targets the verified 2.2 ABI; older versions retain their
         // original behavior rather than guessing the layout of action/context objects.
         if (module.GetType("Triggernometry.FFXIV.LogTranscribe.LogTranscriber") is null)

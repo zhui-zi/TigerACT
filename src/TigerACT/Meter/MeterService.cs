@@ -396,9 +396,17 @@ public sealed class MeterService
                 PartyGroup: combatant.PartyGroup,
                 PersonalDps: ResolvePersonalDps(combatant, damageDuration),
                 Rdps: ResolveRdps(combatant, damageDuration),
-                EncDps: ResolveEncounterDps(combatant, healingDuration),
-                ExtDps: ResolveExternalDps(combatant, healingDuration),
-                TakenPerSecond: combatant.TotalDamageTaken / healingDuration) { Member = combatant };
+                EncDps: ResolveEncounterDps(combatant, damageDuration),
+                ExtDps: ResolveExternalDps(combatant, damageDuration),
+                TakenPerSecond: combatant.TotalDamageTaken / healingDuration,
+                Adps: combatant.Adps > 0 ? combatant.Adps : combatant.TotalDamage / damageDuration,
+                Ndps: combatant.Ndps > 0 ? combatant.Ndps : combatant.TotalDamage / damageDuration,
+                RaidBuffGivenDamage: combatant.RaidBuffGivenDamage,
+                RaidBuffReceivedDamage: combatant.RaidBuffReceivedDamage,
+                ActiveTimeSeconds: combatant.ActiveTimeSeconds,
+                ActiveUptimePercent: combatant.ActiveUptimePercent,
+                EHps: combatant.EffectiveHealing / healingDuration,
+                RaidBuffBreakdown: combatant.RaidBuffBreakdown) { Member = combatant };
         });
 
         var mode = MeterSortModeOptions.Normalize(Settings.SortMode);
@@ -500,7 +508,15 @@ public sealed record CombatantRow(
     double Rdps = 0,
     double EncDps = 0,
     double ExtDps = 0,
-    double TakenPerSecond = 0)
+    double TakenPerSecond = 0,
+    double Adps = 0,
+    double Ndps = 0,
+    double RaidBuffGivenDamage = 0,
+    double RaidBuffReceivedDamage = 0,
+    double ActiveTimeSeconds = 0,
+    double ActiveUptimePercent = 0,
+    double EHps = 0,
+    IReadOnlyList<RaidBuffTransfer>? RaidBuffBreakdown = null)
 {
     internal Combatant? Member { get; init; }
 

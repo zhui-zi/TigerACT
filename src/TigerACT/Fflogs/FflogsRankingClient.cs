@@ -17,7 +17,10 @@ internal sealed class FflogsRankingClient(
 
     private const string CatalogQuery = """
         query EncounterCatalog($zoneId: Int!) {
-          worldData { zone(id: $zoneId) { id name frozen encounters { id name } } }
+          worldData {
+            zone(id: $zoneId) { id name frozen encounters { id name } }
+            zones { id name frozen partitions { id } difficulties { id } encounters { id name } }
+          }
         }
         """;
 
@@ -59,22 +62,39 @@ internal sealed class FflogsRankingClient(
     {
         var variables = new { zoneId = CurrentFflogsEncounterTable.ZoneId };
         using var result = await SendQueryAsync(CatalogQuery, variables, epoch, token).ConfigureAwait(false);
-        var zone = World(result).GetProperty("zone");
-        if (zone.ValueKind == JsonValueKind.Null || Flag(zone, "frozen"))
-            throw new InvalidDataException("Inactive FF Logs tier.");
-
-        var tier = zone.GetProperty("name").GetString() ?? CurrentFflogsEncounterTable.ZoneName;
+        var world = World(result);
         var catalog = new List<FflogsEncounterCatalogEntry>();
-        foreach (var item in zone.GetProperty("encounters").EnumerateArray())
+        var zones = world.TryGetProperty("zones", out var all) && all.ValueKind == JsonValueKind.Array
+            ? all.EnumerateArray().ToArray() : new[] { world.GetProperty("zone") };
+        foreach (var zone in zones)
         {
-            var id = item.GetProperty("id").GetInt32();
-            if (CurrentFflogsEncounterTable.IsSupportedEncounter(id))
-                catalog.Add(new(id, item.GetProperty("name").GetString() ?? "", tier, false));
+            if (zone.ValueKind != JsonValueKind.Object || Flag(zone, "frozen") ||
+                !zone.TryGetProperty("encounters", out var items) || items.ValueKind != JsonValueKind.Array) continue;
+            var tier = zone.GetProperty("name").GetString() ?? "";
+            static int[] Ids(JsonElement parent, string field) =>
+                parent.TryGetProperty(field, out var values) && values.ValueKind == JsonValueKind.Array
+                    ? values.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.Object)
+                        .Select(v => v.GetProperty("id").GetInt32()).ToArray() : [];
+            var partitions = Ids(zone, "partitions");
+            var difficulties = Ids(zone, "difficulties");
+            foreach (var item in items.EnumerateArray())
+            {
+                var id = item.GetProperty("id").GetInt32();
+                if (id <= 0) continue;
+                catalog.Add(new(id, item.GetProperty("name").GetString() ?? "", tier, false,
+                    partitions.Length > 0 ? partitions.Max() : null, difficulties.Length == 1 ? difficulties[0] : 0));
+            }
         }
         if (catalog.Count == 0) throw new InvalidDataException("No supported FF Logs encounters.");
         return catalog;
     }
 
+    internal sealed class UnrankedJobException : Exception;
+
+    internal static bool IsJobError(string? message)
+        => message?.Contains("unmapped class", StringComparison.OrdinalIgnoreCase) == true ||
+           message?.Contains("no rankings for this job", StringComparison.OrdinalIgnoreCase) == true ||
+           message?.Contains("unknown spec", StringComparison.OrdinalIgnoreCase) == true;
     internal async Task<FflogsRankingPage> PageAsync(RankingTarget target, int page, long epoch, CancellationToken token)
     {
         var variables = new
@@ -85,7 +105,7 @@ internal sealed class FflogsRankingClient(
             page,
             serverRegion = target.Scope.ServerRegion,
             partition = target.Scope.Partition,
-            metric = CurrentFflogsEncounterTable.RankingMetric,
+            metric = target.Scope.Metric,
         };
         using var result = await SendQueryAsync(RankingsQuery, variables, epoch, token).ConfigureAwait(false);
         var fight = World(result).GetProperty("encounter");
@@ -134,8 +154,14 @@ internal sealed class FflogsRankingClient(
             {
                 if (document.RootElement.TryGetProperty("errors", out var errors) && errors.ValueKind != JsonValueKind.Null &&
                     (errors.ValueKind != JsonValueKind.Array || errors.GetArrayLength() > 0))
-                    throw new FflogsRequestException(FflogsFailureKind.InvalidResponse,
-                        "FFLogs ranking API: HTTP 200 with GraphQL errors.");
+                {
+                    if (query == RankingsQuery && errors.ValueKind == JsonValueKind.Array &&
+                        errors.EnumerateArray().All(e => e.TryGetProperty("message", out var message) &&
+                            IsJobError(message.GetString())))
+                        throw new UnrankedJobException();
+                        throw new FflogsRequestException(FflogsFailureKind.InvalidResponse,
+                            "FFLogs ranking API: HTTP 200 with GraphQL errors.");
+                }
 
                 guard.Check(epoch);
                 await Task.Delay(150, token).ConfigureAwait(false);
@@ -147,6 +173,7 @@ internal sealed class FflogsRankingClient(
                 throw;
             }
         }
+        catch (UnrankedJobException) { throw; }
         catch (Exception e) when (e is not FflogsRequestSuppressedException &&
                                   !(e is OperationCanceledException && token.IsCancellationRequested))
         {

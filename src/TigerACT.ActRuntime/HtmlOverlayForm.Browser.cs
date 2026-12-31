@@ -70,57 +70,6 @@ internal sealed partial class HtmlOverlayForm
         }
     }
 
-    private void AcquireLoader()
-    {
-        if (loaderAcquired)
-        {
-            return;
-        }
-
-        lock (LoaderSync)
-        {
-            var fullPath = Path.GetFullPath(loaderPath);
-            if (loaderHandle == nint.Zero)
-            {
-                loaderHandle = NativeLibrary.Load(fullPath);
-                loadedLoaderPath = fullPath;
-            }
-            else if (!string.Equals(
-                         loadedLoaderPath,
-                         fullPath,
-                         StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(
-                    $"WebView2Loader.dll is already loaded from '{loadedLoaderPath}'.");
-            }
-
-            loaderUserCount++;
-            loaderAcquired = true;
-        }
-    }
-
-    private void ReleaseLoader()
-    {
-        if (!loaderAcquired)
-        {
-            return;
-        }
-
-        lock (LoaderSync)
-        {
-            loaderAcquired = false;
-            loaderUserCount = Math.Max(0, loaderUserCount - 1);
-            if (loaderUserCount != 0 || loaderHandle == nint.Zero)
-            {
-                return;
-            }
-
-            NativeLibrary.Free(loaderHandle);
-            loaderHandle = nint.Zero;
-            loadedLoaderPath = null;
-        }
-    }
-
     private void SetBrowserState(BrowserState state, string detail)
     {
         if (browserLifetime.IsClosing)
@@ -200,12 +149,12 @@ internal sealed partial class HtmlOverlayForm
                     loaderPath);
             }
 
-            AcquireLoader();
+            loader.Acquire(loaderPath);
             Directory.CreateDirectory(userDataDirectory);
             for (var attempt = 1; attempt <= MaximumWebViewInitializationAttempts; attempt++)
             {
                 Exception? retryFailure = null;
-                await WebViewInitializationGate.WaitAsync(cancellationToken);
+                await WebView2LoaderManager.WebViewInitializationGate.WaitAsync(cancellationToken);
                 try
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -229,7 +178,7 @@ internal sealed partial class HtmlOverlayForm
                 }
                 finally
                 {
-                    WebViewInitializationGate.Release();
+                    WebView2LoaderManager.WebViewInitializationGate.Release();
                 }
 
                 if (retryFailure is not null)

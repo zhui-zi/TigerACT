@@ -10,6 +10,7 @@ namespace TigerACT.Protocol;
 // One request byte per connection. The response is a length-prefixed UTF-8 JSON object.
 public static class McpLiveProtocol
 {
+    public const int ServerInstances = 4;
     public const byte Status = 1;
     public const byte AnonymousEncounter = 2;
     public const byte NamedEncounter = 3;
