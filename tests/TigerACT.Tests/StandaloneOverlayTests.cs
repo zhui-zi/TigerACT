@@ -59,6 +59,20 @@ internal static class StandaloneOverlayTests
                 update.Invoke(host, ["""{"viewportWidth":320,"viewportHeight":240,"rectangles":[]}"""]);
                 if (proxy.Region?.IsVisible(20, 20) != false)
                     throw new InvalidOperationException("The hidden page retained an input proxy region.");
+                var apply = typeof(HtmlOverlayForm).GetMethod("ApplyOverlaySettings", Private)!;
+                foreach (var clickThrough in new[] { true, false })
+                {
+                    settings.SetClickThrough(clickThrough);
+                    settings.SetEditing(true);
+                    settings.IsUserHidden = true;
+                    apply.Invoke(host, null);
+                    if (!first.Enabled || proxy.Region != null || owner.Visible)
+                        throw new InvalidOperationException("Layout editing did not enable mouse input.");
+                    settings.SetEditing(false);
+                    apply.Invoke(host, null);
+                    if (first.Enabled == clickThrough || settings.IsClickThrough != clickThrough || owner.Visible)
+                        throw new InvalidOperationException("Standalone editing changed the saved click-through preference.");
+                }
                 Report("GpuProcessExited");
                 if (Field("browserState")?.ToString() != "Loaded")
                     throw new InvalidOperationException("A GPU restart interrupted the page.");

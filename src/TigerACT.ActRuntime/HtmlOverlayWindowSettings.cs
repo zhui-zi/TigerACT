@@ -35,6 +35,9 @@ public sealed class HtmlOverlayWindowSettings
 
     public bool IsClickThrough { get; set; } = true;
 
+    // Placement accepts mouse input without changing the saved preference.
+    internal bool IsClickThroughActive => IsClickThrough && !IsEditing;
+
     public bool IsLocked { get; set; } = true;
 
     public bool AutoHideOutOfCombat { get; set; }
@@ -104,21 +107,13 @@ public sealed class HtmlOverlayWindowSettings
     {
         IsEditing = editing;
         if (editing) IsUserHidden = false;
-
-        // Editing is temporary: finishing must restore both passive overlay settings
-        // so the window cannot keep intercepting game input or resemble an editor.
-        IsClickThrough = !editing;
         IsLocked = !editing;
     }
 
     public void SetClickThrough(bool clickThrough)
     {
         IsClickThrough = clickThrough;
-        if (clickThrough)
-        {
-            // An input-transparent window cannot also expose native edit gestures.
-            IsEditing = false;
-        }
+        if (clickThrough && IsEditing) SetEditing(false);
     }
 
     public void SetLocked(bool locked)

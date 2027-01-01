@@ -7,6 +7,57 @@ namespace TigerACT.UnitTests.Overlay;
 [Trait("Group", "runtime")]
 public sealed class HtmlOverlayInputTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ClosingAndFinishingLayoutKeepTheSavedClickThroughChoice(bool clickThrough)
+    {
+        var settings = new HtmlOverlayWindowSettings();
+        settings.SetClickThrough(clickThrough);
+        settings.SetEditing(false);
+        Assert.Equal(clickThrough, settings.IsClickThrough);
+
+        settings.SetEditing(true);
+        settings.SetEditing(true);
+        Assert.True(settings.IsEditing);
+        Assert.False(settings.IsLocked);
+        Assert.False(settings.IsClickThroughActive);
+        Assert.Equal(clickThrough, settings.IsClickThrough);
+        var saved = Newtonsoft.Json.JsonConvert.SerializeObject(settings);
+        var restored = Newtonsoft.Json.JsonConvert.DeserializeObject<HtmlOverlayWindowSettings>(saved)!;
+        Assert.False(restored.IsEditing);
+        Assert.Equal(clickThrough, restored.IsClickThrough);
+
+        settings.SetEditing(false);
+        settings.SetEditing(false);
+        Assert.True(settings.IsLocked);
+        Assert.Equal(clickThrough, settings.IsClickThrough);
+        Assert.Equal(clickThrough, settings.IsClickThroughActive);
+    }
+
+    [Fact]
+    public void AnExplicitChoiceDuringEditingSurvivesLockingAndReload()
+    {
+        var settings = new HtmlOverlayWindowSettings();
+        Assert.True(settings.IsClickThrough);
+        settings.SetEditing(true);
+        settings.SetClickThrough(false);
+        settings.SetEditing(false);
+        var saved = System.Text.Json.JsonSerializer.Serialize(settings);
+        var restored = System.Text.Json.JsonSerializer.Deserialize<HtmlOverlayWindowSettings>(saved)!;
+        Assert.False(restored.IsClickThrough);
+        Assert.True(restored.IsLocked);
+
+        restored.SetEditing(true);
+        restored.SetClickThrough(true);
+        Assert.False(restored.IsEditing);
+        Assert.True(restored.IsLocked);
+        Assert.True(restored.IsClickThrough);
+        restored.SetClickThrough(false);
+        restored.ResetRegistration();
+        Assert.True(restored.IsClickThrough);
+    }
+
     [Fact]
     public void HitRegionsClipBeforeScalingAndPadOutwardWithoutEscapingTheWindow()
     {

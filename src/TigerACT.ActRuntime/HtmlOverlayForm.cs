@@ -1576,7 +1576,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
 
         inputProxy.Bounds = form.Bounds;
         ApplyInputProxyRegion();
-        if (!form.Visible || settings.IsClickThrough ||
+        if (!form.Visible || settings.IsClickThroughActive ||
             !settings.IsEditing && browserState != BrowserState.Loaded)
         {
             inputProxy.Hide();
@@ -1664,7 +1664,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
 
     private async void OnInputProxyMouseClick(object? sender, MouseEventArgs args)
     {
-        if (args.Button is not (MouseButtons.Left or MouseButtons.Right) || settings?.IsClickThrough != false ||
+        if (args.Button is not (MouseButtons.Left or MouseButtons.Right) || settings?.IsClickThroughActive != false ||
             inputProxy is null || webView?.CoreWebView2 is not { } core ||
             interaction != OverlayInteraction.None)
         {
@@ -1727,7 +1727,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
 
     private async void OnInputProxyMouseWheel(object? sender, MouseEventArgs args)
     {
-        if (settings?.IsClickThrough != false || inputProxy is null ||
+        if (settings?.IsClickThroughActive != false || inputProxy is null ||
             webView?.CoreWebView2 is not { } core || interaction != OverlayInteraction.None)
         {
             return;
@@ -2002,7 +2002,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
                 savedLeft = settings.Left;
                 savedTop = settings.Top;
                 zoomFactor = settings.ZoomFactor;
-                isClickThrough = settings.IsClickThrough;
+                isClickThrough = settings.IsClickThroughActive;
                 isEditing = settings.IsEditing;
                 displayTitle = ResolveDisplayTitle();
             }

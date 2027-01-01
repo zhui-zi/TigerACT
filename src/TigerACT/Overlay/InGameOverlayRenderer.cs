@@ -122,7 +122,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
         var isOverlay = host.IsOverlayMode;
         var isEditing = isOverlay && settings?.IsEditing == true;
         var isLocked = isOverlay && settings?.IsLocked == true && !isEditing;
-        var isClickThrough = isOverlay && settings?.IsClickThrough == true && !isEditing;
+        var isClickThrough = isOverlay && settings?.IsClickThroughActive == true;
         var showHeader = !isOverlay || isEditing;
         var headerHeight = isOverlay ? EditHeaderHeight : UtilityHeaderHeight;
 

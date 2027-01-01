@@ -74,7 +74,7 @@ internal sealed class NativeCactbotOverlayRenderer
         var isEditing = settings.IsEditing;
         var isLocked = settings.IsLocked && !isEditing;
         var isInteractiveLayout = isEditing || !isLocked;
-        var isClickThrough = settings.IsClickThrough && !isEditing;
+        var isClickThrough = settings.IsClickThroughActive;
         var startEditing = isInteractiveLayout && activeEditors.Add(settings);
         if (!isInteractiveLayout)
         {

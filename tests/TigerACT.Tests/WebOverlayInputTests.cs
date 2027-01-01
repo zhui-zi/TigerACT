@@ -116,6 +116,14 @@ internal static class WebOverlayInputTests
         buttons.Clear();
         if (Draw(30, 20, true) || Draw(30, 20, false) || buttons.Count != 0)
             throw new Exception("Full click-through kept a web control active.");
+        settings.SetEditing(true);
+        Draw(320, 300);
+        if (!Draw(320, 300) || !settings.IsClickThrough)
+            throw new Exception("Layout editing did not temporarily override full click-through.");
+        settings.SetEditing(false);
+        Draw(30, 20);
+        if (Draw(30, 20) || !settings.IsClickThrough)
+            throw new Exception("Leaving layout editing lost full click-through.");
         settings.SetClickThrough(false);
         Draw(30, 20);
         if (!Draw(30, 20)) throw new Exception("Disabling click-through did not restore controls.");
@@ -135,6 +143,10 @@ internal static class WebOverlayInputTests
         Draw(320, 300);
         if (!Draw(320, 300) || buttons.Count != 0)
             throw new Exception("An empty page prevented layout editing.");
+        settings.SetEditing(false);
+        Draw(320, 300);
+        if (Draw(320, 300) || settings.IsClickThrough)
+            throw new Exception("Finishing layout editing lost the interactive overlay preference.");
         io.AddMousePosEvent(-1, -1);
         Console.WriteLine("PASS  Native web input, blank clicks, drag release, wheel, click-through and editing");
     }

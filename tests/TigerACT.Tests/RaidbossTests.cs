@@ -308,6 +308,19 @@ internal static class RaidbossTests
                 customSettings.SetClickThrough(false);
                 browser.ApplySettings();
                 await WaitForRegions(1);
+                customSettings.SetEditing(true);
+                browser.ApplySettings();
+                await WaitForRegions(null);
+                customSettings.SetEditing(false);
+                browser.ApplySettings();
+                if (customSettings.IsClickThrough) throw new Exception("Layout editing reset click-through.");
+                await WaitForRegions(1);
+                if (!runtime.HideHtmlOverlay(customKey) || customSettings.IsClickThrough)
+                    throw new Exception("Closing the web overlay reset click-through.");
+                await WaitForRegions(null);
+                if (!runtime.ShowHtmlOverlay(customKey) || customSettings.IsClickThrough)
+                    throw new Exception("Reopening the web overlay reset click-through.");
+                await WaitForRegions(1);
                 var x = browser.ViewportWidth * 0.2f;
                 var y = browser.ViewportHeight * 0.2f;
                 browser.ForwardMouseButton(true, 0, x, y, 1, 1);
@@ -356,8 +369,11 @@ internal static class RaidbossTests
                 if (browser.Status != OffscreenOverlayStatus.Ready) throw new Exception("Reload did not restore WebView2");
                 reopened.Abort();
                 await runtime.DeleteHtmlOverlayAsync(customKey).WaitAsync(token);
+                if (customSettings.IsClickThrough)
+                    throw new Exception("Disposing the browser reset the saved click-through preference.");
                 if (customHost.IsShown || !customHost.ShutdownCompletion.IsCompletedSuccessfully)
                     throw new Exception("Custom HTML overlay survived deletion");
+                Console.WriteLine("PASS  Web overlay click-through survives editing, close, reopen and disposal");
                 Console.WriteLine("PASS  Custom WebView2 repaints, OVERLAY_WS auto-detection, crash recovery and async deletion");
             }
             finally
