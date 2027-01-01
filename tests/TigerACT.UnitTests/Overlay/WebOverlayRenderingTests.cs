@@ -1,12 +1,79 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Numerics;
+using System.Text.Json;
 using TigerACT.ActRuntime;
+using TigerACT.Overlay;
 
 namespace TigerACT.UnitTests.Overlay;
 
 [Trait("Group", "runtime")]
 public sealed class WebOverlayRenderingTests
 {
+    [Fact]
+    public void LateExpandedFrameCannotReplaceCollapsedOrHiddenContent()
+    {
+        double latest = 0;
+        string? Read(string data, double timestamp) => OffscreenHtmlOverlayHost.ReadScreencastData(
+            JsonSerializer.SerializeToElement(new { data, metadata = new { timestamp } }), ref latest);
+        Assert.Equal("collapsed", Read("collapsed", 100.932));
+        Assert.Null(Read("expanded", 100.914));
+        Assert.Null(Read("expanded", 100.920));
+        Assert.Equal("hidden", Read("hidden", 101));
+        Assert.Null(Read("collapsed", 100.998));
+        Assert.Equal("no-time", OffscreenHtmlOverlayHost.ReadScreencastData(
+            JsonSerializer.SerializeToElement(new { data = "no-time" }), ref latest));
+        Assert.Equal("restored", Read("restored", 102));
+    }
+
+    [Fact]
+    public void PointerRegionsIntersectAlphaAndExcludeDpiPadding()
+    {
+        var hit = new WebOverlayHitTest();
+        var pixels = new byte[11 * 7 * 4];
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i] = 255;
+            if (i / 4 % 11 != 5) pixels[i + 3] = 128;
+        }
+        var frame = new OffscreenFrameSnapshot(pixels, 11, 7, 1);
+        var visible = new Size(10, 6);
+        var region = new HtmlOverlayInput.BrowserInputRegion(new SizeF(5, 3), [new(1, 1, 4, 2)]);
+        Assert.Equal([new Rectangle(2, 2, 3, 4), new Rectangle(6, 2, 4, 4)],
+            hit.GetAreas(frame, visible, region, Vector2.Zero).ToArray());
+        Assert.True(hit.GetAreas(frame, visible, region with { Rectangles = [] }, Vector2.Zero).IsEmpty);
+        Assert.Equal(2, hit.GetAreas(frame, visible, region, Vector2.Zero).Length);
+        var empty = frame with { FrameId = 2, RgbaPixels = new byte[pixels.Length] };
+        Assert.True(hit.GetAreas(empty, visible, region, Vector2.Zero).IsEmpty);
+        Assert.True(hit.GetAreas(default, visible, null, Vector2.Zero).IsEmpty);
+        Assert.True(hit.GetAreas(frame, new Size(12, 8), region, Vector2.Zero).IsEmpty);
+    }
+
+    [Fact]
+    public void FragmentedCanvasKeepsExactCoverageAroundThePointer()
+    {
+        var hit = new WebOverlayHitTest();
+        var pixels = new byte[128 * 128 * 4];
+        for (var i = 0; i < 128 * 128; i++)
+            if ((i % 128 + i / 128) % 2 == 0) pixels[i * 4 + 3] = 255;
+        var frame = new OffscreenFrameSnapshot(pixels, 128, 128, 1);
+        var visible = new Size(128, 128);
+        var region = new HtmlOverlayInput.BrowserInputRegion(visible, [new(0, 0, 100, 128)]);
+        foreach (var point in new[] { new Point(0, 0), new Point(63, 61), new Point(100, 100), new Point(98, 127) })
+        {
+            var areas = hit.GetAreas(frame, visible, region, new(point.X, point.Y)).ToArray();
+            Assert.True(areas.Length <= 96);
+            Assert.Equal(point.X < 100 && (point.X + point.Y) % 2 == 0, areas.Any(area => area.Contains(point)));
+            Assert.All(areas, area =>
+            {
+                Assert.Equal(new Size(1, 1), area.Size);
+                Assert.True(area.Left < 100 && (area.Left + area.Top) % 2 == 0);
+            });
+        }
+        Assert.True(hit.GetAreas(frame, visible, region, new(float.NaN, 0)).IsEmpty);
+        Assert.True(hit.GetAreas(frame, visible, region, new(128, 64)).IsEmpty);
+    }
+
     [Theory]
     [InlineData(683, 684, 1.5)]
     [InlineData(731, 732, 1.5)]
@@ -41,6 +108,13 @@ public sealed class WebOverlayRenderingTests
 
         Assert.Equal(682 / (dpi * 1.25), x, 6);
         Assert.Equal(730 / (dpi * 1.25), y, 6);
+    }
+
+    [Fact]
+    public void LeavingAControlClearsHoverWithoutMovingDragsToTheOppositeEdge()
+    {
+        Assert.Equal((-1d, -1d), OffscreenHtmlOverlayHost.MapPhysicalToCssPoint(-1, -1, 600, 400, 0, 0, 2, 2.5));
+        Assert.Equal((120d, 20d), OffscreenHtmlOverlayHost.MapPhysicalToCssPoint(650, 100, 600, 400, 0, 0, 2, 2.5));
     }
 
     [Theory]

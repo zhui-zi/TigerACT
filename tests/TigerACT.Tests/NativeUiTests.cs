@@ -106,6 +106,7 @@ internal static class NativeUiTests
             var raster = SetupFonts();
             var output = Environment.GetEnvironmentVariable("TIGERACT_UI_OUTPUT");
             if (output != null) Directory.CreateDirectory(output);
+            WebOverlayInputTests.Run();
             var config = new PluginConfiguration { EnableParsing = false, AutoStartParser = false };
             var services = new UiFixtureServices(new DirectoryInfo(root), config);
             using var game = Environment.GetEnvironmentVariable("TIGERACT_TEST_SQPACK") is { Length: > 0 } sqpack

@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dalamud.Plugin.Services;
@@ -230,7 +231,17 @@ internal static class RaidbossTests
                       if (match) {
                         const ws = new WebSocket(decodeURIComponent(match[1]));
                         ws.onopen = () => { document.getElementById('status').textContent = 'Connected'; };
-                        ws.onmessage = e => { document.body.style.background = e.data; };
+                        ws.onmessage = e => {
+                          if (e.data !== 'compact') {
+                            document.body.style.background = e.data;
+                            return;
+                          }
+                          document.documentElement.style.pointerEvents = 'none';
+                          document.body.style.background = 'transparent';
+                          document.body.innerHTML = '<canvas style="position:fixed;inset:0;width:100%;height:100%;background:#456"></canvas>' +
+                            '<button style="pointer-events:auto;position:fixed;left:10vw;top:10vh;width:20vw;height:20vh">Test</button>';
+                          document.querySelector('button').onclick = () => document.body.replaceChildren();
+                        };
                       }
                     </script></body></html>
                     """);
@@ -238,6 +249,7 @@ internal static class RaidbossTests
                 customSettings.DisplayName = "测试自定义悬浮窗";
                 customSettings.SourceUrl = customHtml;
                 customSettings.ConnectionMode = OverlayConnectionMode.Auto;
+                customSettings.SetClickThrough(false);
                 if (!runtime.ShowHtmlOverlay(customKey))
                     throw new Exception("Custom HTML overlay failed to open");
                 runtime.CopyActiveNativeOverlays(windows, true);
@@ -270,6 +282,56 @@ internal static class RaidbossTests
                         await Task.Delay(30, token);
                     }
                 }
+                async Task WaitForRegions(int? count, HtmlOverlayInput.BrowserInputRegion? previous = null)
+                {
+                    var until = Environment.TickCount64 + 5000;
+                    while (browser.InputRegion?.Rectangles.Length != count ||
+                        (previous is not null && ReferenceEquals(previous, browser.InputRegion)))
+                    {
+                        if (Environment.TickCount64 >= until)
+                            throw new Exception($"Expected {count} web input regions, got {browser.InputRegion?.Rectangles.Length}.");
+                        await Task.Delay(25, token);
+                    }
+                }
+                await WaitForRegions(1);
+                var expanded = browser.InputRegion;
+                await customSocket.SendAsync("compact"u8.ToArray(), WebSocketMessageType.Text, true, token);
+                await WaitForRegions(1, expanded);
+                var region = browser.InputRegion!;
+                var control = region.Rectangles.Single();
+                if (!control.Contains(region.ViewportSize.Width * 0.2f, region.ViewportSize.Height * 0.2f) ||
+                    control.Contains(region.ViewportSize.Width * 0.5f, region.ViewportSize.Height * 0.5f))
+                    throw new Exception($"Unexpected input area {control} in {region.ViewportSize}.");
+                customSettings.SetClickThrough(true);
+                browser.ApplySettings();
+                await WaitForRegions(null);
+                customSettings.SetClickThrough(false);
+                browser.ApplySettings();
+                await WaitForRegions(1);
+                var x = browser.ViewportWidth * 0.2f;
+                var y = browser.ViewportHeight * 0.2f;
+                browser.ForwardMouseButton(true, 0, x, y, 1, 1);
+                browser.ForwardMouseButton(false, 0, x, y, 1, 0);
+                await WaitForRegions(0);
+                async Task WaitForPaint(bool empty)
+                {
+                    var until = Environment.TickCount64 + 5000;
+                    while (true)
+                    {
+                        using (var lease = browser.Frames.Acquire(0))
+                        {
+                            if (lease != null && MemoryMarshal.Cast<byte, uint>(lease.Frame.RgbaPixels)
+                                    .ContainsAnyExceptInRange(0u, 0x00ffffffu) != empty) return;
+                        }
+                        if (Environment.TickCount64 >= until) throw new Exception($"Stale web frame, expected empty={empty}.");
+                        await Task.Delay(25, token);
+                    }
+                }
+                await WaitForPaint(true);
+                await customSocket.SendAsync("compact"u8.ToArray(), WebSocketMessageType.Text, true, token);
+                await WaitForRegions(1);
+                await WaitForPaint(false);
+                Console.WriteLine("PASS  WebView2 CSS input regions, click-through toggle, hide on click and restore");
                 customSocket.Abort();
                 if (browser.Frames.TargetFps != 15 || !browser.TryGetLatestFrame(out var beforeExit))
                     throw new Exception("Could not apply the live capture policy");
@@ -285,7 +347,8 @@ internal static class RaidbossTests
                     catch (Exception ex) { exited.TrySetException(ex); }
                 })]);
                 await exited.Task.WaitAsync(token);
-                if (browser.Status != OffscreenOverlayStatus.Error || browser.TryGetLatestFrame(out _) || !browser.Reload())
+                if (browser.Status != OffscreenOverlayStatus.Error || browser.InputRegion is not null ||
+                    browser.TryGetLatestFrame(out _) || !browser.Reload())
                     throw new Exception("Stale browser survived exit or reload was not accepted");
                 using var reopened = (await (await listener.GetContextAsync().WaitAsync(token)).AcceptWebSocketAsync(null)).WebSocket;
                 while (!browser.TryGetLatestFrame(out var restored) || restored.FrameId <= beforeExit.FrameId)

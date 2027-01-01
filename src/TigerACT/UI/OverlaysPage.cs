@@ -493,7 +493,7 @@ public sealed partial class Plugin
                     settings.SetClickThrough(v);
                     actRuntime.ApplyOverlayWindowSettings(key);
                 });
-                Hint("开启后点击穿透到游戏；关闭后可直接点击悬浮窗内的按钮和设置菜单。");
+                Hint("开启后，整个悬浮窗都可点穿。关闭后，仍可透过空白处点击游戏，也能操作网页按钮和菜单。");
 
                 ImGui.TableNextColumn();
                 Check("临时隐藏画面", settings.IsUserHidden, v =>

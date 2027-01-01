@@ -288,6 +288,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private double appliedZoomFactor = 1.0;
     private double screencastDeviceWidth;
     private double screencastDeviceHeight;
+    private double lastScreencastTimestamp;
     private long lastResizeAppliedTick;
     private int resizeScheduled;
 
@@ -295,6 +296,10 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
     private volatile string statusDetail = string.Empty;
 
     internal OffscreenFrameStream Frames { get; } = new();
+    private volatile HtmlOverlayInput.BrowserInputRegion? inputRegion;
+    private bool documentReady;
+    private bool trackingInputRegions;
+    internal HtmlOverlayInput.BrowserInputRegion? InputRegion => inputRegion;
 
     private NativeCactbotSnapshot latestCactbotSnapshot = NativeCactbotSnapshot.Empty;
     private long cactbotVersion;
@@ -707,12 +712,14 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         var scale = Math.Clamp(rasterizationScale, 0.5, 4.0);
         double MapAxis(double position, double viewport, double device)
         {
+            // Keep mouse-leave events outside the page, including at high zoom.
+            if (position < 0) return -1;
             viewport = Math.Max(1.0, viewport);
             // CDP reports device-independent dimensions before page zoom.
             var visible = device > 1.0
                 ? device * VisibleFrameFraction(viewport, device * scale, scale)
                 : viewport / scale;
-            return Math.Clamp(position / viewport, 0.0, 1.0) * visible / zoom;
+            return Math.Min(position / viewport, 1.0) * visible / zoom;
         }
 
         return (MapAxis(physicalX, physicalWidth, deviceWidth), MapAxis(physicalY, physicalHeight, deviceHeight));
@@ -1062,6 +1069,14 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
                 await coreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     OffscreenSelectPopupScript).ConfigureAwait(true);
 
+                if (overlayMode)
+                {
+                    coreWebView2.ContentLoading += OnContentLoading;
+                    coreWebView2.DOMContentLoaded += OnDomReady;
+                    await coreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                        "window.__tigerActInputRegionsEnabled = false;\n" + HtmlOverlayForm.OverlayInputRegionScript).ConfigureAwait(true);
+                }
+
                 if (webSocketConnected is not null)
                 {
                     await coreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
@@ -1239,6 +1254,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         }
 
         var shouldCapture = !IsSuppressedOrHidden && captureVisuals;
+        UpdateInputRegions(target, shouldCapture);
         if (shouldCapture == screencastActive)
         {
             return;
@@ -1247,6 +1263,7 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         screencastActive = shouldCapture;
         if (shouldCapture)
         {
+            lastScreencastTimestamp = 0;
             // Explicit maxWidth/maxHeight prevents Chromium from downscaling HiDPI/4K frames.
             _ = DispatchCdpFireAndForgetAsync(
                 target,
@@ -1265,6 +1282,19 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         }
     }
 
+    internal static string? ReadScreencastData(JsonElement frame, ref double latestTimestamp)
+    {
+        // A large PNG can arrive after the smaller frame that hid or collapsed the overlay.
+        if (frame.TryGetProperty("metadata", out var metadata) &&
+            metadata.TryGetProperty("timestamp", out var value) && value.TryGetDouble(out var timestamp) &&
+            double.IsFinite(timestamp) && timestamp > 0)
+        {
+            if (timestamp < latestTimestamp) return null;
+            latestTimestamp = timestamp;
+        }
+        return frame.GetProperty("data").GetString();
+    }
+
     private void OnScreencastFrameReceived(object? sender, CoreWebView2DevToolsProtocolEventReceivedEventArgs e)
     {
         var target = coreWebView2;
@@ -1279,8 +1309,8 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         {
             using var doc = JsonDocument.Parse(e.ParameterObjectAsJson);
             sessionId = doc.RootElement.GetProperty("sessionId").GetInt32();
-            base64Data = doc.RootElement.GetProperty("data").GetString();
-            if (doc.RootElement.TryGetProperty("metadata", out var meta))
+            base64Data = ReadScreencastData(doc.RootElement, ref lastScreencastTimestamp);
+            if (base64Data != null && doc.RootElement.TryGetProperty("metadata", out var meta))
             {
                 if (meta.TryGetProperty("deviceWidth", out var dw) && dw.TryGetDouble(out var devW) && devW > 1)
                 {
@@ -1347,6 +1377,32 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         }
     }
 
+    private void OnContentLoading(object? sender, CoreWebView2ContentLoadingEventArgs e)
+    {
+        if (!ReferenceEquals(sender, coreWebView2)) return;
+        documentReady = false;
+        trackingInputRegions = false;
+        inputRegion = null;
+    }
+
+    private void OnDomReady(object? sender, CoreWebView2DOMContentLoadedEventArgs e)
+    {
+        if (disposing || sender is not CoreWebView2 target || !ReferenceEquals(target, coreWebView2)) return;
+        documentReady = true;
+        UpdateInputRegions(target, screencastActive);
+    }
+
+    private void UpdateInputRegions(CoreWebView2 target, bool capturing)
+    {
+        if (!overlayMode || !documentReady) return;
+        var enabled = capturing && settings?.IsClickThrough != true && settings?.IsEditing != true;
+        if (trackingInputRegions == enabled) return;
+        trackingInputRegions = enabled;
+        if (!enabled) inputRegion = null;
+        var script = enabled ? "window.__tigerActSetInputRegions?.(true)" : "window.__tigerActSetInputRegions?.(false)";
+        _ = target.ExecuteScriptAsync(script).ContinueWith(static _ => { }, TaskScheduler.Default);
+    }
+
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         string? message;
@@ -1361,6 +1417,25 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
 
         if (string.IsNullOrEmpty(message))
         {
+            return;
+        }
+
+        if (message.StartsWith(HtmlOverlayForm.InputRegionMessagePrefix, StringComparison.Ordinal))
+        {
+            var offset = HtmlOverlayForm.InputRegionMessagePrefix.Length;
+            if (!trackingInputRegions || !ReferenceEquals(sender, coreWebView2) ||
+                message.Length - offset > HtmlOverlayInput.MaximumInputRegionLength) return;
+            try
+            {
+                if (HtmlOverlayInput.ParseRegion(message[offset..]) is not { } region) return;
+                var previous = inputRegion;
+                inputRegion = region;
+                // WebView2 can defer the final repaint of an otherwise idle page.
+                if (previous != null && previous.Rectangles.Length != region.Rectangles.Length &&
+                    coreWebView2 is { } target)
+                    _ = CaptureSeedFrameAsync(target, region);
+            }
+            catch (JsonException) { }
             return;
         }
 
@@ -1434,16 +1509,19 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         }
     }
 
-    private async Task CaptureSeedFrameAsync(CoreWebView2 target)
+    private async Task CaptureSeedFrameAsync(CoreWebView2 target, HtmlOverlayInput.BrowserInputRegion? transition = null)
     {
         try
         {
             var baseline = Frames.Revision;
-            await Task.Delay(60).ConfigureAwait(true);
-            if (disposing || !screencastActive || !ReferenceEquals(coreWebView2, target) || Frames.Revision != baseline)
+            await Task.Delay(transition == null ? 60 : 120).ConfigureAwait(true);
+            if (disposing || !screencastActive || !ReferenceEquals(coreWebView2, target)) return;
+            if (transition != null)
             {
-                return;
+                if (!ReferenceEquals(transition, inputRegion)) return;
+                baseline = Frames.Revision;
             }
+            else if (Frames.Revision != baseline) return;
 
             var response = await target.CallDevToolsProtocolMethodAsync(
                 "Page.captureScreenshot",
@@ -1518,6 +1596,9 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
         coreWebView2 = null;
         controller = null;
         environment = null;
+        documentReady = false;
+        trackingInputRegions = false;
+        inputRegion = null;
         Frames.Reset();
         Volatile.Write(ref latestCactbotSnapshot, NativeCactbotSnapshot.Empty);
         try
@@ -1527,6 +1608,8 @@ public sealed class OffscreenHtmlOverlayHost : IHtmlOverlayHost
             {
                 web.ProcessFailed -= OnProcessFailed;
                 web.WebMessageReceived -= OnWebMessageReceived;
+                web.ContentLoading -= OnContentLoading;
+                web.DOMContentLoaded -= OnDomReady;
                 web.ScriptDialogOpening -= OnScriptDialogOpening;
                 web.NavigationCompleted -= OnNavigationCompleted;
             }

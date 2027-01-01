@@ -156,7 +156,8 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
         if (isOverlay && !isEditing)
         {
-            flags |= ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav;
+            // The texture itself never owns the mouse. Only its input children do.
+            flags |= ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoInputs;
         }
 
         if (isLocked)
@@ -166,7 +167,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
         if (isClickThrough)
         {
-            flags |= ImGuiWindowFlags.NoInputs | ImGuiWindowFlags.NoBringToFrontOnFocus;
+            flags |= ImGuiWindowFlags.NoBringToFrontOnFocus;
         }
 
         var headerToggled = !lastShowHeaderState.TryGetValue(host, out var prevShowHeader) || prevShowHeader != showHeader;
@@ -227,9 +228,20 @@ internal sealed class InGameOverlayRenderer : IDisposable
                     PersistBoundsIfChanged(settings, showHeader ? headerHeight : 0f);
                 }
 
-                var wrap = SyncTexture(host);
+                var interactive = !isClickThrough && !isEditing;
+                var browser = host as OffscreenHtmlOverlayHost;
+                var inputRegion = browser?.InputRegion;
+                var hitTestOverlay = isOverlay && interactive && (browser is null || inputRegion is not null);
+                textures.TryGetValue(host, out var previous);
+                using var lease = browser?.Frames.Acquire(hitTestOverlay ? 0 : previous?.FrameId ?? 0);
+                var frame = lease?.Frame ?? default;
+                if (browser is null && !host.TryGetLatestFrame(out frame)) frame = default;
+                var wrap = SyncTexture(host, previous, frame);
                 var draw = ImGui.GetWindowDrawList();
-                var contentMax = contentOrigin + new Vector2(targetWidth, targetHeight);
+                var size = new Vector2(targetWidth, targetHeight);
+                var contentMax = contentOrigin + size;
+                var hovered = false;
+                var active = false;
 
                 if (wrap is not null)
                 {
@@ -237,17 +249,32 @@ internal sealed class InGameOverlayRenderer : IDisposable
                         (float)OffscreenHtmlOverlayHost.VisibleFrameFraction(host.ViewportWidth, wrap.Width, uiScale),
                         (float)OffscreenHtmlOverlayHost.VisibleFrameFraction(host.ViewportHeight, wrap.Height, uiScale));
                     draw.AddImage(wrap.Handle, contentOrigin, contentMax, Vector2.Zero, uvMax);
+                    if (hitTestOverlay && textures.TryGetValue(host, out var slot) &&
+                        slot.FrameId == frame.FrameId && frame.Width > 0)
+                    {
+                        var visible = new System.Drawing.Size((int)MathF.Round(frame.Width * uvMax.X),
+                            (int)MathF.Round(frame.Height * uvMax.Y));
+                        var scale = size / new Vector2(visible.Width, visible.Height);
+                        var pointer = (ImGui.GetIO().MousePos - contentOrigin) / scale;
+                        var hitTest = slot.HitTest ??= new WebOverlayHitTest();
+                        var areas = hitTest.GetAreas(frame, visible, inputRegion, pointer);
+                        (hovered, active) = DrawInputAreas(areas, contentOrigin, scale);
+                    }
                 }
                 else if (showHeader || host.Status == OffscreenOverlayStatus.Error)
                 {
                     DrawStatusPlaceholder(draw, host, contentOrigin, contentMax);
                 }
 
-                // Forward interactive mouse/keyboard/IME input when not click-through and not in layout edit mode.
-                if (!isClickThrough && !isEditing)
+                if (!isOverlay)
                 {
-                    DrawInteractiveInputSurface(host, contentOrigin, new Vector2(targetWidth, targetHeight));
+                    ImGui.SetCursorScreenPos(contentOrigin);
+                    (hovered, active) = DrawInputButton(size);
                 }
+                if (interactive)
+                    ForwardInput(host, contentOrigin, size, hovered, active);
+                else
+                    CancelInput(host);
             }
         }
         finally
@@ -369,24 +396,45 @@ internal sealed class InGameOverlayRenderer : IDisposable
         draw.PopClipRect();
     }
 
-    private void DrawInteractiveInputSurface(
-        IHtmlOverlayHost host,
-        Vector2 origin,
-        Vector2 size)
+    private static (bool Hovered, bool Active) DrawInputAreas(
+        ReadOnlySpan<System.Drawing.Rectangle> areas, Vector2 origin, Vector2 scale)
     {
-        if (size.X <= 0 || size.Y <= 0)
+        const ImGuiWindowFlags flags = ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove |
+            ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse |
+            ImGuiWindowFlags.NoFocusOnAppearing;
+        var hovered = false;
+        var active = false;
+        for (var i = 0; i < areas.Length; i++)
         {
-            return;
+            var area = areas[i];
+            var min = Vector2.Round(new Vector2(area.Left, area.Top) * scale);
+            var max = Vector2.Round(new Vector2(area.Right, area.Bottom) * scale);
+            if (max.X <= min.X || max.Y <= min.Y) continue;
+            ImGui.SetCursorScreenPos(origin + min);
+            var open = ImGui.BeginChild((uint)i + 1, max - min, false, flags);
+            try
+            {
+                if (!open) continue;
+                var button = DrawInputButton(max - min);
+                hovered |= button.Hovered;
+                active |= button.Active;
+            }
+            finally { ImGui.EndChild(); }
         }
+        return (hovered, active);
+    }
 
-        ImGui.SetCursorScreenPos(origin);
+    private static (bool Hovered, bool Active) DrawInputButton(Vector2 size)
+    {
         ImGui.InvisibleButton(
-            $"###native-web-surface-{host.OverlayTitle}",
+            "##native-web-surface",
             size,
             ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight | ImGuiButtonFlags.MouseButtonMiddle);
+        return (ImGui.IsItemHovered(), ImGui.IsItemActive());
+    }
 
-        var hovered = ImGui.IsItemHovered();
-        var active = ImGui.IsItemActive();
+    private void ForwardInput(IHtmlOverlayHost host, Vector2 origin, Vector2 size, bool hovered, bool active)
+    {
         var windowFocused = ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows);
         var io = ImGui.GetIO();
         var scaleX = host.ViewportWidth > 0 ? host.ViewportWidth / size.X : 1f;
@@ -395,21 +443,19 @@ internal sealed class InGameOverlayRenderer : IDisposable
         var local = new Vector2(rawLocal.X * scaleX, rawLocal.Y * scaleY);
         var buttonsMask = BuildButtonsMask();
 
-        var releasedOutside = lastMouseStates.TryGetValue(host, out var last) && (last.Buttons & ~buttonsMask) != 0;
-        if (hovered || active || releasedOutside)
+        var tracked = lastMouseStates.TryGetValue(host, out var last);
+        if (hovered || active || last.Buttons != 0)
         {
-            if (!lastMouseStates.TryGetValue(host, out var prev) ||
-                MathF.Abs(prev.X - local.X) >= 0.5f ||
-                MathF.Abs(prev.Y - local.Y) >= 0.5f ||
-                prev.Buttons != buttonsMask)
+            if (!tracked || MathF.Abs(last.X - local.X) >= 0.5f ||
+                MathF.Abs(last.Y - local.Y) >= 0.5f || last.Buttons != buttonsMask)
             {
                 lastMouseStates[host] = (local.X, local.Y, buttonsMask);
                 host.ForwardMouseMove(local.X, local.Y, buttonsMask);
             }
 
-            ForwardButtonTransition(host, ImGuiMouseButton.Left, 0, local, buttonsMask);
-            ForwardButtonTransition(host, ImGuiMouseButton.Right, 1, local, buttonsMask);
-            ForwardButtonTransition(host, ImGuiMouseButton.Middle, 2, local, buttonsMask);
+            ForwardButtonTransition(host, ImGuiMouseButton.Left, 0, local, buttonsMask, last.Buttons);
+            ForwardButtonTransition(host, ImGuiMouseButton.Right, 1, local, buttonsMask, last.Buttons);
+            ForwardButtonTransition(host, ImGuiMouseButton.Middle, 2, local, buttonsMask, last.Buttons);
 
             if (hovered && (MathF.Abs(io.MouseWheel) > 0.001f || MathF.Abs(io.MouseWheelH) > 0.001f))
             {
@@ -417,6 +463,8 @@ internal sealed class InGameOverlayRenderer : IDisposable
                 host.ForwardMouseWheel(local.X, local.Y, -io.MouseWheelH * 100f, -io.MouseWheel * 100f);
             }
         }
+        else if (tracked)
+            CancelInput(host);
 
         if (windowFocused && (hovered || active))
         {
@@ -425,12 +473,22 @@ internal sealed class InGameOverlayRenderer : IDisposable
         }
     }
 
+    private void CancelInput(IHtmlOverlayHost host)
+    {
+        if (!lastMouseStates.Remove(host, out var last)) return;
+        for (var button = 0; button < 3; button++)
+            if ((last.Buttons & (1 << button)) != 0)
+                host.ForwardMouseButton(false, button, -1, -1, 1, 0);
+        host.ForwardMouseMove(-1, -1, 0);
+    }
+
     private static void ForwardButtonTransition(
         IHtmlOverlayHost host,
         ImGuiMouseButton imguiButton,
         int cdpButton,
         Vector2 local,
-        int buttonsMask)
+        int buttonsMask,
+        int previousButtons)
     {
         if (ImGui.IsMouseClicked(imguiButton))
         {
@@ -438,7 +496,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
             host.ForwardMouseButton(true, cdpButton, local.X, local.Y, clicks, buttonsMask);
         }
 
-        if (ImGui.IsMouseReleased(imguiButton))
+        if ((previousButtons & (1 << cdpButton)) != 0 && (buttonsMask & (1 << cdpButton)) == 0)
         {
             host.ForwardMouseButton(false, cdpButton, local.X, local.Y, 1, buttonsMask);
         }
@@ -519,7 +577,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
         }
     }
 
-    private IDalamudTextureWrap? SyncTexture(IHtmlOverlayHost host)
+    private IDalamudTextureWrap? SyncTexture(IHtmlOverlayHost host, TextureSlot? slot, in OffscreenFrameSnapshot frame)
     {
         if (host.Status is OffscreenOverlayStatus.Error or OffscreenOverlayStatus.Initializing)
         {
@@ -527,14 +585,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
             return null;
         }
 
-        textures.TryGetValue(host, out var slot);
-        var stream = (host as OffscreenHtmlOverlayHost)?.Frames;
-        using var lease = stream?.Acquire(slot?.FrameId ?? 0);
-        OffscreenFrameSnapshot frame;
-        if (lease != null) frame = lease.Frame;
-        else if (stream != null || !host.TryGetLatestFrame(out frame) || slot?.FrameId == frame.FrameId)
-            return slot?.Wrap;
-        if (frame.Width <= 0 || frame.Height <= 0 ||
+        if (slot?.FrameId == frame.FrameId || frame.Width <= 0 || frame.Height <= 0 ||
             (long)frame.Width * frame.Height * 4 != frame.RgbaPixels.Length) return slot?.Wrap;
 
         var sameSize = slot != null && slot.Wrap.Width == frame.Width && slot.Wrap.Height == frame.Height;
@@ -606,7 +657,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
     private void CleanupStaleTextures()
     {
         foreach (var host in lastMouseStates.Keys)
-            if (!activeThisFrame.Contains(host)) lastMouseStates.Remove(host);
+            if (!activeThisFrame.Contains(host)) CancelInput(host);
         if (textures.Count == 0 && lastShowHeaderState.Count == 0)
         {
             return;
@@ -677,6 +728,7 @@ internal sealed class InGameOverlayRenderer : IDisposable
 
     private sealed class TextureSlot(IDalamudTextureWrap wrap, long frameId, bool dynamic)
     {
+        public WebOverlayHitTest? HitTest { get; set; }
         public IDalamudTextureWrap Wrap { get; } = wrap;
         public bool Dynamic { get; } = dynamic;
         public long RetryAt { get; init; }

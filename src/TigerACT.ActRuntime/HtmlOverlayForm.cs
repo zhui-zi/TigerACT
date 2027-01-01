@@ -28,7 +28,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
     private const int HitTestTransparent = -1;
     private const string CactbotRenderMessagePrefix = "dalamud-act-compat:cactbot-render:";
     private const string CactbotFrameMessagePrefix = "dalamud-act-compat:cactbot-frame:";
-    private const string InputRegionMessagePrefix = "dalamud-act-compat:input-regions:";
+    internal const string InputRegionMessagePrefix = "dalamud-act-compat:input-regions:";
     private const string InputRegionDiagnosticMessagePrefix =
         "dalamud-act-compat:input-region-diagnostic:";
     private const string WebSocketProbeMessagePrefix =
@@ -290,7 +290,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
               return element.matches(
                        'a[href],button,input,select,textarea,[contenteditable="true"],' +
                        '[onclick],[role="button"],[role="link"],[tabindex]:not([tabindex="-1"])') ||
-                     (style.pointerEvents !== 'none' && style.cursor === 'pointer');
+                     style.cursor === 'pointer';
             };
 
             const collectRegions = () => {
@@ -300,7 +300,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
                 diagnostics.currentScannedElements = elements.length;
               for (const element of elements) {
                 const style = getComputedStyle(element);
-                if (!isRendered(element, style))
+                if (style.pointerEvents === 'none' || !isRendered(element, style))
                   continue;
 
                 if (paintsBox(element, style)) {
@@ -339,6 +339,8 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
 
             const report = () => {
               scheduled = false;
+              if (!timer)
+                return;
               if (diagnostics === null) {
                 const payload = JSON.stringify({
                   viewportWidth: window.innerWidth,
@@ -424,7 +426,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
               requestAnimationFrame(report);
             };
 
-            const observed = new WeakSet();
+            let observed = new WeakSet();
             const resizeObserver = new ResizeObserver(schedule);
             const observeTree = (root) => {
               if (!(root instanceof Element))
@@ -450,8 +452,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
                   resizeObserver.unobserve(element);
               }
             };
-            observeTree(document.documentElement);
-            new MutationObserver((mutations) => {
+            const mutationObserver = new MutationObserver((mutations) => {
               for (const mutation of mutations) {
                 for (const node of mutation.addedNodes)
                   observeTree(node);
@@ -459,18 +460,35 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
                   unobserveTree(node);
               }
               schedule();
-            }).observe(document.documentElement, {
-              attributes: true,
-              childList: true,
-              characterData: true,
-              subtree: true,
             });
-            window.addEventListener('resize', schedule);
-            window.addEventListener('scroll', schedule, true);
-            window.addEventListener('load', schedule, true);
-            document.fonts?.ready?.then(schedule).catch(() => {});
-            window.setInterval(schedule, 1000);
-            schedule();
+            let timer = 0;
+            window.__tigerActSetInputRegions = (enabled) => {
+              if (enabled === !!timer)
+                return;
+              if (!enabled) {
+                mutationObserver.disconnect();
+                resizeObserver.disconnect();
+                observed = new WeakSet();
+                window.removeEventListener('resize', schedule);
+                window.removeEventListener('scroll', schedule, true);
+                window.removeEventListener('load', schedule, true);
+                window.clearInterval(timer);
+                timer = 0;
+                lastPayload = '';
+                return;
+              }
+              observeTree(document.documentElement);
+              mutationObserver.observe(document.documentElement, {
+                attributes: true, childList: true, characterData: true, subtree: true,
+              });
+              window.addEventListener('resize', schedule);
+              window.addEventListener('scroll', schedule, true);
+              window.addEventListener('load', schedule, true);
+              document.fonts?.ready?.then(schedule).catch(() => {});
+              timer = window.setInterval(schedule, 1000);
+              schedule();
+            };
+            window.__tigerActSetInputRegions(window.__tigerActInputRegionsEnabled !== false);
           };
           if (document.readyState === 'loading')
             document.addEventListener('DOMContentLoaded', install, { once: true });
@@ -1459,7 +1477,7 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
 
     private void UpdateBrowserInputRegion(string json)
     {
-        if (json.Length > 262_144)
+        if (json.Length > MaximumInputRegionLength)
         {
             log.Warning($"Ignored an oversized browser input-region update from {title}.");
             return;
@@ -1590,11 +1608,11 @@ internal sealed partial class HtmlOverlayForm : IHtmlOverlayHost
         var started = debugMode ? Stopwatch.GetTimestamp() : 0;
         Region? nextRegion = null;
         var rectangleCount = 0;
-        if (!settings.IsEditing && browserInputRegion is not null)
+        if (!settings.IsEditing)
         {
             nextRegion = new Region();
             nextRegion.MakeEmpty();
-            var rectangles = CalculateInputProxyRectangles(
+            var rectangles = browserInputRegion is null ? [] : CalculateInputProxyRectangles(
                 inputProxy.ClientSize,
                 browserInputRegion.ViewportSize,
                 browserInputRegion.Rectangles);

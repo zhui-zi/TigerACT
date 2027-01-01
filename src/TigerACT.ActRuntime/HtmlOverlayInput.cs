@@ -8,6 +8,7 @@ internal static class HtmlOverlayInput
     private const int DragThreshold = 6;
     internal const int MinimumOverlayWidth = 120;
     internal const int MinimumOverlayHeight = 80;
+    internal const int MaximumInputRegionLength = 262_144;
     private const int MaximumBrowserInputRegions = 2048;
 
     internal static BrowserInputRegion? ParseRegion(string json)

@@ -49,6 +49,16 @@ internal static class StandaloneOverlayTests
             {
                 if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA || owner.Visible)
                     throw new InvalidOperationException("Expected a hidden window on an STA thread.");
+                var proxy = (Form)Field("inputProxy")!;
+                var update = typeof(HtmlOverlayForm).GetMethod("UpdateBrowserInputRegion", Private)!;
+                if (proxy.Region is null || proxy.Region.IsVisible(160, 120))
+                    throw new InvalidOperationException("The input proxy covered the empty page background.");
+                update.Invoke(host, ["""{"viewportWidth":320,"viewportHeight":240,"rectangles":[[10,10,60,30]]}"""]);
+                if (proxy.Region?.IsVisible(20, 20) != true || proxy.Region.IsVisible(160, 120))
+                    throw new InvalidOperationException("The input proxy missed the compact control.");
+                update.Invoke(host, ["""{"viewportWidth":320,"viewportHeight":240,"rectangles":[]}"""]);
+                if (proxy.Region?.IsVisible(20, 20) != false)
+                    throw new InvalidOperationException("The hidden page retained an input proxy region.");
                 Report("GpuProcessExited");
                 if (Field("browserState")?.ToString() != "Loaded")
                     throw new InvalidOperationException("A GPU restart interrupted the page.");
