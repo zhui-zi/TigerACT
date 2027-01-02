@@ -12,6 +12,8 @@ namespace TigerACT.Infrastructure.Ipc;
 
 public sealed class HostIpcClient : IAsyncDisposable
 {
+    internal const int SustainedThreadLimitHeartbeats = 10;
+
     // A full Host inbox can backpressure writes during plugin startup.
     private static readonly TimeSpan ReaderStallLimit = TimeSpan.FromSeconds(15);
     private readonly PluginLogger logger;
@@ -42,6 +44,7 @@ public sealed class HostIpcClient : IAsyncDisposable
     private long hostPrivateBytes;
     private long availablePhysicalMemoryBytes;
     private int hostThreadCount;
+    private int consecutiveHighThreadHeartbeats;
     private volatile string hostHealthState = "stopped";
     private volatile string hostHealthDetail = string.Empty;
     private IReadOnlyList<HostPluginHealth> pluginHealth = [];
@@ -139,6 +142,7 @@ public sealed class HostIpcClient : IAsyncDisposable
             hostPrivateBytes = 0;
             availablePhysicalMemoryBytes = 0;
             hostThreadCount = 0;
+            consecutiveHighThreadHeartbeats = 0;
             hostHealthState = "connecting";
             hostHealthDetail = string.Empty;
             pluginHealth = [];
@@ -330,6 +334,7 @@ public sealed class HostIpcClient : IAsyncDisposable
         }
 
         cancellation?.Dispose();
+        consecutiveHighThreadHeartbeats = 0;
         shutdownAcknowledged = null;
         outbound.Clear();
         hostHealthState = "stopped";
@@ -551,6 +556,24 @@ public sealed class HostIpcClient : IAsyncDisposable
         }
     }
 
+    internal static string? EvaluateThreadCount(int threadCount, ref int consecutiveOverLimit, out bool shouldWarn)
+    {
+        const int limit = HostProtocol.MaximumHostThreadCount;
+        shouldWarn = false;
+        if (threadCount < 0) return $"ACT Host reported an invalid thread count {threadCount}.";
+        if (threadCount <= limit)
+        {
+            consecutiveOverLimit = 0;
+            return null;
+        }
+
+        consecutiveOverLimit++;
+        shouldWarn = consecutiveOverLimit == 1;
+        return consecutiveOverLimit >= SustainedThreadLimitHeartbeats
+            ? $"ACT Host thread count {threadCount} exceeds {limit} for {consecutiveOverLimit} consecutive heartbeats."
+            : null;
+    }
+
     private void ApplyMessage(HostEnvelope envelope, CancellationToken sessionToken)
     {
         switch (envelope.Type)
@@ -597,12 +620,15 @@ public sealed class HostIpcClient : IAsyncDisposable
                         heartbeat.AvailablePhysicalMemoryBytes,
                         heartbeat.ThreadCount));
 
-                if (heartbeat.ThreadCount > HostProtocol.MaximumHostThreadCount)
+                var faultMessage = EvaluateThreadCount(
+                    heartbeat.ThreadCount, ref consecutiveHighThreadHeartbeats, out var shouldWarn);
+                if (shouldWarn)
                 {
-                    throw new InvalidDataException(
+                    logger.Warning(
                         $"ACT Host thread count {heartbeat.ThreadCount} exceeds " +
                         $"{HostProtocol.MaximumHostThreadCount}.");
                 }
+                if (faultMessage is not null) throw new InvalidDataException(faultMessage);
                 break;
             case HostMessageTypes.Hello:
             case HostMessageTypes.HelloAck:

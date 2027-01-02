@@ -1,11 +1,76 @@
+using System.Runtime.InteropServices;
 using TigerACT.Host;
 using TigerACT.Protocol;
+using ThreadEntry = TigerACT.Host.SystemMemoryInfo.ThreadEntry;
 
 namespace TigerACT.UnitTests.Host;
 
 [Trait("Group", "runtime")]
 public sealed class HostHeartbeatTests
 {
+    [Fact]
+    public void ThreadEntryMatchesWindowsX64Layout()
+    {
+        Assert.Equal(120, Marshal.SizeOf<ThreadEntry>());
+        Assert.Equal(52, Marshal.OffsetOf<ThreadEntry>(nameof(ThreadEntry.CreateTime)).ToInt32());
+        Assert.Equal(60, Marshal.OffsetOf<ThreadEntry>(nameof(ThreadEntry.ExitTime)).ToInt32());
+        Assert.Equal(88, Marshal.OffsetOf<ThreadEntry>(nameof(ThreadEntry.Win32StartAddress)).ToInt32());
+        Assert.Equal(96, Marshal.OffsetOf<ThreadEntry>(nameof(ThreadEntry.CaptureTime)).ToInt32());
+        Assert.Equal(104, Marshal.OffsetOf<ThreadEntry>(nameof(ThreadEntry.Flags)).ToInt32());
+        Assert.Equal(112, Marshal.OffsetOf<ThreadEntry>(nameof(ThreadEntry.ContextRecord)).ToInt32());
+    }
+
+    [Fact]
+    public void HeartbeatCountsOnlyLiveWorkers()
+    {
+        var baseline = SystemMemoryInfo.ReadHostCounters().ThreadCount;
+        Assert.True(baseline > 0);
+        var completed = new Thread[300];
+        for (var i = 0; i < completed.Length; i++)
+        {
+            var worker = completed[i] = new Thread(static () => { }) { IsBackground = true };
+            worker.Start();
+            worker.Join();
+        }
+
+        Thread.Sleep(50);
+        var upperBound = Math.Min(baseline + 63, 255);
+        var settled = SystemMemoryInfo.ReadHostCounters().ThreadCount;
+        Assert.InRange(settled, 1, upperBound);
+        Assert.InRange(Program.BuildHeartbeat(0, 0, () => [], () => []).ThreadCount, 1, upperBound);
+        GC.KeepAlive(completed);
+
+        using var ready = new CountdownEvent(20);
+        using var release = new ManualResetEventSlim();
+        var workers = new List<Thread>(20);
+        int peak;
+        try
+        {
+            for (var i = 0; i < 20; i++)
+            {
+                var worker = new Thread(() =>
+                {
+                    ready.Signal();
+                    release.Wait();
+                }) { IsBackground = true };
+                worker.Start();
+                workers.Add(worker);
+            }
+            Assert.True(ready.Wait(TimeSpan.FromSeconds(10)));
+            peak = SystemMemoryInfo.ReadHostCounters().ThreadCount;
+            Assert.True(peak >= settled + 15, $"Before: {settled}, live: {peak}");
+        }
+        finally
+        {
+            release.Set();
+            foreach (var worker in workers) worker.Join();
+        }
+
+        Thread.Sleep(50);
+        Assert.InRange(SystemMemoryInfo.ReadHostCounters().ThreadCount, 1, peak - 15);
+        GC.KeepAlive(workers);
+    }
+
     [Fact]
     public void ExceptionsAndDiagnosticMessagesShareTheSameRepeatLimit()
     {

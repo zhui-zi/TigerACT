@@ -14,6 +14,49 @@ namespace TigerACT.UnitTests.Host;
 public sealed class HostBoundaryTests
 {
     [Fact]
+    public void NegativeThreadCountFaultsImmediately()
+    {
+        var streak = 0;
+        var fault = HostIpcClient.EvaluateThreadCount(-1, ref streak, out var warn);
+        Assert.Contains("invalid thread count -1", fault);
+        Assert.False(warn);
+    }
+
+    [Fact]
+    public void TransientThreadBurstsWarnOnceAndResetAtLimit()
+    {
+        const int limit = HostProtocol.MaximumHostThreadCount;
+        var streak = 0;
+        foreach (var normal in new[] { limit, 0 })
+        {
+            for (var i = 1; i < HostIpcClient.SustainedThreadLimitHeartbeats; i++)
+            {
+                Assert.Null(HostIpcClient.EvaluateThreadCount(limit + 1, ref streak, out var warn));
+                Assert.Equal(i == 1, warn);
+                Assert.Equal(i, streak);
+            }
+            Assert.Null(HostIpcClient.EvaluateThreadCount(normal, ref streak, out var normalWarn));
+            Assert.False(normalWarn);
+            Assert.Equal(0, streak);
+        }
+    }
+
+    [Fact]
+    public void SustainedThreadBreachFaultsAtThreshold()
+    {
+        const int limit = HostProtocol.MaximumHostThreadCount;
+        const int threshold = HostIpcClient.SustainedThreadLimitHeartbeats;
+        var streak = 0;
+        for (var i = 1; i < threshold; i++)
+            Assert.Null(HostIpcClient.EvaluateThreadCount(limit + 1, ref streak, out _));
+
+        var fault = HostIpcClient.EvaluateThreadCount(limit + 2, ref streak, out var warn);
+        Assert.False(warn);
+        Assert.Contains($"thread count {limit + 2} exceeds {limit}", fault);
+        Assert.Contains($"{threshold} consecutive heartbeats", fault);
+    }
+
+    [Fact]
     public void ExcessDiagnosticKeysShareOneCounter()
     {
         var limiter = new HostPluginBridge.DiagnosticLimiter();

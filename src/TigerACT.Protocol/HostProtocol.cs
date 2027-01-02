@@ -17,7 +17,7 @@ public static class HostProtocol
     public const int ControlQueueCapacity = 256;
     public const int DataQueueCapacity = 8192;
     public const int SilverDasherQueueCapacity = 512;
-    public const int MaximumHostThreadCount = 256;
+    public const int MaximumHostThreadCount = 512;
     public static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(1);
     public static readonly TimeSpan SuspectAfter = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan DeadAfter = TimeSpan.FromSeconds(5);

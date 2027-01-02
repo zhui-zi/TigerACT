@@ -12,20 +12,35 @@ internal static class SystemMemoryInfo
         var memory = new ProcessMemoryCounters { Size = (uint)Marshal.SizeOf<ProcessMemoryCounters>() };
         if (!K32GetProcessMemoryInfo(process, ref memory, memory.Size)) memory = default;
 
-        const uint captureThreads = 0x80;
-        const uint threadInformation = 5;
-        var threads = 0;
-        if (PssCaptureSnapshot(process, captureThreads, 0, out var snapshot) == 0)
+        return ((long)memory.WorkingSetSize, (long)memory.PrivateUsage, CountLiveThreads(process));
+    }
+
+    private static int CountLiveThreads(nint process)
+    {
+        const uint PssCaptureThreads = 0x80;
+        const uint PssWalkThreads = 3;
+        const uint PssThreadFlagsTerminated = 1;
+        const uint ErrorNoMoreItems = 259;
+        if (PssCaptureSnapshot(process, PssCaptureThreads, 0, out var snapshot) != 0) return 0;
+        try
         {
+            if (PssWalkMarkerCreate(0, out var marker) != 0) return 0;
             try
             {
-                if (PssQuerySnapshot(snapshot, threadInformation, out var info,
-                        (uint)Marshal.SizeOf<ThreadInformation>()) == 0)
-                    threads = (int)info.Count;
+                // Snapshot totals include terminated workers while .NET retains their handles.
+                // Walk PSS_WALK_THREADS to exclude entries marked PSS_THREAD_FLAGS_TERMINATED.
+                var size = (uint)Marshal.SizeOf<ThreadEntry>();
+                var count = 0;
+                uint result;
+                while ((result = PssWalkSnapshot(snapshot, PssWalkThreads, marker, out var entry, size)) == 0)
+                {
+                    if ((entry.Flags & PssThreadFlagsTerminated) == 0) count++;
+                }
+                return result == ErrorNoMoreItems ? count : 0;
             }
-            finally { PssFreeSnapshot(process, snapshot); }
+            finally { PssWalkMarkerFree(marker); }
         }
-        return ((long)memory.WorkingSetSize, (long)memory.PrivateUsage, threads);
+        finally { PssFreeSnapshot(process, snapshot); }
     }
 
     public static long GetAvailablePhysicalMemoryBytes()
@@ -61,15 +76,40 @@ internal static class SystemMemoryInfo
     private static extern uint PssCaptureSnapshot(nint process, uint flags, uint contextFlags, out nint snapshot);
 
     [DllImport("kernel32.dll")]
-    private static extern uint PssQuerySnapshot(nint snapshot, uint kind, out ThreadInformation info, uint size);
+    private static extern uint PssWalkMarkerCreate(nint allocator, out nint marker);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint PssWalkSnapshot(nint snapshot, uint informationClass, nint marker,
+        out ThreadEntry buffer, uint bufferLength);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint PssWalkMarkerFree(nint marker);
 
     [DllImport("kernel32.dll")]
     private static extern uint PssFreeSnapshot(nint process, nint snapshot);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct ThreadInformation
+    internal struct FileTime
     {
-        public uint Count, ContextLength;
+        public uint Low, High;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ThreadEntry
+    {
+        public uint ExitStatus;
+        public nint TebBaseAddress;
+        public uint ProcessId, ThreadId;
+        public nuint AffinityMask;
+        public int Priority, BasePriority;
+        public nint LastSyscallFirstArgument;
+        public ushort LastSyscallNumber;
+        public FileTime CreateTime, ExitTime, KernelTime, UserTime;
+        public nint Win32StartAddress;
+        public FileTime CaptureTime;
+        public uint Flags;
+        public ushort SuspendCount, SizeOfContextRecord;
+        public nint ContextRecord;
     }
 
     [StructLayout(LayoutKind.Sequential)]
